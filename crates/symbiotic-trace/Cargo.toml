@@ -13,8 +13,7 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 symbiotic-core = { path = "../symbiotic-core" }
-# Queue event contracts only; no queue backend or SQLite.
-symbiotic-queue = { path = "../symbiotic-queue", default-features = false }
+symbiotic-queue = { path = "../symbiotic-queue" }
 thiserror.workspace = true
 tokio.workspace = true
 
