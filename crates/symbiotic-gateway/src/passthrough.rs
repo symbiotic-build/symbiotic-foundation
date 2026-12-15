@@ -614,7 +614,7 @@ pub async fn serve(process: Gateway, listener: UnixListener) -> Result<()> {
     .await
 }
 
-async fn serve_until(
+pub(crate) async fn serve_until(
     process: Gateway,
     listener: UnixListener,
     shutdown: impl std::future::Future<Output = Result<()>>,
@@ -700,7 +700,7 @@ async fn serve_until(
         }
     }
 }
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and retains no memory.
     unsafe { libc::geteuid() }
 }

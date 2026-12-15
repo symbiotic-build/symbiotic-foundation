@@ -15,7 +15,9 @@ use http_body_util::StreamBody;
 use hyper::{Method, Request, StatusCode, body::Frame, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use ndjson::NdjsonReader;
-use protocol::{ClientFrame, InvokeRequest, Mode, ServerFrame, UsageReport};
+use protocol::{
+    ClientFrame, InvokeRequest, MAX_NDJSON_FRAME_BYTES, Mode, ServerFrame, UsageReport,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -27,6 +29,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
+    io::AsyncReadExt,
     net::UnixStream,
     sync::{Mutex, Semaphore, mpsc},
 };
@@ -36,7 +39,6 @@ const MAX_FILE_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_SEARCH_FILES: usize = 2000;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_SERVER_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_MCP_TASKS: usize = 16;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_CMD_TIMEOUT_SECS: u64 = 120;
@@ -146,11 +148,10 @@ impl WorkspaceJail {
     }
 
     fn join_checked(&self, raw: &str) -> Result<PathBuf> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0) {
+        if raw.is_empty() || raw.bytes().any(|b| b == 0) {
             return Err(HarnessError::Workspace("invalid_or_empty_path".into()));
         }
-        let p = Path::new(trimmed);
+        let p = Path::new(raw);
         if p.components()
             .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
         {
@@ -180,26 +181,42 @@ impl WorkspaceJail {
 pub struct WorkerMcpServer {
     jail: WorkspaceJail,
     cmd_lock: Arc<Mutex<()>>,
+    allow_shell: bool,
 }
 
 impl WorkerMcpServer {
+    /// Construct a file-only worker MCP server (`run_command` disabled by default).
     pub fn new(jail: WorkspaceJail) -> Self {
+        Self::with_shell(jail, false)
+    }
+
+    /// Construct a worker MCP server with explicit opt-in shell execution.
+    pub fn with_shell(jail: WorkspaceJail, allow_shell: bool) -> Self {
         Self {
             jail,
             cmd_lock: Arc::new(Mutex::new(())),
+            allow_shell,
         }
     }
 
-    /// Advertised tool names sent in `InvokeRequest::mcp_tools`.
+    /// Advertised default tool names (file-only) sent in `InvokeRequest::mcp_tools`.
     pub fn tool_names() -> Vec<String> {
-        vec![
+        Self::tool_names_for(false)
+    }
+
+    /// Advertised tool names with optional `run_command`.
+    pub fn tool_names_for(allow_shell: bool) -> Vec<String> {
+        let mut names = vec![
             "read_file".into(),
             "write_file".into(),
             "edit_file".into(),
             "list_dir".into(),
             "search_files".into(),
-            "run_command".into(),
-        ]
+        ];
+        if allow_shell {
+            names.push("run_command".into());
+        }
+        names
     }
 
     /// Handle a single MCP JSON-RPC request and return `(http_status, response_json)`.
@@ -208,10 +225,12 @@ impl WorkerMcpServer {
         let method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
         let params = rpc.get("params").unwrap_or(&Value::Null);
 
-        if id.is_none() || method.starts_with("notifications/") {
+        let Some(id) = id else {
+            return (202, Value::Null);
+        };
+        if method.starts_with("notifications/") {
             return (202, Value::Null);
         }
-        let id = id.unwrap();
         let result = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": "2024-11-05",
@@ -221,7 +240,7 @@ impl WorkerMcpServer {
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             })),
-            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/list" => Ok(json!({ "tools": tool_definitions(self.allow_shell) })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").unwrap_or(&Value::Null);
@@ -398,9 +417,23 @@ impl WorkerMcpServer {
         let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let base = self.jail.resolve_existing(raw)?;
         let mut matches = Vec::new();
-        let mut scanned_files = 0usize;
-        self.search_walk(&base, pattern, &mut matches, &mut scanned_files)?;
-        Ok(matches.join("\n"))
+        let mut stats = SearchStats::default();
+        self.search_walk(&base, pattern, &mut matches, &mut stats)?;
+        let mut output = matches.join("\n");
+        if stats.hit_match_limit || stats.hit_file_limit || stats.skipped_files > 0 {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[search incomplete: matches={}, files_scanned={}, hit_match_limit={}, hit_file_limit={}, skipped_files={}]",
+                matches.len(),
+                stats.scanned_files,
+                stats.hit_match_limit,
+                stats.hit_file_limit,
+                stats.skipped_files
+            ));
+        }
+        Ok(output)
     }
 
     fn search_walk(
@@ -408,15 +441,25 @@ impl WorkerMcpServer {
         dir: &Path,
         pattern: &str,
         out: &mut Vec<String>,
-        scanned_files: &mut usize,
+        stats: &mut SearchStats,
     ) -> Result<()> {
-        if out.len() >= MAX_SEARCH_MATCHES || *scanned_files >= MAX_SEARCH_FILES {
+        if out.len() >= MAX_SEARCH_MATCHES {
+            stats.hit_match_limit = true;
+            return Ok(());
+        }
+        if stats.scanned_files >= MAX_SEARCH_FILES {
+            stats.hit_file_limit = true;
             return Ok(());
         }
         let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            if out.len() >= MAX_SEARCH_MATCHES || *scanned_files >= MAX_SEARCH_FILES {
+            if out.len() >= MAX_SEARCH_MATCHES {
+                stats.hit_match_limit = true;
+                break;
+            }
+            if stats.scanned_files >= MAX_SEARCH_FILES {
+                stats.hit_file_limit = true;
                 break;
             }
             let name = entry.file_name();
@@ -424,23 +467,28 @@ impl WorkerMcpServer {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
+                stats.skipped_files += 1;
                 continue;
             };
             if ft.is_symlink() {
+                stats.skipped_files += 1;
                 continue;
             }
             let path = entry.path();
             if ft.is_dir() {
-                self.search_walk(&path, pattern, out, scanned_files)?;
+                self.search_walk(&path, pattern, out, stats)?;
             } else if ft.is_file() {
-                *scanned_files += 1;
+                stats.scanned_files += 1;
                 let Ok(meta) = entry.metadata() else {
+                    stats.skipped_files += 1;
                     continue;
                 };
                 if meta.len() > MAX_FILE_READ_BYTES {
+                    stats.skipped_files += 1;
                     continue;
                 }
                 let Ok(text) = fs::read_to_string(&path) else {
+                    stats.skipped_files += 1;
                     continue;
                 };
                 let rel = path.strip_prefix(&self.jail.root).unwrap_or(&path);
@@ -448,6 +496,7 @@ impl WorkerMcpServer {
                     if line.contains(pattern) {
                         out.push(format!("{}:{}:{}", rel.display(), idx + 1, line));
                         if out.len() >= MAX_SEARCH_MATCHES {
+                            stats.hit_match_limit = true;
                             break;
                         }
                     }
@@ -458,6 +507,9 @@ impl WorkerMcpServer {
     }
 
     async fn tool_run_command(&self, args: &Value) -> Result<String> {
+        if !self.allow_shell {
+            return Err(HarnessError::Workspace("shell_tool_disabled".into()));
+        }
         let command = args
             .get("command")
             .and_then(Value::as_str)
@@ -477,6 +529,8 @@ impl WorkerMcpServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         for key in [
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
@@ -487,37 +541,131 @@ impl WorkerMcpServer {
         ] {
             cmd.env_remove(key);
         }
-        let child = cmd.spawn()?;
-        let output =
-            tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-                .await
-                .map_err(|_| HarnessError::Workspace("command_timed_out".into()))??;
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        let mut pg_guard = ProcessGroupGuard::new(pid);
 
-        let stdout = cap_utf8(&output.stdout, MAX_CMD_OUTPUT_BYTES);
-        let stderr = cap_utf8(&output.stderr, MAX_CMD_OUTPUT_BYTES);
-        let code = output.status.code().unwrap_or(-1);
-        Ok(format!(
-            "exit_code={code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-        ))
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let wait_fut = async {
+            let (stdout_res, stderr_res, status_res) = tokio::join!(
+                read_bounded_stream(stdout_pipe, MAX_CMD_OUTPUT_BYTES),
+                read_bounded_stream(stderr_pipe, MAX_CMD_OUTPUT_BYTES),
+                child.wait(),
+            );
+            let status = status_res?;
+            let (out_bytes, out_trunc) = stdout_res?;
+            let (err_bytes, err_trunc) = stderr_res?;
+            Ok::<_, std::io::Error>((status, out_bytes, out_trunc, err_bytes, err_trunc))
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(timeout_secs), wait_fut).await;
+        match result {
+            Ok(Ok((status, out_bytes, out_trunc, err_bytes, err_trunc))) => {
+                pg_guard.disarm();
+                let stdout = format_capped_utf8(&out_bytes, out_trunc);
+                let stderr = format_capped_utf8(&err_bytes, err_trunc);
+                let code = status.code().unwrap_or(-1);
+                Ok(format!(
+                    "exit_code={code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+                ))
+            }
+            Ok(Err(e)) => {
+                pg_guard.kill_now();
+                let _ = child.wait().await;
+                Err(e.into())
+            }
+            Err(_) => {
+                pg_guard.kill_now();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                Err(HarnessError::Workspace("command_timed_out".into()))
+            }
+        }
     }
 }
 
-fn cap_utf8(bytes: &[u8], limit: usize) -> String {
-    let slice = if bytes.len() > limit {
-        &bytes[..limit]
-    } else {
-        bytes
+#[derive(Default)]
+struct SearchStats {
+    scanned_files: usize,
+    hit_match_limit: bool,
+    hit_file_limit: bool,
+    skipped_files: usize,
+}
+
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.take()
+            && let Ok(pgid) = i32::try_from(pid)
+            && pgid > 0
+        {
+            // SAFETY: `pgid` came from a live child spawned with `process_group(0)`
+            // that has not yet been reaped; sending `SIGKILL` to `-pgid` kills its group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let Some(mut pipe) = pipe else {
+        return Ok((Vec::new(), false));
     };
-    let mut text = String::from_utf8_lossy(slice).into_owned();
-    if bytes.len() > limit {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut scratch = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut scratch).await?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < limit {
+            let take = (limit - kept.len()).min(n);
+            kept.extend_from_slice(&scratch[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((kept, truncated))
+}
+
+fn format_capped_utf8(bytes: &[u8], truncated: bool) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if truncated {
         text.push_str("\n...[truncated]");
     }
     text
 }
 
-fn tool_definitions() -> Value {
-    json!([
-        {
+fn tool_definitions(allow_shell: bool) -> Value {
+    let mut tools = vec![
+        json!({
             "name": "read_file",
             "description": "Read a file inside the worker workspace.",
             "inputSchema": {
@@ -529,8 +677,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "write_file",
             "description": "Write or create a file inside the worker workspace.",
             "inputSchema": {
@@ -541,8 +689,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path", "content"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "edit_file",
             "description": "Replace a unique target snippet inside a workspace file.",
             "inputSchema": {
@@ -554,8 +702,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path", "target", "replacement"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_dir",
             "description": "List entries in a directory inside the workspace.",
             "inputSchema": {
@@ -564,8 +712,8 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "search_files",
             "description": "Search workspace text files for an exact substring pattern.",
             "inputSchema": {
@@ -576,8 +724,10 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["pattern"]
             }
-        },
-        {
+        }),
+    ];
+    if allow_shell {
+        tools.push(json!({
             "name": "run_command",
             "description": "Run a shell command inside the workspace root.",
             "inputSchema": {
@@ -588,8 +738,9 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["command"]
             }
-        }
-    ])
+        }));
+    }
+    Value::Array(tools)
 }
 
 /// Final invocation result returned to the harness caller.
@@ -609,18 +760,29 @@ pub struct HarnessResult {
 pub struct HarnessClient;
 
 impl HarnessClient {
-    /// Execute one invocation end-to-end, serving `McpRequest` calls via `WorkerMcpServer`.
+    /// Execute one invocation end-to-end with file-only workspace tools (`allow_shell = false`).
     pub async fn invoke(
         socket_path: &Path,
         workspace_root: &Path,
         run_id_header: Option<&str>,
+        request: InvokeRequest,
+    ) -> Result<HarnessResult> {
+        Self::invoke_with_shell(socket_path, workspace_root, run_id_header, false, request).await
+    }
+
+    /// Execute one invocation end-to-end, optionally enabling the `run_command` shell tool.
+    pub async fn invoke_with_shell(
+        socket_path: &Path,
+        workspace_root: &Path,
+        run_id_header: Option<&str>,
+        allow_shell: bool,
         mut request: InvokeRequest,
     ) -> Result<HarnessResult> {
         request.validate()?;
         let jail = WorkspaceJail::new(workspace_root)?;
-        let mcp_server = WorkerMcpServer::new(jail);
+        let mcp_server = WorkerMcpServer::with_shell(jail, allow_shell);
         if request.mcp_tools.is_empty() && request.mode == Mode::McpBridge {
-            request.mcp_tools = WorkerMcpServer::tool_names();
+            request.mcp_tools = WorkerMcpServer::tool_names_for(allow_shell);
         }
 
         let stream = UnixStream::connect(socket_path).await.map_err(|e| {
@@ -637,6 +799,11 @@ impl HarnessClient {
             std::task::Poll::Ready(Some(frame)) => {
                 let mut line = serde_json::to_string(&frame)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
+                if line.len() > MAX_NDJSON_FRAME_BYTES {
+                    return std::task::Poll::Ready(Some(Err(std::io::Error::other(
+                        "client_frame_too_large",
+                    ))));
+                }
                 line.push('\n');
                 std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(Bytes::from(
                     line,
@@ -679,7 +846,7 @@ impl HarnessClient {
             )));
         }
 
-        let mut reader = NdjsonReader::new(response.into_body(), MAX_SERVER_LINE_BYTES);
+        let mut reader = NdjsonReader::new(response.into_body(), MAX_NDJSON_FRAME_BYTES);
         let mut run_id = run_id_header.unwrap_or("unknown").to_string();
         let mut family = String::new();
         let mut account_id = String::new();
@@ -688,6 +855,7 @@ impl HarnessClient {
         let mcp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_TASKS));
 
         let final_outcome = loop {
+            while mcp_tasks.try_join_next().is_some() {}
             let Some(line) = reader.next_line().await? else {
                 return Err(HarnessError::Protocol(
                     "stream_closed_before_completed".into(),
@@ -714,7 +882,26 @@ impl HarnessClient {
                         let Ok(_permit) = sem.acquire_owned().await else {
                             return;
                         };
-                        let (status, resp_body) = srv.handle_rpc(&body).await;
+                        let rpc_id = body.get("id").cloned();
+                        let (mut status, mut resp_body) = srv.handle_rpc(&body).await;
+                        let candidate = ClientFrame::McpResponse {
+                            id: id.clone(),
+                            status,
+                            body: resp_body.clone(),
+                        };
+                        if serde_json::to_vec(&candidate)
+                            .is_ok_and(|v| v.len() > MAX_NDJSON_FRAME_BYTES)
+                        {
+                            status = 200;
+                            resp_body = json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id.unwrap_or(Value::Null),
+                                "error": {
+                                    "code": -32000,
+                                    "message": "tool_response_too_large"
+                                }
+                            });
+                        }
                         let _ = reply_tx
                             .send(ClientFrame::McpResponse {
                                 id,
@@ -839,9 +1026,56 @@ mod tests {
             .await;
         assert_eq!(big_resp.1["result"]["isError"], json!(true));
 
-        let cmd_resp = srv
+        let srv_shell = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+        let disabled_resp = srv
             .handle_rpc(&json!({
                 "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": "run_command", "arguments": {"command": "echo hi"}}
+            }))
+            .await;
+        assert_eq!(disabled_resp.1["result"]["isError"], json!(true));
+        assert!(
+            disabled_resp.1["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("shell_tool_disabled")
+        );
+
+        let list_resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "list_dir", "arguments": {"path": "src"}}
+            }))
+            .await;
+        assert_eq!(
+            list_resp.1["result"]["content"][0]["text"].as_str(),
+            Some("a.txt")
+        );
+
+        let root_list = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 71, "method": "tools/call",
+                "params": {"name": "list_dir", "arguments": {"path": "."}}
+            }))
+            .await;
+        assert_eq!(
+            root_list.1["result"]["content"][0]["text"].as_str(),
+            Some("src/")
+        );
+
+        let trailing_resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {"name": "write_file", "arguments": {"path": "report.txt ", "content": "trailing"}}
+            }))
+            .await;
+        assert_eq!(trailing_resp.1["result"]["isError"], json!(false));
+        assert!(dir.path().join("report.txt ").is_file());
+        assert!(!dir.path().join("report.txt").exists());
+
+        let cmd_resp = srv_shell
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
                 "params": {"name": "run_command", "arguments": {"command": "printf '%s' \"${OPENAI_API_KEY:-scrubbed}:${SYMBIOTIC_VAULT_KEY:-scrubbed}\""}}
             }))
             .await;
@@ -851,5 +1085,88 @@ mod tests {
                 .unwrap()
                 .contains("scrubbed:scrubbed")
         );
+    }
+
+    #[tokio::test]
+    async fn search_files_reports_incomplete_when_match_bound_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = String::new();
+        for i in 0..(MAX_SEARCH_MATCHES + 10) {
+            lines.push_str(&format!("needle line {i}\n"));
+        }
+        fs::write(dir.path().join("many.txt"), lines).unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        let resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "search_files", "arguments": {"pattern": "needle"}}
+            }))
+            .await;
+        let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("hit_match_limit=true"));
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_reader_truncates_without_unbounded_retention() {
+        let payload = vec![b'x'; MAX_CMD_OUTPUT_BYTES + 12345];
+        let (bytes, truncated) = read_bounded_stream(Some(&payload[..]), MAX_CMD_OUTPUT_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), MAX_CMD_OUTPUT_BYTES);
+        assert!(truncated);
+    }
+
+    #[tokio::test]
+    async fn run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout() {
+        let exe = std::env::current_exe().unwrap();
+        let out = tokio::process::Command::new(exe)
+            .arg("--exact")
+            .arg("tests::scrub_and_pgroup_child_entrypoint")
+            .arg("--nocapture")
+            .env("SYMBIOTIC_HARNESS_CHILD_CHECK", "1")
+            .env("OPENAI_API_KEY", "sentinel_leak_openai")
+            .env("ANTHROPIC_API_KEY", "sentinel_leak_anthropic")
+            .env("SYMBIOTIC_VAULT_KEY", "sentinel_leak_vault")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn scrub_and_pgroup_child_entrypoint() {
+        if std::env::var_os("SYMBIOTIC_HARNESS_CHILD_CHECK").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+        let resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "run_command", "arguments": {"command": "printf '%s:%s:%s' \"${OPENAI_API_KEY:-unset}\" \"${ANTHROPIC_API_KEY:-unset}\" \"${SYMBIOTIC_VAULT_KEY:-unset}\""}}
+            }))
+            .await;
+        let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("unset:unset:unset"), "unexpected env: {text}");
+
+        let started = std::time::Instant::now();
+        let timed = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "run_command", "arguments": {"command": "sleep 20 & wait", "timeout_secs": 1}}
+            }))
+            .await;
+        assert_eq!(timed.1["result"]["isError"], json!(true));
+        assert!(
+            timed.1["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("command_timed_out")
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

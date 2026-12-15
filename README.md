@@ -11,8 +11,9 @@ Reusable Rust contracts for durable AI work:
   sessions (`cli`) with account admission, streaming, renewable login import,
   durable request records and a provider quota gate. See [its README](crates/symbiotic-gateway/README.md).
 - `symbiotic-harness` — credential-free worker-side sandbox (`WorkspaceJail`,
-  stdio/HTTP MCP tool server, NDJSON reader, Spaceport `/agent/streams/harness`
-  client) invoked by `symbiotic-gateway` over reverse MCP relay. See [its README](crates/symbiotic-harness/README.md).
+  reverse JSON-RPC MCP tool handler, NDJSON reader, local Hyper HTTP/2 `h2c` client
+  for `/agent/streams/harness`) invoked against `symbiotic-gateway`'s loopback
+  HTTP `McpRelay`. See [its README](crates/symbiotic-harness/README.md).
 - `symbiotic-ai-runtime` — **the entry point for model calls.** Open one
   `Runtime` (dispatch requires an explicit state directory) and get
   ready chat, embedding, rerank and classifier providers. Queueing, retries,

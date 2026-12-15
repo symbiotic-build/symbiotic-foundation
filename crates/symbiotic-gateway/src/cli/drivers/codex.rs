@@ -1,14 +1,16 @@
 //! `codex exec --disable shell_tool --disable unified_exec --json --sandbox read-only --ephemeral` driver.
 
 use super::{
-    DriverContext, DriverOutcome, accumulate_usage, apply_isolated_env, drain_stderr,
-    prepare_empty_cwd, try_extract_structured_output, wait_cancelled, write_private_file,
+    DriverContext, DriverOutcome, LatestUsage, accumulate_cli_usage, accumulate_usage,
+    apply_isolated_env, drain_stderr, prepare_empty_cwd, record_latest_usage,
+    try_extract_structured_output, wait_cancelled, write_private_file,
 };
+use crate::records::CliUsage;
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Instant};
 use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
     sync::{mpsc, watch},
 };
@@ -54,14 +56,10 @@ pub(crate) fn build_command(
         cmd.env("SYMBIOTIC_MCP_TOKEN", &ep.bearer_token);
     }
 
-    let prompt = match &req.system_prompt_append {
-        Some(sys) if !sys.is_empty() => format!("{sys}\n\n{}", req.prompt),
-        _ => req.prompt.clone(),
-    };
     cmd.arg("--")
-        .arg(prompt)
+        .arg("-")
         .current_dir(empty_cwd)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -76,7 +74,7 @@ pub(crate) fn build_command(
 pub enum CodexEvent {
     MessageText(String),
     ToolEvent { name: String, status: String },
-    Usage(UsageReport),
+    Usage(UsageReport, CliUsage),
 }
 
 pub fn parse_stream_line(line: &str) -> Option<CodexEvent> {
@@ -109,31 +107,40 @@ pub fn parse_stream_line(line: &str) -> Option<CodexEvent> {
         }
         "turn.completed" => {
             let u = v.get("usage")?;
-            let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let cached = u
-                .get("cached_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let thinking = u
-                .get("reasoning_output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            Some(CodexEvent::Usage(UsageReport {
-                input_tokens: input,
-                output_tokens: output,
-                cache_read_tokens: cached,
-                cache_creation_tokens: 0,
-                thinking_tokens: thinking,
-                total_tokens: u
-                    .get("total_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(input + output),
-                reported_cost_usd: None,
-                cost_basis: "token_only_oauth".into(),
-                duration_ms: 0,
-                num_turns: 1,
-            }))
+            let input_opt = u.get("input_tokens").and_then(Value::as_u64);
+            let cached_opt = u.get("cached_input_tokens").and_then(Value::as_u64);
+            let output_opt = u.get("output_tokens").and_then(Value::as_u64);
+            let thinking_opt = u.get("reasoning_output_tokens").and_then(Value::as_u64);
+
+            let input = input_opt.unwrap_or(0);
+            let cached = cached_opt.unwrap_or(0);
+            let output = output_opt.unwrap_or(0);
+            let thinking = thinking_opt.unwrap_or(0);
+            Some(CodexEvent::Usage(
+                UsageReport {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cache_read_tokens: cached,
+                    cache_creation_tokens: 0,
+                    thinking_tokens: thinking,
+                    total_tokens: u
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(input + output),
+                    reported_cost_usd: None,
+                    cost_basis: "token_only_oauth".into(),
+                    duration_ms: 0,
+                    num_turns: 1,
+                },
+                CliUsage {
+                    raw_provider: u.clone(),
+                    input_tokens: input_opt,
+                    cached_input_tokens: cached_opt,
+                    cache_write_tokens: None,
+                    output_tokens: output_opt,
+                    reasoning_tokens: thinking_opt,
+                },
+            ))
         }
         _ => None,
     }
@@ -144,6 +151,7 @@ pub async fn run(
     req: &InvokeRequest,
     tx: mpsc::Sender<ServerFrame>,
     mut cancel: watch::Receiver<bool>,
+    latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
     let started = Instant::now();
     let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
@@ -165,6 +173,17 @@ pub async fn run(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
+    let prompt_bytes = match &req.system_prompt_append {
+        Some(sys) if !sys.is_empty() => format!("{sys}\n\n{}", req.prompt),
+        _ => req.prompt.clone(),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(prompt_bytes.as_bytes())
+            .await
+            .map_err(|e| format!("write codex stdin: {e}"))?;
+        let _ = stdin.shutdown().await;
+    }
     let stdout = child
         .stdout
         .take()
@@ -178,6 +197,7 @@ pub async fn run(
         num_turns: 1,
         ..Default::default()
     };
+    let mut cli_usage = CliUsage::default();
 
     loop {
         if *cancel.borrow() {
@@ -211,8 +231,10 @@ pub async fn run(
                     })
                     .await;
             }
-            Some(CodexEvent::Usage(u)) => {
+            Some(CodexEvent::Usage(u, cu)) => {
                 accumulate_usage(&mut usage, &u);
+                accumulate_cli_usage(&mut cli_usage, &cu);
+                record_latest_usage(&latest_usage, &usage, &cli_usage);
                 let _ = tx.send(ServerFrame::Usage(usage.clone())).await;
             }
             None => {}
@@ -232,22 +254,39 @@ pub async fn run(
         response: full_response,
         structured_output,
         usage,
+        cli_usage,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::Arc};
 
-    #[test]
-    fn codex_command_disables_shell_and_uses_read_only_sandbox() {
+    #[tokio::test]
+    async fn codex_driver_disables_shell_reads_stdin_and_uses_read_only_sandbox() {
         let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("run");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let args_log = dir.path().join("args.log");
+        let stdin_log = dir.path().join("stdin.log");
+        let fake_codex = dir.path().join("fake-codex.sh");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{args}"
+cat > "{stdin}"
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"i1","type":"agent_message","text":"clean diff"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tokens":5}}}}'
+"#,
+            args = args_log.display(),
+            stdin = stdin_log.display()
+        );
+        std::fs::write(&fake_codex, script).unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
         let ctx = DriverContext {
-            run_id: "r1".into(),
-            account_id: "cx1".into(),
-            binary: "codex".into(),
-            runtime_dir: dir.path().to_path_buf(),
+            binary: fake_codex,
+            runtime_dir,
             home_dir: None,
             api_key: None,
             env: BTreeMap::new(),
@@ -265,16 +304,29 @@ mod tests {
             timeout_secs: None,
             mcp_tools: vec![],
         };
-        let cmd = build_command(&ctx, &req, dir.path(), None);
-        let args: Vec<String> = cmd
-            .as_std()
-            .get_args()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.windows(2).any(|w| w == ["--disable", "shell_tool"]));
-        assert!(args.windows(2).any(|w| w == ["--disable", "unified_exec"]));
-        assert!(args.windows(2).any(|w| w == ["-s", "read-only"]));
-        assert!(args.windows(2).any(|w| w == ["--", "-flag-like"]));
+        let (tx, _rx) = mpsc::channel(16);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let latest = Arc::new(std::sync::Mutex::new(None));
+        let outcome = run(&ctx, &req, tx, cancel_rx, latest).await.unwrap();
+
+        assert_eq!(outcome.response, "clean diff");
+        let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+        let arg_lines: Vec<&str> = recorded_args.lines().collect();
+        assert!(
+            arg_lines
+                .windows(2)
+                .any(|w| w == ["--disable", "shell_tool"])
+        );
+        assert!(
+            arg_lines
+                .windows(2)
+                .any(|w| w == ["--disable", "unified_exec"])
+        );
+        assert!(arg_lines.windows(2).any(|w| w == ["-s", "read-only"]));
+        assert!(arg_lines.windows(2).any(|w| w == ["--", "-"]));
+        assert!(!recorded_args.contains("-flag-like"));
+        let recorded_stdin = std::fs::read_to_string(&stdin_log).unwrap();
+        assert_eq!(recorded_stdin, "-flag-like");
     }
 
     #[test]
@@ -286,11 +338,14 @@ mod tests {
         }
         let turn = r#"{"type":"turn.completed","usage":{"input_tokens":400,"cached_input_tokens":300,"output_tokens":50,"reasoning_output_tokens":12}}"#;
         match parse_stream_line(turn).unwrap() {
-            CodexEvent::Usage(u) => {
+            CodexEvent::Usage(u, cu) => {
                 assert_eq!(u.input_tokens, 400);
                 assert_eq!(u.cache_read_tokens, 300);
                 assert_eq!(u.output_tokens, 50);
                 assert_eq!(u.thinking_tokens, 12);
+                assert_eq!(cu.input_tokens, Some(400));
+                assert_eq!(cu.cached_input_tokens, Some(300));
+                assert_eq!(cu.cache_write_tokens, None);
             }
             other => panic!("unexpected {other:?}"),
         }

@@ -5,9 +5,13 @@
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match execute().await {
-        Ok(Some(output)) => {
+        Ok(Some((output, succeeded))) => {
             println!("{output}");
-            std::process::ExitCode::SUCCESS
+            if succeeded {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            }
         }
         Ok(None) => std::process::ExitCode::SUCCESS,
         Err(err) => {
@@ -24,7 +28,7 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(unix)]
-async fn execute() -> symbiotic_harness::Result<Option<String>> {
+async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
     use std::{env, fs, path::PathBuf};
     use symbiotic_harness::{
         HarnessClient, HarnessError,
@@ -41,9 +45,9 @@ async fn execute() -> symbiotic_harness::Result<Option<String>> {
         return Ok(None);
     }
     if cmd == "--version" {
-        return Ok(Some(format!(
-            "symbiotic-harness {}",
-            env!("CARGO_PKG_VERSION")
+        return Ok(Some((
+            format!("symbiotic-harness {}", env!("CARGO_PKG_VERSION")),
+            true,
         )));
     }
     if cmd != "run" {
@@ -63,6 +67,7 @@ async fn execute() -> symbiotic_harness::Result<Option<String>> {
     let mut json_schema: Option<PathBuf> = None;
     let mut run_id: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
+    let mut allow_shell = false;
     let mut json_out = false;
 
     while let Some(flag) = args.next() {
@@ -77,7 +82,7 @@ async fn execute() -> symbiotic_harness::Result<Option<String>> {
             "--model" => model = Some(next_val(&flag, &mut args)?),
             "--mode" => {
                 mode = match next_val(&flag, &mut args)?.as_str() {
-                    "mcp-bridge" | "mcp_bridge" => Mode::McpBridge,
+                    "mcp-bridge" => Mode::McpBridge,
                     "stateless" => Mode::Stateless,
                     other => {
                         return Err(HarnessError::InvalidInput(format!(
@@ -99,6 +104,7 @@ async fn execute() -> symbiotic_harness::Result<Option<String>> {
                     HarnessError::InvalidInput(format!("invalid --timeout-secs: {e}"))
                 })?);
             }
+            "--allow-shell" => allow_shell = true,
             "--json" => json_out = true,
             "-h" | "--help" => {
                 print_usage();
@@ -134,10 +140,11 @@ async fn execute() -> symbiotic_harness::Result<Option<String>> {
         None => None,
     };
 
-    let result = HarnessClient::invoke(
+    let result = HarnessClient::invoke_with_shell(
         &socket,
         &workspace,
         run_id.as_deref(),
+        allow_shell,
         InvokeRequest {
             family,
             model,
@@ -151,16 +158,17 @@ async fn execute() -> symbiotic_harness::Result<Option<String>> {
     )
     .await?;
 
+    let succeeded = matches!(result.status.as_str(), "success" | "end_turn");
     if json_out {
-        Ok(Some(serde_json::to_string_pretty(&result)?))
+        Ok(Some((serde_json::to_string_pretty(&result)?, succeeded)))
     } else {
-        Ok(Some(result.response))
+        Ok(Some((result.response, succeeded)))
     }
 }
 
 #[cfg(unix)]
 fn print_usage() {
     eprintln!(
-        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--json]\n  symbiotic-harness --version"
+        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--allow-shell] [--json]\n  symbiotic-harness --version"
     );
 }

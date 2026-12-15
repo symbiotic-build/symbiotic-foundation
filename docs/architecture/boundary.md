@@ -277,7 +277,12 @@ recovery deadline is defined by
 
 ## Supported modes and trusted channels
 
-Passthrough routes serve trusted same-UID hosts outside Memory's data authorization.
+Passthrough routes and native CLI sessions (`symbiotic-gateway` `cli`) serve
+trusted same-UID hosts or authenticated Spaceport worker streams outside
+Memory's data authorization. Both share `AccountAdmission` capacity/cooldown
+gates and `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord`)
+delivery without pre-dispatch spend reservations or same-attempt replay
+recovery; callers must not blindly resubmit interrupted or timed-out runs.
 
 Foundation supports embedded and service use, local and remote provider bindings,
 and keyless providers. Model execution does not require end-user login. Provider

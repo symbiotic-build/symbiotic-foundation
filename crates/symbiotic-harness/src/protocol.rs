@@ -19,6 +19,8 @@ const MAX_MODEL_LEN: usize = 128;
 const MAX_PROMPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SYSTEM_APPEND_BYTES: usize = 256 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 3600;
+/// Shared maximum serialized NDJSON frame size in bytes (excluding trailing `\n`).
+pub const MAX_NDJSON_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Execution mode requested by the worker harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +90,12 @@ impl InvokeRequest {
         {
             return Err(HarnessError::InvalidInput(
                 "timeout_secs must be within 1..=3600".into(),
+            ));
+        }
+        let encoded = serde_json::to_vec(&ClientFrame::Invoke(self.clone()))?;
+        if encoded.len() > MAX_NDJSON_FRAME_BYTES {
+            return Err(HarnessError::InvalidInput(
+                "encoded invoke frame exceeds 8 MiB limit".into(),
             ));
         }
         Ok(())
@@ -231,13 +239,46 @@ mod tests {
     }
 
     #[test]
-    fn client_and_server_frames_round_trip_ndjson() {
-        let client = ClientFrame::Invoke(base_invoke());
-        let line = serde_json::to_string(&client).unwrap();
-        let decoded: ClientFrame = serde_json::from_str(&line).unwrap();
-        assert_eq!(decoded, client);
+    fn client_and_server_frames_match_wire_json_contract() {
+        let literal_invoke = r#"{"type":"invoke","family":"agy","model":"gemini-4-carbon-low","mode":"mcp_bridge","prompt":"Inspect Cargo.toml","system_prompt_append":"Use worker tools only.","timeout_secs":60,"mcp_tools":["read_file"]}"#;
+        let decoded_invoke: ClientFrame = serde_json::from_str(literal_invoke).unwrap();
+        assert_eq!(decoded_invoke, ClientFrame::Invoke(base_invoke()));
+        assert_eq!(
+            serde_json::to_value(&decoded_invoke).unwrap(),
+            serde_json::from_str::<serde_json::Value>(literal_invoke).unwrap()
+        );
 
-        let server = ServerFrame::Completed {
+        let literal_mcp_resp = r#"{"type":"mcp_response","id":"mcp-1","status":200,"body":{"jsonrpc":"2.0","id":1,"result":{}}}"#;
+        let decoded_resp: ClientFrame = serde_json::from_str(literal_mcp_resp).unwrap();
+        assert!(matches!(
+            decoded_resp,
+            ClientFrame::McpResponse {
+                ref id,
+                status: 200,
+                ..
+            } if id == "mcp-1"
+        ));
+
+        let decoded_cancel: ClientFrame = serde_json::from_str(r#"{"type":"cancel"}"#).unwrap();
+        assert_eq!(decoded_cancel, ClientFrame::Cancel);
+
+        let literal_started = r#"{"type":"started","run_id":"r-1","family":"claude","account_id":"acct-1","driver":"claude-print"}"#;
+        let decoded_started: ServerFrame = serde_json::from_str(literal_started).unwrap();
+        assert!(matches!(
+            decoded_started,
+            ServerFrame::Started {
+                ref driver,
+                ..
+            } if driver == "claude-print"
+        ));
+
+        let literal_mcp_req = r#"{"type":"mcp_request","id":"mcp-2","body":{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#;
+        let decoded_req: ServerFrame = serde_json::from_str(literal_mcp_req).unwrap();
+        assert!(matches!(decoded_req, ServerFrame::McpRequest { ref id, .. } if id == "mcp-2"));
+
+        let literal_completed = r#"{"type":"completed","status":"end_turn","response":"OK","structured_output":{"ok":true},"usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":0,"cache_creation_tokens":0,"thinking_tokens":0,"total_tokens":120,"cost_basis":"token_only_oauth","duration_ms":0,"num_turns":0}}"#;
+        let decoded_completed: ServerFrame = serde_json::from_str(literal_completed).unwrap();
+        let expected_completed = ServerFrame::Completed {
             status: "end_turn".into(),
             response: "OK".into(),
             structured_output: Some(serde_json::json!({"ok": true})),
@@ -249,9 +290,21 @@ mod tests {
                 ..Default::default()
             },
         };
-        let line = serde_json::to_string(&server).unwrap();
-        let decoded: ServerFrame = serde_json::from_str(&line).unwrap();
-        assert_eq!(decoded, server);
+        assert_eq!(decoded_completed, expected_completed);
+        assert_eq!(
+            serde_json::to_value(&expected_completed).unwrap(),
+            serde_json::from_str::<serde_json::Value>(literal_completed).unwrap()
+        );
+
+        let literal_error = r#"{"type":"error","code":"driver_failed","message":"boom"}"#;
+        let decoded_error: ServerFrame = serde_json::from_str(literal_error).unwrap();
+        assert_eq!(
+            decoded_error,
+            ServerFrame::Error {
+                code: "driver_failed".into(),
+                message: "boom".into(),
+            }
+        );
     }
 
     #[test]

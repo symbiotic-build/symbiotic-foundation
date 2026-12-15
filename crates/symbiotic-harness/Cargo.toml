@@ -13,6 +13,7 @@ futures-util = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http2", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

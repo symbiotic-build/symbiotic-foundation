@@ -114,8 +114,8 @@ fn numeric(value: &str) -> Option<f64> {
 
 #[derive(Serialize)]
 pub(crate) struct Usage {
-    normalized: HashMap<&'static str, u64>,
-    provider: Value,
+    pub(crate) normalized: HashMap<&'static str, u64>,
+    pub(crate) provider: Value,
 }
 impl Usage {
     pub fn new(provider: &Value, trace: &symbiotic_trace::UsageTrace) -> Option<Self> {
@@ -148,22 +148,39 @@ impl Usage {
         })
     }
 
-    pub fn from_cli(usage: &symbiotic_harness::protocol::UsageReport) -> Self {
+    pub fn from_cli(cli: &CliUsage) -> Self {
         let mut normalized = HashMap::new();
-        normalized.insert("input_tokens", usage.input_tokens);
-        if usage.cache_read_tokens > 0 {
-            normalized.insert("cached_input_tokens", usage.cache_read_tokens);
+        if let Some(v) = cli.input_tokens {
+            normalized.insert("input_tokens", v);
         }
-        normalized.insert("output_tokens", usage.output_tokens);
-        if usage.thinking_tokens > 0 {
-            normalized.insert("reasoning_tokens", usage.thinking_tokens);
+        if let Some(v) = cli.cached_input_tokens {
+            normalized.insert("cached_input_tokens", v);
         }
-        let provider = serde_json::to_value(usage).unwrap_or(Value::Null);
+        if let Some(v) = cli.cache_write_tokens {
+            normalized.insert("cache_write_tokens", v);
+        }
+        if let Some(v) = cli.output_tokens {
+            normalized.insert("output_tokens", v);
+        }
+        if let Some(v) = cli.reasoning_tokens {
+            normalized.insert("reasoning_tokens", v);
+        }
         Self {
             normalized,
-            provider,
+            provider: cli.raw_provider.clone(),
         }
     }
+}
+
+/// Optional field-preserving provider usage captured by CLI drivers for `RequestRecord`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CliUsage {
+    pub raw_provider: Value,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
 }
 #[derive(Serialize)]
 pub(crate) struct RequestRecord {
@@ -284,29 +301,36 @@ impl Records {
     ) -> Result<Arc<Self>> {
         let outbox = Outbox::open(&config.state_dir)?;
         let saved: HashMap<String, String> = outbox.load_gates()?.into_iter().collect();
-        let accounts = config
-            .passthrough
-            .routes
-            .iter()
-            .map(|route| {
-                Ok((
-                    route.record_account(),
-                    Account {
-                        gate: Mutex::new(AccountGate {
-                            readings: saved
-                                .get(&route.record_account())
-                                .map(|body| serde_json::from_str(body))
-                                .transpose()
-                                .map_err(|_| GatewayError::StateUnavailable)?
-                                .unwrap_or_default(),
-                            last_refresh: None,
-                            last_usage_read: None,
-                        }),
-                        refresh: tokio::sync::Mutex::new(()),
-                    },
-                ))
+        let make_account = |scope: &str| -> Result<Account> {
+            Ok(Account {
+                gate: Mutex::new(AccountGate {
+                    readings: saved
+                        .get(scope)
+                        .map(|body| serde_json::from_str(body))
+                        .transpose()
+                        .map_err(|_| GatewayError::StateUnavailable)?
+                        .unwrap_or_default(),
+                    last_refresh: None,
+                    last_usage_read: None,
+                }),
+                refresh: tokio::sync::Mutex::new(()),
             })
-            .collect::<Result<_>>()?;
+        };
+        let mut accounts: HashMap<String, Account> = HashMap::new();
+        for route in &config.passthrough.routes {
+            let scope = route.record_account();
+            accounts
+                .entry(scope.clone())
+                .or_insert(make_account(&scope)?);
+        }
+        if let Some(ref cli) = config.cli {
+            for acc in &cli.accounts {
+                let scope = acc.record_account();
+                accounts
+                    .entry(scope.clone())
+                    .or_insert(make_account(&scope)?);
+            }
+        }
         Ok(Arc::new(Self {
             outbox,
             core_path: config.core_socket_path.clone(),

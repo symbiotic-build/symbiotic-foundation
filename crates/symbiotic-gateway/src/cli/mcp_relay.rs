@@ -28,11 +28,11 @@ use symbiotic_harness::protocol::ServerFrame;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
 
-const MAX_MCP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_BODY_BYTES: usize = 5 * 1024 * 1024;
 const MAX_PENDING_MCP_CALLS: usize = 16;
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -122,26 +122,33 @@ impl McpRelay {
         });
 
         let task = tokio::spawn(async move {
+            let mut conns = JoinSet::new();
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let _ =
-                        hyper::server::conn::http1::Builder::new()
-                            .serve_connection(
-                                TokioIo::new(stream),
-                                service_fn(move |req| {
-                                    let state = state.clone();
-                                    async move {
-                                        Ok::<_, std::convert::Infallible>(state.handle(req).await)
-                                    }
-                                }),
-                            )
-                            .await;
-                });
+                tokio::select! {
+                    biased;
+                    Some(_) = conns.join_next(), if !conns.is_empty() => {}
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            break;
+                        };
+                        let state = state.clone();
+                        conns.spawn(async move {
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(
+                                    TokioIo::new(stream),
+                                    service_fn(move |req| {
+                                        let state = state.clone();
+                                        async move {
+                                            Ok::<_, std::convert::Infallible>(state.handle(req).await)
+                                        }
+                                    }),
+                                )
+                                .await;
+                        });
+                    }
+                }
             }
+            conns.abort_all();
         });
 
         Ok((
@@ -198,10 +205,7 @@ impl RelayState {
         };
         let raw = collected.to_bytes();
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
-            return Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .body(Full::new(Bytes::new()))
-                .unwrap();
+            return empty_accepted_response();
         }
         let Ok(payload): std::result::Result<Value, _> = serde_json::from_slice(&raw) else {
             return json_response(
@@ -215,10 +219,7 @@ impl RelayState {
             .is_some_and(|m| m.starts_with("notifications/"))
             && payload.get("id").is_none();
         if is_notification {
-            return Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .body(Full::new(Bytes::new()))
-                .unwrap();
+            return empty_accepted_response();
         }
 
         let relay_id = format!("mcp-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -257,10 +258,7 @@ impl RelayState {
             Ok(Ok((status, body))) => {
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
                 if status == StatusCode::ACCEPTED {
-                    Response::builder()
-                        .status(StatusCode::ACCEPTED)
-                        .body(Full::new(Bytes::new()))
-                        .unwrap()
+                    empty_accepted_response()
                 } else {
                     json_response(status, &body)
                 }
@@ -283,13 +281,21 @@ impl RelayState {
     }
 }
 
+fn empty_accepted_response() -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::ACCEPTED;
+    response
+}
+
 fn json_response(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(bytes)))
-        .unwrap()
+    let mut response = Response::new(Full::new(Bytes::from(bytes)));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

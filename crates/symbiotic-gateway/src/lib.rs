@@ -108,7 +108,7 @@ impl Gateway {
         let cli = config
             .cli
             .as_ref()
-            .map(|c| cli::CliState::open(&config, c, passthrough.records_handle()))
+            .map(|c| cli::CliState::open(&config, c, &runtime, passthrough.records_handle()))
             .transpose()?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -136,6 +136,65 @@ impl Gateway {
     pub(crate) fn cli_state(&self) -> Option<Arc<cli::CliState>> {
         self.inner.cli.clone()
     }
+}
+
+/// Serve both the passthrough and CLI UNIX listeners concurrently with coordinated shutdown,
+/// ensuring both publish stopping state / flush active records before exiting.
+pub async fn serve_both(
+    process: Gateway,
+    pass_listener: tokio::net::UnixListener,
+    cli_listener: tokio::net::UnixListener,
+) -> Result<(), GatewayError> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).map_err(|_| GatewayError::StateUnavailable)?;
+    let mut interrupt =
+        signal(SignalKind::interrupt()).map_err(|_| GatewayError::StateUnavailable)?;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let sig_stop = stop_tx.clone();
+    tokio::spawn(async move {
+        let _ = tokio::select! {
+            r = term.recv() => r,
+            r = interrupt.recv() => r,
+        };
+        let _ = sig_stop.send(true);
+    });
+
+    let wait_stop = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        loop {
+            if *rx.borrow() {
+                return Ok::<(), GatewayError>(());
+            }
+            if rx.changed().await.is_err() {
+                return Err(GatewayError::StateUnavailable);
+            }
+        }
+    };
+
+    let pass_stop = stop_tx.clone();
+    let pass_process = process.clone();
+    let pass_rx = stop_rx.clone();
+    let pass_fut = async move {
+        let res = passthrough::serve_until(
+            pass_process,
+            pass_listener,
+            wait_stop(pass_rx),
+            passthrough::current_uid(),
+        )
+        .await;
+        let _ = pass_stop.send(true);
+        res
+    };
+    let cli_stop = stop_tx;
+    let cli_fut = async move {
+        let res = cli::serve_until(process, cli_listener, wait_stop(stop_rx), false).await;
+        let _ = cli_stop.send(true);
+        res
+    };
+
+    let (pass_res, cli_res) = tokio::join!(pass_fut, cli_fut);
+    pass_res?;
+    cli_res?;
+    Ok(())
 }
 
 struct ProcessLock(std::fs::File);
