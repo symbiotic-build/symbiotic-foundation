@@ -91,16 +91,12 @@ pub struct DriverOutcome {
 }
 
 /// Shared partial-usage tracker updated as streaming usage events arrive, so cancelled or
-/// timed-out invocations retain observed token consumption.
-pub type LatestUsage = Arc<Mutex<Option<(UsageReport, CliUsage)>>>;
+/// timed-out invocations retain observed token consumption for Core `RequestRecord`.
+pub type LatestUsage = Arc<Mutex<Option<CliUsage>>>;
 
-pub(crate) fn record_latest_usage(
-    tracker: &LatestUsage,
-    usage: &UsageReport,
-    cli_usage: &CliUsage,
-) {
+pub(crate) fn record_latest_usage(tracker: &LatestUsage, cli_usage: &CliUsage) {
     let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((usage.clone(), cli_usage.clone()));
+    *guard = Some(cli_usage.clone());
 }
 
 /// Dispatch an invocation to the selected native CLI driver.

@@ -149,6 +149,15 @@ fn parse_snake_usage(v: &Value) -> Option<(UsageReport, CliUsage)> {
         .get("total_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(input + output + cache_read + cache_write + thinking);
+    let total_input_opt = match (input_opt, cache_read_opt, cache_write_opt) {
+        (None, None, None) => None,
+        _ => Some(input + cache_read + cache_write),
+    };
+    let total_output_opt = match (output_opt, thinking_opt) {
+        (None, None) => None,
+        _ => Some(output + thinking),
+    };
+
     Some((
         UsageReport {
             input_tokens: input,
@@ -164,10 +173,10 @@ fn parse_snake_usage(v: &Value) -> Option<(UsageReport, CliUsage)> {
         },
         CliUsage {
             raw_provider: v.clone(),
-            input_tokens: input_opt,
+            input_tokens: total_input_opt,
             cached_input_tokens: cache_read_opt,
             cache_write_tokens: cache_write_opt,
-            output_tokens: output_opt,
+            output_tokens: total_output_opt,
             reasoning_tokens: thinking_opt,
         },
     ))
@@ -245,7 +254,7 @@ pub async fn run(
             Some(AgyPrintEvent::Usage(u, cu)) => {
                 accumulate_usage(&mut usage, &u);
                 accumulate_cli_usage(&mut cli_usage, &cu);
-                record_latest_usage(&latest_usage, &usage, &cli_usage);
+                record_latest_usage(&latest_usage, &cli_usage);
                 let _ = tx.send(ServerFrame::Usage(usage.clone())).await;
             }
             Some(AgyPrintEvent::Result {
@@ -264,7 +273,7 @@ pub async fn run(
                 if let Some((u, cu)) = res_usage {
                     accumulate_usage(&mut usage, &u);
                     accumulate_cli_usage(&mut cli_usage, &cu);
-                    record_latest_usage(&latest_usage, &usage, &cli_usage);
+                    record_latest_usage(&latest_usage, &cli_usage);
                 }
             }
             None => {}
@@ -321,8 +330,13 @@ mod tests {
                 assert_eq!(u.cache_read_tokens, 1);
                 assert_eq!(u.total_tokens, 17);
                 assert_eq!(u.duration_ms, 1250);
-                assert_eq!(cu.input_tokens, Some(10));
+                assert_eq!(cu.input_tokens, Some(11));
+                assert_eq!(cu.cached_input_tokens, Some(1));
                 assert_eq!(cu.cache_write_tokens, None);
+                assert_eq!(cu.output_tokens, Some(6));
+                assert_eq!(cu.reasoning_tokens, Some(4));
+                assert_eq!(cu.raw_provider["input_tokens"], 10);
+                assert_eq!(cu.raw_provider["output_tokens"], 2);
             }
             other => panic!("unexpected {other:?}"),
         }

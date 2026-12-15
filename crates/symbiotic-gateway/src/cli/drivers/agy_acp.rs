@@ -259,7 +259,7 @@ pub async fn run(
     if let Some((u, raw_u)) = prompt_res.get("usage").and_then(parse_acp_usage) {
         accumulate_usage(&mut usage, &u);
         accumulate_cli_usage(&mut cli_usage, &raw_u);
-        record_latest_usage(&latest_usage, &usage, &cli_usage);
+        record_latest_usage(&latest_usage, &cli_usage);
     }
     if full_response.is_empty()
         && let Some(text) = prompt_res.get("response").and_then(Value::as_str)
@@ -484,7 +484,7 @@ async fn handle_session_update(
             {
                 accumulate_usage(usage, &turn_usage);
                 accumulate_cli_usage(cli_usage, &turn_cli);
-                record_latest_usage(latest_usage, usage, cli_usage);
+                record_latest_usage(latest_usage, cli_usage);
                 let _ = tx.send(ServerFrame::Usage(usage.clone())).await;
             }
         }
@@ -548,6 +548,10 @@ pub fn parse_acp_usage(val: &Value) -> Option<(UsageReport, CliUsage)> {
         .get("totalTokens")
         .and_then(Value::as_u64)
         .unwrap_or(input + output + cache_read + cache_write + thought);
+    let total_output_opt = match (output_opt, thought_opt) {
+        (None, None) => None,
+        _ => Some(output + thought),
+    };
     Some((
         UsageReport {
             input_tokens: input,
@@ -566,7 +570,7 @@ pub fn parse_acp_usage(val: &Value) -> Option<(UsageReport, CliUsage)> {
             input_tokens: input_opt,
             cached_input_tokens: cache_read_opt,
             cache_write_tokens: cache_write_opt,
-            output_tokens: output_opt,
+            output_tokens: total_output_opt,
             reasoning_tokens: thought_opt,
         },
     ))
@@ -719,6 +723,10 @@ done
         assert_eq!(outcome.usage.output_tokens, 5);
         assert_eq!(outcome.usage.thinking_tokens, 3);
         assert_eq!(outcome.usage.total_tokens, 20);
+        assert_eq!(outcome.cli_usage.input_tokens, Some(12));
+        assert_eq!(outcome.cli_usage.output_tokens, Some(8));
+        assert_eq!(outcome.cli_usage.reasoning_tokens, Some(3));
+        assert_eq!(outcome.cli_usage.raw_provider["outputTokens"], 5);
 
         let perms = std::fs::read_to_string(&log_perm).unwrap();
         let mut lines = perms.lines();

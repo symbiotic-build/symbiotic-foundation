@@ -268,6 +268,7 @@ impl Sources {
 #[derive(Default)]
 struct AccountGate {
     readings: HashMap<String, Sources>,
+    initial_synced: bool,
     last_refresh: Option<Instant>,
     last_usage_read: Option<Instant>,
 }
@@ -310,6 +311,7 @@ impl Records {
                         .transpose()
                         .map_err(|_| GatewayError::StateUnavailable)?
                         .unwrap_or_default(),
+                    initial_synced: false,
                     last_refresh: None,
                     last_usage_read: None,
                 }),
@@ -454,30 +456,41 @@ impl Records {
                 .lock()
                 .map_err(|_| GatewayError::StateUnavailable)?;
             let closed = gate.closed(name, (self.clock)());
-            gate.last_refresh.is_none()
+            !gate.initial_synced
                 || (closed
                     && gate
                         .last_refresh
-                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(10)))
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(10)))
         };
         if refresh {
-            account
-                .gate
-                .lock()
-                .map_err(|_| GatewayError::StateUnavailable)?
-                .last_refresh = Some(Instant::now());
             let result = async {
                 let mut core = Core::connect(&self.core_path).await?;
                 let reply = core.call("budget.get", json!({"account": name})).await?;
                 self.budgets(&reply["ok"]["budgets"])
             };
             match tokio::time::timeout(Duration::from_secs(2), result).await {
-                Ok(Ok(())) => {}
-                _ => tracing::warn!(
-                    code = "budget_refresh_failed",
-                    account = name,
-                    "quota refresh failed"
-                ),
+                Ok(Ok(())) => {
+                    let mut gate = account
+                        .gate
+                        .lock()
+                        .map_err(|_| GatewayError::StateUnavailable)?;
+                    gate.initial_synced = true;
+                    gate.last_refresh = Some(Instant::now());
+                }
+                _ => {
+                    let mut gate = account
+                        .gate
+                        .lock()
+                        .map_err(|_| GatewayError::StateUnavailable)?;
+                    if gate.initial_synced || gate.closed(name, (self.clock)()) {
+                        gate.last_refresh = Some(Instant::now());
+                    }
+                    tracing::warn!(
+                        code = "budget_refresh_failed",
+                        account = name,
+                        "quota refresh failed"
+                    );
+                }
             }
         }
         if let Some(reader) = usage_reader {

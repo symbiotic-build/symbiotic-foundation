@@ -261,6 +261,14 @@ HTTP passthrough:
   `codex-exec` support `mcp_bridge`; only `agy-print`, `claude-print`, and
   `codex-exec` support `json_schema`. `api_key_file` is rejected for Antigravity
   drivers (which require signed-in `home_dir` state).
+- **Driver and frame limits:** `cli.max_connections` is configurable (defaults to
+  `64`). NDJSON frames on `/agent/streams/harness` and loopback HTTP `McpRelay`
+  JSON-RPC bodies are both capped at **16 MiB** (`MAX_NDJSON_FRAME_BYTES` /
+  `MAX_MCP_BODY_BYTES`) to accommodate worst-case JSON escaping of 2 MiB worker
+  file writes. Before account admission, `agy-print` refuses a combined
+  `prompt` + `system_prompt_append` exceeding **64 KiB** (`MAX_ARGV_ELEMENT_BYTES`),
+  and `claude-print` refuses an encoded inline `--json-schema` exceeding **64 KiB**
+  (`invalid_input`).
 - **Credential custody & threat model:** accounts authenticate under per-account
   `home_dir` or owner-only `api_key_file` (`SecretSource::OwnerOnlyFile`) on the
   control side behind optional `egress_proxy` (`HTTP_PROXY`/`HTTPS_PROXY`);
@@ -271,23 +279,39 @@ HTTP passthrough:
   - Spaceport-forwarded ingress (`group_readable: true`, `0750`/`02750` group dir
     / `0660` socket) relies on OS group membership + Spaceport's control proxy to
     strip client headers and inject verified `x-symbiotic-machine` and `x-symbiotic-run`.
-- **Single admission & quota gate:** account concurrency slots and durable
-  cooldowns are owned by `symbiotic-ai-runtime::AccountAdmission`. Codex accounts
-  additionally enforce `Records::closed` (recording `status: 402`,
-  `refused: "quota_exhausted"`). Completed, cancelled, failed, and interrupted
-  runs record field-preserving provider usage (`provider`) plus normalized core
-  counters (`normalized`, using Anthropic additive `input_tokens` and
-  `cache_write_tokens` for Claude) under restart-unique UUID `request_id`s in
+- **Single admission, shared-account policy, and quota gate:** account concurrency
+  slots and durable cooldowns are owned by `symbiotic-ai-runtime::AccountAdmission`.
+  Co-hosting a native CLI account with a passthrough route sharing the same
+  unshared `(tenant, account)` is supported **only when both use matching
+  unpaced policies** (`requests_per_minute: null`, `rate_burst_seconds: 0`, and
+  equal `max_in_flight`); paced passthrough routes sharing an account must use
+  distinct account names or `account_sharing_key` (mismatches fail startup
+  validation). Codex accounts additionally enforce `Records::closed` (recording
+  `status: 402`, `refused: "quota_exhausted"`), leaving failed initial Core lookups
+  unsynced so later requests re-query Core once Core returns online. Completed,
+  cancelled, failed, and timed-out runs record field-preserving provider usage
+  (`provider`) plus normalized core counters (`normalized`, with Anthropic and
+  Antigravity additive totals) under restart-unique UUID `request_id`s in
   `outbox.sqlite`.
 - **Reverse MCP relay:** in `mcp-bridge` mode, `cli::mcp_relay` exposes an
-  ephemeral HTTP MCP endpoint multiplexed over the active `/agent/streams/harness`
-  session so native CLIs execute workspace tools inside `symbiotic-harness`.
+  ephemeral loopback HTTP MCP endpoint (`DEFAULT_CALL_TIMEOUT = 120s`, returning
+  HTTP `504` `worker_mcp_timeout` to the native CLI on timeout) multiplexed over
+  the active `/agent/streams/harness` session so native CLIs execute workspace
+  tools inside `symbiotic-harness`.
 
 ### Complete Direct Setup Example
 
-1. Sign into `agy` under an isolated control-side `home_dir` (e.g.
-   `/var/lib/symbiotic-gateway/homes/agy-1` owned `0700`), create `state_dir`
-   and `runtime_root` (`0700`), and write a `0600` gateway config:
+1. Provision gateway-owned directories (`0700`), sign into `agy` under
+   `/var/lib/symbiotic-gateway/homes/agy-1`, and write a `0600` config:
+
+```sh
+install -d -m 0700 \
+  /var/lib/symbiotic-gateway/state \
+  /var/lib/symbiotic-gateway/run \
+  /var/lib/symbiotic-gateway/runtime \
+  /var/lib/symbiotic-gateway/homes/agy-1
+install -d -m 0750 /etc/symbiotic
+```
 
 ```json
 {
@@ -320,6 +344,21 @@ HTTP passthrough:
 }
 ```
 
+2. Launch `symbiotic-gateway` and invoke a matching worker request:
+
+```sh
+symbiotic-gateway /etc/symbiotic/gateway.json &
+
+symbiotic-harness run \
+  --socket /var/lib/symbiotic-gateway/run/harness.sock \
+  --workspace /path/to/workspace \
+  --family agy \
+  --mode mcp-bridge \
+  --prompt "Read hello.txt and summarize"
+# Exits 0 and prints the final assistant response (or `--json` HarnessResult)
+# while flushing a `cli-<uuid>` RequestRecord to state_dir/outbox.sqlite.
+```
+
 For Spaceport hops, provision `cli.socket_path` in a `0750`/`02750` group-shared
 directory with `group_readable: true`, point `spaceport-control`'s
 `harness_upstream` at that socket, and point workers at
@@ -327,16 +366,51 @@ directory with `group_readable: true`, point `spaceport-control`'s
 
 ### Naming Conventions, Failure Modes, and Acceptance Evidence
 
-- **Conventions:** frame `type` tags and error codes use `snake_case`
-  (`unsupported_mode`, `unsupported_json_schema`, `quota_exhausted`,
-  `account_unavailable`, `invalid_input`, `driver_failed`, `invocation_timed_out`);
-  CLI config `driver` names and CLI flags use `kebab-case` (`agy-acp`,
-  `agy-print`, `claude-print`, `codex-exec`, `--allow-shell`, `--mode mcp-bridge`).
-- **Recovery actions:** callers may immediately retry `account_unavailable` or fix
-  configuration for `unsupported_mode` / `unsupported_json_schema` /
-  `quota_exhausted`; do **not** blindly resubmit after `driver_failed` or
-  `invocation_timed_out` because provider work may have incurred usage without
-  same-attempt replay recovery.
-- **Verification:** checked by `cli::tests::*` in `crates/symbiotic-gateway/src/cli/mod.rs`,
-  `crates/symbiotic-gateway/src/cli/drivers/*.rs`, `crates/symbiotic-gateway/src/cli/mcp_relay.rs`,
-  and `crates/symbiotic-harness/src/lib.rs` (plus `symbiotic-gateway quota [--binary <path>]`).
+- **Conventions:** JSON configuration keys, wire frame JSON fields, wire `type`
+  tags, and wire error codes use `snake_case` (`family_not_configured`,
+  `account_unavailable`, `unsupported_mode`, `unsupported_json_schema`,
+  `invalid_input`, `quota_exhausted`, `gateway_stopping`, `driver_failed`,
+  `invocation_timed_out`); CLI config `driver` values and CLI flags use
+  `kebab-case` (`agy-acp`, `agy-print`, `claude-print`, `codex-exec`,
+  `--allow-shell`, `--mode mcp-bridge`).
+- **Recovery actions:**
+  - `account_unavailable`: temporary busy or cooldown refusal; retry with backoff.
+  - `family_not_configured`, `unsupported_mode`, `unsupported_json_schema`,
+    `invalid_input`: permanent for the current config/request; fix gateway config
+    or caller arguments before retrying.
+  - `quota_exhausted`: wait for the provider window reset, route via an
+    authorized alternate account, or record a Core operator `over_limit_allowed`
+    decision (passthrough/CLI route config edits do not clear Core-owned exhaustion).
+  - `gateway_stopping`: listener is shutting down; wait for replacement listener
+    before submitting new invocations.
+  - `driver_failed`, `invocation_timed_out`, premature stream EOF, and `McpRelay`
+    120s tool timeout (`HTTP 504` `worker_mcp_timeout` returned to native CLI):
+    **uncertain work** — provider usage or workspace tool effects may already have
+    occurred without same-attempt replay recovery; inspect workspace and Core
+    records before starting a new invocation.
+- **Verification matrix (maintained named tests):**
+  - Wire codec & validation: `protocol::tests::client_and_server_frames_match_wire_json_contract`,
+    `protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`,
+    `cli::tests::driver_kind_deserializes_canonical_documented_names`.
+  - Config, shared-account policy & worker defaults:
+    `cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`,
+    `cli::tests::cli_config_validates_shared_account_policies_with_passthrough`,
+    `symbiotic_harness::tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`.
+  - Full-duplex MCP bridge & restart-unique outbox records:
+    `cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`.
+  - Saturation, sibling cooldown persistence, Core quota gate, and offline recovery:
+    `cli::tests::cli_pool_uses_runtime_admission_preserves_cooldowns_and_classifies_unsupported`,
+    `cli::tests::codex_cli_account_honors_quota_gate_refusal`,
+    `cli::tests::gateway_cli_socket_enforces_saturation_and_cooldown_refusals`,
+    `cli::tests::gateway_cli_codex_quota_refusal_via_core_socket_and_offline_recovery`.
+  - Timeout error code, partial usage capture, and clean shutdown task drain:
+    `cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`,
+    `cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`.
+  - Native drivers, ACP permissions, usage projection, and 2 MiB escape-heavy MCP relay:
+    `cli::drivers::agy_acp::tests::{evaluate_permission_only_allows_worker_mcp_and_local_worker_schemas,acp_stdio_session_gates_permissions_and_collects_usage}`,
+    `cli::drivers::agy_print::tests::parses_agy_print_ndjson_events`,
+    `cli::drivers::claude::tests::claude_driver_enforces_flags_on_launched_child_and_passes_prompt_via_stdin`,
+    `cli::drivers::codex::tests::{codex_driver_disables_shell_reads_stdin_and_uses_read_only_sandbox,parses_codex_exec_jsonl_events}`,
+    `cli::mcp_relay::tests::{mcp_relay_enforces_bearer_and_routes_rpc,mcp_relay_forwards_escape_heavy_2mib_write_file_to_worker}`.
+  - Worker confinement, exact-200 search completeness, shell bounds & process-group kill:
+    `symbiotic_harness::tests::{workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths,worker_mcp_server_exercises_all_tools_and_scrubs_secrets,search_files_reports_incomplete_when_match_bound_reached,search_files_searches_regular_file_named_target_and_skips_excluded_dirs,run_command_caps_both_stdout_and_stderr_through_tool_handler,run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout,write_file_and_frame_encoding_support_escape_heavy_2mib_payload}`.
