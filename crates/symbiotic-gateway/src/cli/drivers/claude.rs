@@ -316,7 +316,7 @@ pub async fn run(
                 }
                 accumulate_usage(&mut usage, &res_usage);
                 accumulate_cli_usage(&mut cli_usage, &res_cli);
-                record_latest_usage(&latest_usage, &usage, &cli_usage);
+                record_latest_usage(&latest_usage, &cli_usage);
             }
             None => {}
         }

@@ -11,9 +11,11 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 serde_json = "1"
 symbiotic-agent = { path = "../crates/symbiotic-agent" }
+symbiotic-gateway = { path = "../crates/symbiotic-gateway" }
 symbiotic-harness = { path = "../crates/symbiotic-harness" }
 symbiotic-model = { path = "../crates/symbiotic-model", default-features = false }
 tempfile = "3"
+tokio = { version = "1", features = ["rt"] }
 
 # Its own workspace: the fuzz build needs nightly sanitizer flags the main workspace never uses.
 [workspace]

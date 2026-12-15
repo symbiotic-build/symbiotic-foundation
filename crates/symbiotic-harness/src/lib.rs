@@ -425,12 +425,21 @@ impl WorkerMcpServer {
                 output.push('\n');
             }
             output.push_str(&format!(
-                "[search incomplete: matches={}, files_scanned={}, hit_match_limit={}, hit_file_limit={}, skipped_files={}]",
+                "[search incomplete: matches={}, files_scanned={}, hit_match_limit={}, hit_file_limit={}, skipped_files={}, excluded_dirs_skipped={}]",
                 matches.len(),
                 stats.scanned_files,
                 stats.hit_match_limit,
                 stats.hit_file_limit,
-                stats.skipped_files
+                stats.skipped_files,
+                stats.skipped_excluded_dirs
+            ));
+        } else if stats.skipped_excluded_dirs > 0 {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[search scope note: excluded_dirs_skipped={} (.git, target)]",
+                stats.skipped_excluded_dirs
             ));
         }
         Ok(output)
@@ -443,28 +452,14 @@ impl WorkerMcpServer {
         out: &mut Vec<String>,
         stats: &mut SearchStats,
     ) -> Result<()> {
-        if out.len() >= MAX_SEARCH_MATCHES {
-            stats.hit_match_limit = true;
-            return Ok(());
-        }
-        if stats.scanned_files >= MAX_SEARCH_FILES {
-            stats.hit_file_limit = true;
+        if stats.hit_match_limit || stats.hit_file_limit {
             return Ok(());
         }
         let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            if out.len() >= MAX_SEARCH_MATCHES {
-                stats.hit_match_limit = true;
+            if stats.hit_match_limit || stats.hit_file_limit {
                 break;
-            }
-            if stats.scanned_files >= MAX_SEARCH_FILES {
-                stats.hit_file_limit = true;
-                break;
-            }
-            let name = entry.file_name();
-            if name == ".git" || name == "target" {
-                continue;
             }
             let Ok(ft) = entry.file_type() else {
                 stats.skipped_files += 1;
@@ -474,10 +469,19 @@ impl WorkerMcpServer {
                 stats.skipped_files += 1;
                 continue;
             }
+            let name = entry.file_name();
             let path = entry.path();
             if ft.is_dir() {
+                if name == ".git" || name == "target" {
+                    stats.skipped_excluded_dirs += 1;
+                    continue;
+                }
                 self.search_walk(&path, pattern, out, stats)?;
             } else if ft.is_file() {
+                if stats.scanned_files >= MAX_SEARCH_FILES {
+                    stats.hit_file_limit = true;
+                    break;
+                }
                 stats.scanned_files += 1;
                 let Ok(meta) = entry.metadata() else {
                     stats.skipped_files += 1;
@@ -494,10 +498,11 @@ impl WorkerMcpServer {
                 let rel = path.strip_prefix(&self.jail.root).unwrap_or(&path);
                 for (idx, line) in text.lines().enumerate() {
                     if line.contains(pattern) {
-                        out.push(format!("{}:{}:{}", rel.display(), idx + 1, line));
-                        if out.len() >= MAX_SEARCH_MATCHES {
+                        if out.len() < MAX_SEARCH_MATCHES {
+                            out.push(format!("{}:{}:{}", rel.display(), idx + 1, line));
+                        } else {
                             stats.hit_match_limit = true;
-                            break;
+                            return Ok(());
                         }
                     }
                 }
@@ -591,6 +596,7 @@ struct SearchStats {
     hit_match_limit: bool,
     hit_file_limit: bool,
     skipped_files: usize,
+    skipped_excluded_dirs: usize,
 }
 
 struct ProcessGroupGuard {
@@ -715,7 +721,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "search_files",
-            "description": "Search workspace text files for an exact substring pattern.",
+            "description": "Search workspace text files for an exact substring pattern. Excludes `.git/` and `target/` directories (regular files with those names are still searched) and reports omitted directories, skipped files, or cap truncation explicitly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -759,6 +765,20 @@ pub struct HarnessResult {
 /// Client connecting from a worker sandbox over HTTP/2 `h2c` to `harness.sock` or `cli.sock`.
 pub struct HarnessClient;
 
+/// Serialize a `ClientFrame` once into an NDJSON line (with trailing `\n`), enforcing `MAX_NDJSON_FRAME_BYTES`
+/// on the encoded frame payload excluding `\n`.
+fn encode_ndjson_line(frame: &ClientFrame) -> Result<Bytes> {
+    let mut encoded = serde_json::to_vec(frame)?;
+    if encoded.len() > MAX_NDJSON_FRAME_BYTES {
+        return Err(HarnessError::InvalidInput(format!(
+            "encoded frame exceeds {} MiB limit",
+            MAX_NDJSON_FRAME_BYTES / (1024 * 1024)
+        )));
+    }
+    encoded.push(b'\n');
+    Ok(Bytes::from(encoded))
+}
+
 impl HarnessClient {
     /// Execute one invocation end-to-end with file-only workspace tools (`allow_shell = false`).
     pub async fn invoke(
@@ -778,12 +798,13 @@ impl HarnessClient {
         allow_shell: bool,
         mut request: InvokeRequest,
     ) -> Result<HarnessResult> {
-        request.validate()?;
-        let jail = WorkspaceJail::new(workspace_root)?;
-        let mcp_server = WorkerMcpServer::with_shell(jail, allow_shell);
         if request.mcp_tools.is_empty() && request.mode == Mode::McpBridge {
             request.mcp_tools = WorkerMcpServer::tool_names_for(allow_shell);
         }
+        request.validate()?;
+        let invoke_line = encode_ndjson_line(&ClientFrame::Invoke(request))?;
+        let jail = WorkspaceJail::new(workspace_root)?;
+        let mcp_server = WorkerMcpServer::with_shell(jail, allow_shell);
 
         let stream = UnixStream::connect(socket_path).await.map_err(|e| {
             HarnessError::Protocol(format!("connect {}: {e}", socket_path.display()))
@@ -794,20 +815,10 @@ impl HarnessClient {
                 .map_err(|e| HarnessError::Protocol(format!("h2c handshake failed: {e}")))?;
         let conn_task = tokio::spawn(conn);
 
-        let (tx, mut rx) = mpsc::channel::<ClientFrame>(64);
+        let (tx, mut rx) = mpsc::channel::<Bytes>(64);
         let body_stream = poll_fn(move |cx| match rx.poll_recv(cx) {
-            std::task::Poll::Ready(Some(frame)) => {
-                let mut line = serde_json::to_string(&frame)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                if line.len() > MAX_NDJSON_FRAME_BYTES {
-                    return std::task::Poll::Ready(Some(Err(std::io::Error::other(
-                        "client_frame_too_large",
-                    ))));
-                }
-                line.push('\n');
-                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(Bytes::from(
-                    line,
-                )))))
+            std::task::Poll::Ready(Some(line)) => {
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(line))))
             }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -825,7 +836,7 @@ impl HarnessClient {
             .body(StreamBody::new(body_stream))
             .map_err(|e| HarnessError::Protocol(format!("build_request: {e}")))?;
 
-        tx.send(ClientFrame::Invoke(request))
+        tx.send(invoke_line)
             .await
             .map_err(|_| HarnessError::Protocol("send_invoke_failed".into()))?;
 
@@ -883,32 +894,33 @@ impl HarnessClient {
                             return;
                         };
                         let rpc_id = body.get("id").cloned();
-                        let (mut status, mut resp_body) = srv.handle_rpc(&body).await;
-                        let candidate = ClientFrame::McpResponse {
+                        let (status, resp_body) = srv.handle_rpc(&body).await;
+                        let line = match encode_ndjson_line(&ClientFrame::McpResponse {
                             id: id.clone(),
                             status,
-                            body: resp_body.clone(),
+                            body: resp_body,
+                        }) {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                let fallback = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id.unwrap_or(Value::Null),
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "tool_response_too_large"
+                                    }
+                                });
+                                let Ok(bytes) = encode_ndjson_line(&ClientFrame::McpResponse {
+                                    id,
+                                    status: 200,
+                                    body: fallback,
+                                }) else {
+                                    return;
+                                };
+                                bytes
+                            }
                         };
-                        if serde_json::to_vec(&candidate)
-                            .is_ok_and(|v| v.len() > MAX_NDJSON_FRAME_BYTES)
-                        {
-                            status = 200;
-                            resp_body = json!({
-                                "jsonrpc": "2.0",
-                                "id": rpc_id.unwrap_or(Value::Null),
-                                "error": {
-                                    "code": -32000,
-                                    "message": "tool_response_too_large"
-                                }
-                            });
-                        }
-                        let _ = reply_tx
-                            .send(ClientFrame::McpResponse {
-                                id,
-                                status,
-                                body: resp_body,
-                            })
-                            .await;
+                        let _ = reply_tx.send(line).await;
                     });
                 }
                 ServerFrame::Completed {
@@ -1026,7 +1038,6 @@ mod tests {
             .await;
         assert_eq!(big_resp.1["result"]["isError"], json!(true));
 
-        let srv_shell = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
         let disabled_resp = srv
             .handle_rpc(&json!({
                 "jsonrpc": "2.0", "id": 6, "method": "tools/call",
@@ -1072,38 +1083,178 @@ mod tests {
         assert_eq!(trailing_resp.1["result"]["isError"], json!(false));
         assert!(dir.path().join("report.txt ").is_file());
         assert!(!dir.path().join("report.txt").exists());
-
-        let cmd_resp = srv_shell
-            .handle_rpc(&json!({
-                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
-                "params": {"name": "run_command", "arguments": {"command": "printf '%s' \"${OPENAI_API_KEY:-scrubbed}:${SYMBIOTIC_VAULT_KEY:-scrubbed}\""}}
-            }))
-            .await;
-        assert!(
-            cmd_resp.1["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("scrubbed:scrubbed")
-        );
     }
 
     #[tokio::test]
     async fn search_files_reports_incomplete_when_match_bound_reached() {
         let dir = tempfile::tempdir().unwrap();
-        let mut lines = String::new();
-        for i in 0..(MAX_SEARCH_MATCHES + 10) {
-            lines.push_str(&format!("needle line {i}\n"));
+        let exact_dir = dir.path().join("exact_dir");
+        fs::create_dir_all(&exact_dir).unwrap();
+        let mut exact_lines = String::new();
+        for i in 0..MAX_SEARCH_MATCHES {
+            exact_lines.push_str(&format!("exact line {i}\n"));
         }
-        fs::write(dir.path().join("many.txt"), lines).unwrap();
+        fs::write(exact_dir.join("exact.txt"), exact_lines).unwrap();
+
+        let mut over_lines = String::new();
+        for i in 0..(MAX_SEARCH_MATCHES + 10) {
+            over_lines.push_str(&format!("needle line {i}\n"));
+        }
+        fs::write(dir.path().join("many.txt"), over_lines).unwrap();
+
         let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
-        let resp = srv
+        let exact_resp = srv
             .handle_rpc(&json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "search_files", "arguments": {"pattern": "exact line", "path": "exact_dir"}}
+            }))
+            .await;
+        assert_eq!(exact_resp.1["result"]["isError"], json!(false));
+        let exact_text = exact_resp.1["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !exact_text.contains("search incomplete"),
+            "exact 200 matches must be complete: {exact_text}"
+        );
+        assert_eq!(exact_text.lines().count(), MAX_SEARCH_MATCHES);
+
+        let resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {"name": "search_files", "arguments": {"pattern": "needle"}}
             }))
             .await;
         let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("hit_match_limit=true"));
+    }
+
+    #[tokio::test]
+    async fn search_files_searches_regular_file_named_target_and_skips_excluded_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("target")).unwrap();
+        fs::write(dir.path().join("target/generated.rs"), "needle inside dir").unwrap();
+
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        fs::create_dir_all(dir.path().join("nested")).unwrap();
+        let write_resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "write_file", "arguments": {"path": "nested/target", "content": "needle inside regular file"}}
+            }))
+            .await;
+        assert_eq!(write_resp.1["result"]["isError"], json!(false));
+
+        let resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "search_files", "arguments": {"pattern": "needle"}}
+            }))
+            .await;
+        let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("nested/target:1:needle inside regular file"),
+            "regular file named target was skipped: {text}"
+        );
+        assert!(
+            text.contains("excluded_dirs_skipped=1"),
+            "excluded target dir omission should be reported: {text}"
+        );
+        assert!(!text.contains("generated.rs"));
+    }
+
+    #[tokio::test]
+    async fn run_command_caps_both_stdout_and_stderr_through_tool_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+        let resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_command",
+                    "arguments": {
+                        "command": "head -c 80000 /dev/zero | tr '\\0' 'A'; head -c 80000 /dev/zero | tr '\\0' 'B' >&2"
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(resp.1["result"]["isError"], json!(false));
+        let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
+        let (_, body) = text.split_once("--- stdout ---\n").unwrap();
+        let (out_part, err_part) = body.split_once("\n--- stderr ---\n").unwrap();
+        assert!(
+            out_part.ends_with("...[truncated]"),
+            "stdout missing truncation marker"
+        );
+        assert!(
+            err_part.ends_with("...[truncated]"),
+            "stderr missing truncation marker"
+        );
+        assert!(out_part.len() < 70_000);
+        assert!(err_part.len() < 70_000);
+    }
+
+    #[tokio::test]
+    async fn invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = InvokeRequest {
+            family: "agy".into(),
+            model: None,
+            mode: Mode::McpBridge,
+            prompt: "check".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: None,
+            mcp_tools: vec![],
+        };
+        let baseline_len = serde_json::to_vec(&ClientFrame::Invoke(req.clone()))
+            .unwrap()
+            .len();
+        let pad_len = MAX_NDJSON_FRAME_BYTES - baseline_len - 40;
+        req.json_schema = Some(json!({ "pad": "x".repeat(pad_len) }));
+        // Without default mcp_tools, frame fits under MAX_NDJSON_FRAME_BYTES:
+        let raw_len = serde_json::to_vec(&ClientFrame::Invoke(req.clone()))
+            .unwrap()
+            .len();
+        assert!(raw_len <= MAX_NDJSON_FRAME_BYTES, "raw_len={raw_len}");
+
+        // Nonexistent socket proves rejection happens cleanly before UnixStream::connect.
+        let missing_sock = dir.path().join("does-not-exist.sock");
+        let err = HarnessClient::invoke(&missing_sock, dir.path(), None, req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HarnessError::InvalidInput(_)),
+            "expected local InvalidInput before connect, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_and_frame_encoding_support_escape_heavy_2mib_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        let content = "\u{0001}".repeat(MAX_FILE_WRITE_BYTES);
+        let resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_file",
+                    "arguments": {
+                        "path": "escaped.bin",
+                        "content": content,
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(resp.1["result"]["isError"], json!(false));
+        assert_eq!(
+            fs::read(dir.path().join("escaped.bin")).unwrap().len(),
+            MAX_FILE_WRITE_BYTES
+        );
     }
 
     #[tokio::test]
@@ -1153,11 +1304,18 @@ mod tests {
         let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("unset:unset:unset"), "unexpected env: {text}");
 
+        let pid_file = dir.path().join("child.pid");
         let started = std::time::Instant::now();
         let timed = srv
             .handle_rpc(&json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "run_command", "arguments": {"command": "sleep 20 & wait", "timeout_secs": 1}}
+                "params": {
+                    "name": "run_command",
+                    "arguments": {
+                        "command": "sleep 20 & echo $! > child.pid; wait",
+                        "timeout_secs": 1
+                    }
+                }
             }))
             .await;
         assert_eq!(timed.1["result"]["isError"], json!(true));
@@ -1168,5 +1326,20 @@ mod tests {
                 .contains("command_timed_out")
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .expect("descendant should have recorded its PID before timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let rc = unsafe { libc::kill(pid, 0) };
+            assert_eq!(rc, -1, "descendant pid {pid} should not still be alive");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH),
+                "expected ESRCH for dead descendant pid {pid}"
+            );
+        }
     }
 }

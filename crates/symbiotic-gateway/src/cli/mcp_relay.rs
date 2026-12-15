@@ -24,7 +24,7 @@ use std::{
     },
     time::Duration,
 };
-use symbiotic_harness::protocol::ServerFrame;
+use symbiotic_harness::protocol::{MAX_NDJSON_FRAME_BYTES, ServerFrame};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -32,7 +32,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const MAX_MCP_BODY_BYTES: usize = 5 * 1024 * 1024;
+const MAX_MCP_BODY_BYTES: usize = MAX_NDJSON_FRAME_BYTES;
 const MAX_PENDING_MCP_CALLS: usize = 16;
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -166,6 +166,20 @@ impl McpRelay {
     }
 }
 
+/// Decode a bounded HTTP MCP request body into an optional JSON-RPC value (`None` for
+/// whitespace-only empty bodies, which map to 202 Accepted).
+pub fn decode_mcp_body(raw: &[u8]) -> std::result::Result<Option<Value>, &'static str> {
+    if raw.len() > MAX_MCP_BODY_BYTES {
+        return Err("mcp_body_invalid");
+    }
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    serde_json::from_slice(raw)
+        .map(Some)
+        .map_err(|_| "mcp_json_invalid")
+}
+
 struct RelayState {
     bearer: String,
     next_id: AtomicU64,
@@ -204,14 +218,12 @@ impl RelayState {
             );
         };
         let raw = collected.to_bytes();
-        if raw.iter().all(|b| b.is_ascii_whitespace()) {
-            return empty_accepted_response();
-        }
-        let Ok(payload): std::result::Result<Value, _> = serde_json::from_slice(&raw) else {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &serde_json::json!({"error": "mcp_json_invalid"}),
-            );
+        let payload = match decode_mcp_body(&raw) {
+            Ok(Some(v)) => v,
+            Ok(None) => return empty_accepted_response(),
+            Err(code) => {
+                return json_response(StatusCode::BAD_REQUEST, &serde_json::json!({"error": code}));
+            }
         };
         let is_notification = payload
             .get("method")
@@ -362,6 +374,54 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
         let json: Value = ok.json().await.unwrap();
         assert_eq!(json["result"]["tools"], serde_json::json!([]));
+        respond_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_relay_forwards_escape_heavy_2mib_write_file_to_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = symbiotic_harness::WorkerMcpServer::new(
+            symbiotic_harness::WorkspaceJail::new(dir.path()).unwrap(),
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        let (relay, handle) = McpRelay::start(tx).await.unwrap();
+        let endpoint = relay.endpoint().clone();
+
+        let respond_task = tokio::spawn(async move {
+            let Some(ServerFrame::McpRequest { id, body }) = rx.recv().await else {
+                panic!("expected mcp request");
+            };
+            let (status, resp_body) = srv.handle_rpc(&body).await;
+            handle.deliver_response(&id, status, resp_body);
+        });
+
+        let payload = "\u{0001}".repeat(2 * 1024 * 1024);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ok = client
+            .post(&endpoint.url)
+            .header("Authorization", format!("Bearer {}", endpoint.bearer_token))
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_file",
+                    "arguments": {
+                        "path": "escape.dat",
+                        "content": payload
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let json: Value = ok.json().await.unwrap();
+        assert_eq!(json["result"]["isError"], serde_json::json!(false));
+        assert_eq!(
+            std::fs::read(dir.path().join("escape.dat")).unwrap().len(),
+            2 * 1024 * 1024
+        );
         respond_task.await.unwrap();
     }
 }

@@ -244,6 +244,16 @@ reservation as unknown and returns recovery status; Memory stores the receipt
 reference without committing an absent result. The unused second request does
 not justify automatically retrying an uncertain first attempt.
 
+> **DECISION (operator, 2026-12-16, PR `#232`):** The durable pre-dispatch reservation and
+> authenticated same-attempt recovery obligation above remains binding on all queued
+> Foundation runtime paths (`symbiotic-ai-runtime` and `symbiotic-credential-process`).
+> Direct gateway transports — legacy HTTP passthrough (tracked in `#187`) and native CLI/MCP
+> sessions (`symbiotic-gateway` `cli`) — are approved as direct-session transports outside
+> the queued reservation engine: they enforce `AccountAdmission` capacity and cooldowns,
+> Core quota-window gating (Codex), and post-attempt durable `outbox.sqlite` ->
+> `symbiotic-core-service` (`RequestRecord`) accounting, with no automatic same-attempt replay
+> after uncertain timeouts, disconnects, or interruptions.
+
 Enforceable provider-request and attempt bounds are advertised separately from
 measured or estimated money. Token counts, catalogue tariffs and provider-reported
 cost may support monetary reporting, but an estimate is not an upper reservation.
@@ -279,7 +289,8 @@ recovery deadline is defined by
 
 Passthrough routes and native CLI sessions (`symbiotic-gateway` `cli`) serve
 trusted same-UID hosts or authenticated Spaceport worker streams outside
-Memory's data authorization. Both share `AccountAdmission` capacity/cooldown
+Memory's data authorization. Under the recorded direct-gateway decision above
+(operator, 2026-12-16, PR `#232`), both share `AccountAdmission` capacity/cooldown
 gates and `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord`)
 delivery without pre-dispatch spend reservations or same-attempt replay
 recovery; callers must not blindly resubmit interrupted or timed-out runs.

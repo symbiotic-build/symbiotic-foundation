@@ -234,7 +234,7 @@ pub async fn run(
             Some(CodexEvent::Usage(u, cu)) => {
                 accumulate_usage(&mut usage, &u);
                 accumulate_cli_usage(&mut cli_usage, &cu);
-                record_latest_usage(&latest_usage, &usage, &cli_usage);
+                record_latest_usage(&latest_usage, &cli_usage);
                 let _ = tx.send(ServerFrame::Usage(usage.clone())).await;
             }
             None => {}
