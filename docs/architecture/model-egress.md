@@ -134,8 +134,11 @@ Memory's job adapter must call `purge_owner` when erasing an input owner.
 `ProcessConfig.jobs` and `.job_runner` use the existing versioned `JobConfig` and
 `RunnerConfig` defaults. Admission bytes count against pending utilization and
 follow the same confirmation, cancellation and erasure deletion rules as input.
-Queue schema 17 adds the current admission column and `AwaitingAdmission` to the
-existing bounded live-row indexes; older formats are refused without migration.
+Queue schema 18 retains the admission column and `AwaitingAdmission` in the
+existing bounded live-row indexes. It adds four receipt columns: `sent_at_ms`,
+`caller_request_id`, `price`, and `cost_nano_usd`. The `spend_account_time` index
+covers `(account, sent_at_ms)`. Older formats are refused without migration.
+Deploying version 18 requires rebuilding the queue database.
 Workers attach to an authenticated scope on its first job request (also after
 restart). Dropped consumer futures leave Foundation-owned execution running.
 The process state lock remains held until its runners drain. Worker failures
@@ -309,7 +312,7 @@ timestamp restoration and expiry.
 ## Same-attempt recovery (v4)
 
 V4 replaces earlier versions without aliases or fallback. Both request and credential-operation
-versions, configuration version and HMAC domains are 4; the egress registry schema stamp is 9 and queue schema is 17.
+versions, configuration version and HMAC domains are 4; the egress registry schema stamp is 9 and queue schema is 18. Older queue formats are refused; deployment requires rebuilding the queue database.
 Opening a registry with a different stamp fails with `Version`; no migration or reset is
 performed. An incomplete registry refuses startup instead of recreating lost
 canonical permit, grant-revision or request-budget tables. Its result-expiry index
@@ -961,19 +964,19 @@ have explicit deadlines; they do not qualify live providers.
 
 ## Passthrough routes and login accounts
 
-Version-4 `ProcessConfig` accepts an optional `passthrough` section.
-`PassthroughConfig` names a second Unix socket, a connection limit, exact routes
-and an optional health file. A deployment may configure passthrough without typed
-routes. `ProcessConfig::validate_routes()` checks both route sets and their shared
-account policies without reading credentials or creating state. The existing
-free `validate_routes(routes, max_frame_bytes)` function checks typed routes only.
+`symbiotic-gateway` owns this path separately from the typed credential process.
+`GatewayConfig` requires a `passthrough` section and has no protocol version.
+`PassthroughConfig` retains the existing route JSON format, connection limit,
+socket path and optional health file. `GatewayConfig::validate_routes()` checks
+its routes and shared account policies without reading credentials or creating state.
+See the [gateway README](../../crates/symbiotic-gateway/README.md) for configuration and commands.
 
 Each `PassthroughRoute` binds an exact method and origin-form path to one HTTPS
 URL. Query strings, percent escapes, fragments, backslashes, duplicate request
 headers, `Transfer-Encoding` and `Expect` are refused. Requests require HTTP/1.1,
-`Host` and a bounded `Content-Length`. GET may omit Content-Length for an empty body. The existing `max_frame_bytes` setting
+`Host` and a bounded `Content-Length`. GET may omit Content-Length for an empty body. The `max_header_bytes` setting
 bounds the complete HTTP header block. Route byte settings bound the body.
-The second socket uses the typed socket's owner-only directory check, bind lock
+The gateway socket retains the owner-only directory check, bind lock
 and same-UID peer check. It accepts one request per connection.
 
 The provider receives the caller body unchanged. Only configured `forward_headers`
@@ -982,17 +985,18 @@ cookies, host, forwarding and hop-by-hop headers are excluded. The process injec
 the credential and `Accept-Encoding: identity`. The client ignores ambient proxies,
 disables HTTP retries and follows no redirects.
 
-Routes register with `Runtime::account_admission`. This facade uses the same
-`ModelAdmission` FIFO semaphore, `ModelRateState` request bucket and queue backend
-as typed providers. The backend's existing cooldown row remains authoritative;
-no passthrough queue, cooldown database or second scheduler is created. Registration
-requires matching slot caps, request rates and `rate_burst_seconds`. The burst
-setting defaults to zero, as in the existing runtime. Typed configuration routes
-use that default. Shared typed bindings must leave input-unit pacing and provider
-request limits unset. Raw requests consume the shared request bucket; their
-undecoded bodies have no typed input-unit estimate.
-Chat Completions POST reserves each dispatched attempt in the existing spend ledger.
-GET listings and Responses do not create reservations.
+Routes register with `Runtime::account_admission`, which uses the runtime's
+`ModelAdmission` FIFO semaphore, `ModelRateState` request bucket and queue backend.
+The gateway opens its own runtime, so admission is shared among the gateway's routes
+of one account and never with another process. The backend's existing cooldown row
+remains authoritative; no second cooldown database or scheduler is created. Routes
+that share an account must use matching slot caps, request rates and
+`rate_burst_seconds`. The burst setting defaults to zero. Raw requests consume the
+shared request bucket; their undecoded bodies have no input-unit estimate.
+The gateway records each upstream attempt with its account, status, reported usage
+and provider-unit meter. Its SQLite outbox delivers these records to the core,
+which owns budgets and credit decisions. The gateway persists quota observations
+and refuses exhausted Codex accounts until reset or core permission.
 `ModelRequestGrant::start_checked` holds a consumer's admission guard through the
 first transport poll. A deferred send consumes no pacing. This orders login-wide
 new-session holds even when routes use distinct runtime account scopes. Failure
@@ -1009,6 +1013,19 @@ transport poll, then releases while the response is pending. Typed sends use the
 same ordering. Waiting repeats the lookup after each deadline. The facade adds
 no stored copy.
 
+Gateway account concurrency starts at `max_in_flight` and retains that ceiling.
+A memory-only FIFO limiter shares the retry failure counter's account scope. Each
+request acquires its permit after any new-session hold or probe wait and before
+runtime account admission, and holds the permit and its runtime slot through pacing
+waits and retries until its response ends. Only when a new-session request must wait
+for a hold or the probe does it give back both together, and it takes them again
+afterwards. Throttle failures halve the effective limit, rounding down with a floor of
+one; existing holders retain permits, and permits they return pay off the decrease. Ten successful responses with
+no intervening throttle increase it by one, up to the ceiling. Throttles and increases
+reset the success counter. Changes log route, account and effective limit at info level.
+Adaptive permit waits use the existing `slot` log and health waiting entry without new
+health fields.
+
 Slot waits last until admission or caller disconnect. Each send takes the existing
 rate gate, rechecks credential/cooldown state and charges pacing. First sends,
 resends and continuation sends use that same path. Both `login_required` and
@@ -1016,14 +1033,23 @@ resends and continuation sends use that same path. Both `login_required` and
 fixed 401 without upstream headers. Login 401 renewal remains limited to one exchange.
 
 The Responses adapter classifies failures as `throttle`, `network`, `server` or
-`final`. One retry engine applies `retry_policy` overrides to defaults: unlimited
-same-route retries for throttle/network, three total attempts for server, and fail
-for final. HTTP Retry-After takes precedence over the shared core retry backoff on
+`final`. The gateway selects a string `error.code`, then the first
+case-insensitive `error_messages` substring match on `error.message`, then
+`error.type`. Message rules come before the type because Kimi Code sends its quota
+and risk-control 429s with the generic type `rate_limit_error`. Stream terminal errors use `response.error`; flat
+stream codes remain supported. The selected code uses route `error_classes` first,
+then built-in classes. The optional message list accepts at most 32 entries, each
+with non-empty `contains` of at most 256 UTF-8 bytes and `code` of 1–128 printable
+ASCII bytes. Provider-specific matching stays in route configuration.
+One retry engine applies `retry_policy` overrides to defaults: 10 total attempts for
+throttle, unlimited same-route retries for network, three total attempts for server,
+and fail for final. Attempts include the first send. An explicit rule with absent
+or null `max_attempts` can restore unlimited throttle retries. HTTP Retry-After takes precedence over the shared core retry backoff on
 consecutive account failures. Successful completion resets that count. Optional
 `fallback_routes` names are used only by `switch`; an empty list means fail.
 `PassthroughConfig.retry_policies` contains named overrides selected through the
 local `x-symbiotic-retry-policy` header. Unknown names get 400.
-`CredentialProcess::open_with_retry_hook` supplies the embedded-only hook.
+`Gateway::with_retry_hook` installs the embedded-only hook on a freshly opened gateway.
 Neither the header nor hook is sent upstream. The queue never relies on provider
 retry behavior in client tools.
 
@@ -1038,8 +1064,9 @@ route keeps a memory-only set of successful tuples, at most 100 000, oldest-firs
 and expired after 24 h. Missing every configured header disables session treatment.
 With no hold, new sessions flow freely under ordinary account limits. A retried
 new-session 429 sets a login-wide hold using Retry-After or shared backoff without
-setting account cooldown. New-session waiters release their slots; seen sessions
-continue. After the hold, one probe is allowed until a new-session 2xx opens the
+setting account cooldown. New-session waiters hold neither a runtime slot nor an
+adaptive permit, so seen sessions continue within the adaptive account limit during
+the hold. After the hold, one probe is allowed until a new-session 2xx opens the
 gate. Another 429 extends the hold. Health exposes the hold's Unix deadline.
 
 The provider-neutral `symbiotic-model::item_stream` enum carries complete opaque
@@ -1050,6 +1077,11 @@ without re-encoding. Unchanged Responses events round-trip exactly.
 For Responses, the credential process holds each item's events until its done event, then releases
 them in order.
 Responses POST performs no response-body credential matching (operator decision 2026-10-26).
+Provider failure events (`error`, `response.failed`, `response.incomplete`) are an
+exception: they are credential-scrubbed before reaching the caller.
+A non-terminal `error` waits for the terminal failure event or stream end within
+the existing limits.
+A fail decision forwards these events as a 200 SSE stream, even before output.
 Issue #162 requires Chat Completions and GET JSON listings to scrub held credentials
 using the model credential encoding set. One incremental scrubber replaces matches
 with `[REDACTED]`, including matches split across network chunks.
@@ -1074,20 +1106,91 @@ Chat Completions uses the same retry engine before the first downstream byte.
 After that byte, a failure stays visible and no policy or hook may retry or switch. Fallback routes must use the same method and dialect.
 The SSE `[DONE]` sentinel completes a response; EOF before it is a disconnect.
 A final usage chunk supplies prompt, completion, cached and reasoning token counts.
-Non-streaming JSON uses its `usage` object. Successful terminal responses settle
-reported numeric usage in the canonical ledger. Missing usage, errors, cancellation
-and disconnects keep `Unknown`. Provider identity text and answer bytes are excluded.
-The ledger adds one existing receipt row per dispatched Chat Completions POST attempt and uses its
-native reserve/finish transactions. It adds no table or index. Independent generated
-attempt invocations prevent unknown receipts from blocking subsequent passthrough sends.
-Settlement precedes the final HTTP chunk; a ledger failure leaves HTTP incomplete.
+Non-streaming JSON uses its `usage` object. Each upstream attempt produces its own
+core request record, with normalized usage and the unchanged provider usage object;
+a failed or cut attempt keeps any usage it reported. The gateway stores each record
+in its SQLite outbox when that attempt ends. The
+[gateway record contract](../../crates/symbiotic-gateway/README.md#request-records-and-the-quota-gate)
+defines delivery and quota refusal.
 
 For model listings, configure the existing `method: "get"`, exact `path` (for example
 `/v1/models`), destination URL and account credential. Keep the account's `stream`
 value. GET accepts JSON only and uses the same scrubber and account admission.
-No new configuration key or spend receipt is needed for listings.
-Responses receipts and usage trailers remain tracked by
-[#165](https://github.com/symbiotic-build/symbiotic-foundation/issues/165).
+Each listing attempt also produces a request record, with null usage.
+
+### Request records, quota limits, and provider balance
+
+The gateway requires an absolute `core_socket_path`. It serves calls while the
+core is offline and delivers its durable outbox when the core returns.
+Only Codex percent readings with a 10 080-minute window receive a header-derived
+limit of 100. The newest local reading or core budget closes the account gate
+when exhausted, unless the core permits credits. Passed reset times open it.
+Refusals return HTTP 402 `quota_exhausted` and receive their own request record.
+See the [gateway record contract](../../crates/symbiotic-gateway/README.md#request-records-and-the-quota-gate)
+for source ordering, refresh and retry rules.
+
+`balance` supplies `provider: "deepseek"`, positive `interval_seconds`, positive
+`debounce_seconds` (default 1), and
+`low_balance: {currency: "USD" | "CNY", amount: "..."}`.
+`balance.low_balance.currency` selects the account currency.
+A response without that currency reports `invalid_response`.
+Optional `allowance` is a nonnegative decimal string in that currency.
+The latest successful poll contributes `deepseek.balance` with `remaining`,
+`read_at` and, when configured, the allowance as `limit`.
+
+DeepSeek balance monitoring uses the route's own secret and HTTPS client for
+`GET https://api.deepseek.com/user/balance`. Configuration requires that the model
+route already targets the same HTTPS origin. Redirects, automatic retries,
+ambient proxies, and compression stay disabled. The route's `max_response_bytes`
+bounds the balance body. The parser accepts decimal strings and retains only
+the selected currency, numeric total, and availability.
+The endpoint and response shape were verified on 2026-11-01 against
+[DeepSeek's balance documentation](https://api-docs.deepseek.com/api/get-user-balance).
+
+The server reads once at startup, then every `interval_seconds`, and after HTTP
+402 on that route. One owned poller per route permits one read in flight.
+Repeated 402 signals coalesce, and reads triggered within `debounce_seconds` of
+the last read's start are suppressed. Pollers stop with the server.
+`balance` health is null before the first read or when monitoring is absent.
+After a read it contains `currency`, integer `total_nano_units` (billionths of
+that currency), `is_available`, UTC Unix-second `read_at` and `error_at`,
+`last_read_error`, and `low`. `read_at` timestamps the last successful read and
+is null until one succeeds. `error_at` timestamps the last failed read.
+Read failures retain the last numeric observation, `low`, and `read_at`;
+an initial failure has null total/availability and `low: false`.
+Success clears `last_read_error` and `error_at`. A successful read sets `low`
+when the total is below the threshold or availability is false.
+
+A transition to low logs exactly one `provider balance low` warning with numeric
+fields. A successful available reading at or above the threshold re-arms it.
+A failed read logs `provider balance read failed` once per failure streak, with
+only a static diagnostic. Success re-arms failure warnings. No response body,
+transport error text, or secret enters balance health or warnings.
+
+HTTP 402 whose error message contains `insufficient balance`
+(case-insensitive, with surrounding text allowed) produces the typed diagnostic
+`provider_balance_exhausted`, class `Final`. It never retries or switches, even
+under a retry override. Completion records one attempt and this distinct code.
+Other 402 responses retain the existing Final classification and fixed body.
+Every 402 also signals the optional balance poller.
+
+#### DeepSeek balance example
+
+This fragment extends a Chat Completions POST route targeting
+`https://api.deepseek.com/chat/completions`. The allowance and warning threshold
+are deployment choices in the selected currency.
+
+```json
+{
+  "balance": {"provider": "deepseek", "interval_seconds": 60, "debounce_seconds": 1,
+              "allowance": "20", "low_balance": {"currency": "USD", "amount": "5"}}
+}
+```
+
+Verification: `request_records_*` checks record delivery, usage, quota refusal,
+restart recovery and allowance readings. The balance tests in
+[`passthrough_tests.rs`](../../crates/symbiotic-gateway/src/passthrough_tests.rs)
+check warning re-arming and final HTTP 402 balance refresh.
 
 For a MiMo host, this example is one entry in `passthrough.routes`. The host
 provisions the key file with owner-only access and raw key bytes without a trailing
@@ -1163,7 +1266,7 @@ The import command reads a native provider login without running a provider tool
 or making a network request:
 
 ```sh
-symbiotic-credential-process login import --family chatgpt_codex --native native-login.json --store login.json
+symbiotic-gateway login import --family chatgpt_codex --native native-login.json --store login.json
 ```
 
 For Kimi Code, use `--family kimi_code` and the Kimi CLI's owner-only
@@ -1182,38 +1285,38 @@ login file becomes stale after the first refresh-token rotation.
 
 When `health_path` is configured, the process atomically publishes version-1 JSON
 at startup, on state changes and at least every 10 s. Runtime cooldown-write
-notifications also trigger publication when typed providers set the deadline.
+notifications also trigger publication when account cooldowns change.
 Each replacement is synced and has mode 0640; the provisioned directory supplies its group. The file contains
 only `version`, `state`, `updated_at` and per-route `name`, `login`, `expires_at`
 and `cooldown_until`, plus `retried_events`, `waiting`, `rate_limits`,
-`rate_limits_seen_at` and `new_session_hold_until`. Login states are `ok`,
+`rate_limits_seen_at` and `new_session_hold_until`, plus optional `balance`. Login states are `ok`,
 `expiring` within 300 s for Grok or two days for Codex and Kimi,
 `renewal_failed`, `login_required`, or `static`. SIGTERM and SIGINT publish
 `state: "stopping"` before closing the socket. Readers reject missing or malformed
 files, timestamps older than 30 s, stopping processes and unusable login states.
 There is no socket health endpoint.
 
-Only Chat Completions POST creates passthrough spend receipts; Responses POST and
-GET listings create none. Passthrough adds no usage trailers. Typed-route
-admission, accounting and recovery retain their existing protocol.
+Every matched Responses, Chat Completions or GET request creates one request
+record. Passthrough adds no usage trailers. Typed-route admission, accounting
+and recovery retain their existing protocol.
 Provider fixtures use a test-only mapping to loopback HTTP; production routes
 always require HTTPS. Tests cover real Unix sockets and executable shutdown in
-[`passthrough.rs`](../../crates/symbiotic-credential-process/tests/passthrough.rs),
+[`passthrough.rs`](../../crates/symbiotic-gateway/tests/passthrough.rs),
 with provider fixtures in
-[`passthrough_tests.rs`](../../crates/symbiotic-credential-process/src/passthrough_tests.rs).
+[`passthrough_tests.rs`](../../crates/symbiotic-gateway/src/passthrough_tests.rs).
 Login fixtures are in
-[`login.rs`](../../crates/symbiotic-credential-process/tests/login.rs)
+[`login.rs`](../../crates/symbiotic-gateway/tests/login.rs)
 and the login module's unit tests.
 
 ## Logs
 
-The credential-process binary uses `symbiotic_core::logging` (feature `logging`).
+The gateway and credential-process binaries use `symbiotic_core::logging` (feature `logging`).
 It writes one JSON object per line to stderr, which systemd sends to the journal.
 Event fields are at the top level, alongside `timestamp`, `level`, `target` and
 `spans`. A request event has this shape:
 
 ```json
-{"timestamp":"2026-10-27T00:00:00Z","level":"INFO","message":"request completed","route":"responses","outcome":"complete","status":200,"attempts":2,"queue_waited_ms":1000,"elapsed_ms":1200,"target":"symbiotic_credential_process::passthrough::forward","spans":[{"name":"model_request","request_id":"synthetic-request"}]}
+{"timestamp":"2026-10-27T00:00:00Z","level":"INFO","message":"request completed","route":"responses","outcome":"complete","status":200,"attempts":2,"queue_waited_ms":1000,"elapsed_ms":1200,"target":"symbiotic_gateway::passthrough::forward","spans":[{"name":"model_request","request_id":"synthetic-request"}]}
 ```
 
 Passthrough events are `request admitted`, `queue wait`, `request sent`,
@@ -1232,16 +1335,19 @@ ERROR level, so a `warn` filter still keeps the request ID on warnings.
 Absent or invalid IDs use `local-` plus a generated UUID v4 in logs only.
 Health waiting entries still require a valid caller-supplied ID.
 Credentials, bodies and other header values are excluded from these events.
+The `upstream failure` warning is an exception: `provider_message` carries the
+provider's scrubbed error message from the failure event or HTTP error body.
+The field is omitted when no message is present.
 
 The optional top-level config field `log` accepts EnvFilter directives, for example
-`"log": "warn,symbiotic_credential_process::passthrough::forward=debug"`.
+`"log": "warn,symbiotic_gateway::passthrough::forward=debug"`.
 A nonempty `SYMBIOTIC_LOG` overrides it; the default is `info`.
 Invalid directives refuse startup. To override a systemd instance on ci-host,
 run `systemctl edit warden-model@codex` and add:
 
 ```ini
 [Service]
-Environment="SYMBIOTIC_LOG=info,symbiotic_credential_process::passthrough::forward=debug"
+Environment="SYMBIOTIC_LOG=info,symbiotic_gateway::passthrough::forward=debug"
 ```
 
 Restart the instance to apply the override.

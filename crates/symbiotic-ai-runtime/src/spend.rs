@@ -120,12 +120,12 @@ impl SqliteSpendLedger {
             .map_err(storage)?;
         conn.pragma_update(None, "fullfsync", true)
             .map_err(storage)?;
-        // Validate the atomic queue format stamp without creating or migrating tables.
+        // Refuse every unsupported queue format without resetting canonical state.
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(storage)?;
         if version != symbiotic_queue_sqlite::QUEUE_SCHEMA_VERSION {
-            return Err(storage(()));
+            return Err(ModelError::Queue(DiagnosticCode::UnsupportedQueueSchema));
         }
         Ok(Self(
             Mutex::new(conn),
@@ -441,7 +441,7 @@ pub(crate) fn receipt_in(
 ) -> Result<Option<SpendReceipt>, ModelError> {
     let row = conn
         .query_row(
-            "SELECT reservation, state, usage, output, pre_dispatch_released, attempt_limit, attempts_used, CASE WHEN recovery_expires_at>?2 THEN recovery ELSE NULL END FROM spend_receipts WHERE reference=?1",
+            "SELECT reservation, state, usage, output, pre_dispatch_released, attempt_limit, attempts_used, CASE WHEN recovery_expires_at>?2 THEN recovery ELSE NULL END, sent_at_ms, caller_request_id, cost_nano_usd FROM spend_receipts WHERE reference=?1",
             params![reference.as_str(), now.to_rfc3339()],
             |r| {
                 Ok((
@@ -453,6 +453,9 @@ pub(crate) fn receipt_in(
                     r.get::<_, Option<u32>>(5)?,
                     r.get::<_, u32>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<u64>>(10)?,
                 ))
             },
         )
@@ -468,8 +471,14 @@ pub(crate) fn receipt_in(
             attempt_limit,
             attempts_used,
             recovery,
+            sent_at_ms,
+            caller_request_id,
+            cost_nano_usd,
         )| {
             Ok(SpendReceipt {
+                sent_at_ms,
+                caller_request_id,
+                cost_nano_usd,
                 reservation: serde_json::from_str(&r).map_err(storage)?,
                 pre_dispatch_released,
                 attempt_limit,

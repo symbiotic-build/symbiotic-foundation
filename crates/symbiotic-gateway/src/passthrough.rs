@@ -1,16 +1,31 @@
-//! Same-UID undecoded HTTP forwarding through the runtime's account admission.
+//! Peer-authenticated HTTP forwarding through the runtime's account admission.
 //!
-//! Ordering: authenticate peer, parse and match, check credential, acquire FIFO slot,
+//! Ordering: authenticate peer, parse and match, check credential, acquire adaptive permit and FIFO slot,
 //! wait for shared cooldown, renew, pace, recheck cooldown, send. Hold the slot through
 //! every retry and the complete filtered response. Dropping a connection drops this
 //! entire future, including its admission waiter and upstream request.
+//!
+//! Responses failures retain provider SSE bytes and order, apart from credential
+//! scrubbing. A non-terminal `error` waits for `response.failed`,
+//! `response.incomplete` or stream end within the existing byte and timeout limits.
+//! A fail decision forwards these events as a 200 SSE stream even before output.
+//! The terminal failure supplies the retry code and class when present.
+//! Failure warnings use the message `"upstream failure"`; optional `provider_message` contains
+//! the full scrubbed provider message from the stream or HTTP error body.
 use crate::{
-    CredentialProcess, ProcessConfig,
+    Gateway, GatewayConfig,
     login::{Login, LoginHealth, LoginRequest},
     secrets::{LoginFamily, SecretSource},
     stream::{ItemJoin, StreamDialect},
 };
+pub use balance::DecimalAmount;
 use chrono::{DateTime, Utc};
+#[path = "passthrough_balance.rs"]
+mod balance;
+#[path = "passthrough_usage.rs"]
+mod usage;
+use crate::GatewayError;
+pub use balance::{BalanceConfig, BalanceProvider, Currency, LowBalance};
 use forward::RequestLog;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -26,7 +41,6 @@ use symbiotic_ai_runtime::{
     model::{SecretValue, retry},
 };
 use symbiotic_core::logging::REQUEST_ID_HEADER;
-use symbiotic_egress::EgressError;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -47,14 +61,17 @@ use session::{AccountRetries, SeenSessions};
 use symbiotic_ai_runtime::model::item_stream::{ItemEvent, ResponsesAdapter};
 use tokio::time::Instant;
 
-type Result<T> = std::result::Result<T, EgressError>;
+type Result<T> = std::result::Result<T, GatewayError>;
 
-/// Configuration for a second, same-UID HTTP/1.1 socket. Configuration version stays 4.
+/// Configuration for peer-authenticated HTTP/1.1 sockets.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PassthroughConfig {
-    /// Socket in a provisioned owner-only directory, distinct from the typed socket.
+    /// Socket in a provisioned owner-only directory.
     pub socket_path: PathBuf,
+    /// Optional separate socket for a forwarder with trusted run identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarder: Option<ForwarderConfig>,
     /// Optional sanitized, atomically replaced health file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_path: Option<PathBuf>,
@@ -65,6 +82,18 @@ pub struct PassthroughConfig {
     /// Named sparse retry overrides, selected by a caller-only header.
     #[serde(default)]
     pub retry_policies: HashMap<String, RetryPolicy>,
+}
+
+/// A trusted forwarder channel, isolated by peer user and tenant.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwarderConfig {
+    /// Absolute socket path in a gateway-owned directory of mode 0750 or 02750.
+    pub socket_path: PathBuf,
+    /// Only this peer user may send `run <identity>\n` followed by HTTP.
+    pub peer_uid: u32,
+    /// Select only this tenant's routes; records derive tenant from their route.
+    pub tenant: String,
 }
 
 /// HTTP methods supported by an undecoded route.
@@ -83,6 +112,16 @@ impl PassthroughMethod {
             Self::Post => "POST",
         }
     }
+}
+
+/// A route-local message match, used when the provider supplies no `error.code`; it comes before `error.type`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorMessageRule {
+    /// Case-insensitive substring of the provider error message; 1–256 bytes.
+    pub contains: String,
+    /// Classification code; 1–128 printable ASCII bytes.
+    pub code: String,
 }
 
 /// One exact endpoint with account-owned credentials and limits.
@@ -134,18 +173,34 @@ pub struct PassthroughRoute {
     /// Adapter code classification extensions.
     #[serde(default)]
     pub error_classes: HashMap<String, ErrorClass>,
+    /// Ordered message matches; at most 32, used after `error.code` and before `error.type`.
+    #[serde(default)]
+    pub error_messages: Vec<ErrorMessageRule>,
     /// Sparse overrides of the default class table.
     #[serde(default)]
     pub retry_policy: RetryPolicy,
     /// Optional route names used only by the switch action, in order.
     #[serde(default)]
     pub fallback_routes: Vec<String>,
+    /// Optional provider balance polling and low-balance warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<BalanceConfig>,
     /// Optional new-session admission policy.
     #[serde(default)]
     pub new_session: Option<NewSessionConfig>,
 }
 
 impl PassthroughRoute {
+    /// The account name for records, the quota gate and the core's budgets.
+    /// `%` and `/` inside a component are percent-encoded, so `org/team` + `prod`
+    /// and `org` + `team/prod` stay distinct, and a shared key never contains a bare `/`.
+    pub(crate) fn record_account(&self) -> String {
+        let part = |s: &str| s.replace('%', "%25").replace('/', "%2F");
+        match &self.account_sharing_key {
+            Some(key) => format!("shared:{}", part(&key.0)),
+            None => format!("{}/{}", part(&self.tenant), part(&self.account)),
+        }
+    }
     fn identity(&self) -> BindingIdentity {
         BindingIdentity::new(&self.tenant, &self.name, "passthrough-v1", &self.account)
     }
@@ -209,11 +264,33 @@ fn header_list_valid(headers: &[String], response: bool) -> bool {
     })
 }
 
-pub(crate) fn validate(config: &ProcessConfig) -> Result<()> {
-    let Some(pass) = &config.passthrough else {
-        return Ok(());
+pub(crate) fn validate(config: &GatewayConfig) -> Result<()> {
+    let pass = &config.passthrough;
+    let forwarded = |route: &PassthroughRoute| {
+        pass.forwarder
+            .as_ref()
+            .is_some_and(|f| f.tenant == route.tenant)
     };
-    if pass.socket_path == config.socket_path
+    if pass.forwarder.as_ref().is_some_and(|f| {
+        !f.socket_path.is_absolute()
+            || f.socket_path.parent() == pass.socket_path.parent()
+            || [
+                &config.state_dir,
+                &config.core_socket_path,
+                &pass.socket_path,
+            ]
+            .into_iter()
+            .chain(pass.health_path.iter())
+            .chain(pass.routes.iter().map(|r| match &r.secret {
+                SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } => path,
+            }))
+            .any(|p| p == &f.socket_path)
+            || f.tenant.trim().is_empty()
+            || !pass.routes.iter().any(forwarded)
+    }) {
+        return Err(GatewayError::InvalidRequest);
+    }
+    if !config.core_socket_path.is_absolute()
         || !pass.socket_path.is_absolute()
         || pass.max_connections == 0
         || pass.max_connections > Semaphore::MAX_PERMITS
@@ -222,53 +299,33 @@ pub(crate) fn validate(config: &ProcessConfig) -> Result<()> {
             .retry_policies
             .iter()
             .any(|(n, p)| !printable(n.as_bytes(), 128) || !retry_policy::valid(p))
-        || pass.health_path.as_ref().is_some_and(|path| {
-            !path.is_absolute() || path == &pass.socket_path || path == &config.socket_path
-        })
+        || pass
+            .health_path
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute() || path == &pass.socket_path)
     {
-        return Err(EgressError::InvalidRequest);
+        return Err(GatewayError::InvalidRequest);
     }
     if let Some(health) = &pass.health_path {
-        let sources = std::iter::once(&config.admission_key)
-            .chain(config.routes.iter().map(|r| &r.secret))
-            .chain(pass.routes.iter().map(|r| &r.secret));
+        let sources = pass.routes.iter().map(|r| &r.secret);
         for source in sources {
-            if let SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } =
-                source
-            {
-                let mut fence = path.as_os_str().to_owned();
-                fence.push(".renewal");
-                let mut lock = path.as_os_str().to_owned();
-                lock.push(".lock");
-                if health == path || health.as_os_str() == fence || health.as_os_str() == lock {
-                    return Err(EgressError::InvalidRequest);
-                }
+            let (SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path }) =
+                source;
+            let mut fence = path.as_os_str().to_owned();
+            fence.push(".renewal");
+            let mut lock = path.as_os_str().to_owned();
+            lock.push(".lock");
+            if health == path || health.as_os_str() == fence || health.as_os_str() == lock {
+                return Err(GatewayError::InvalidRequest);
             }
         }
         if health.starts_with(&config.state_dir) {
-            return Err(EgressError::InvalidRequest);
+            return Err(GatewayError::InvalidRequest);
         }
     }
-    let mut names: HashSet<&str> = config.routes.iter().map(|r| r.route.as_str()).collect();
+    let mut names = HashSet::new();
     let mut paths = HashSet::new();
-    // Same account policy comparison as typed routes, without opening state or secrets.
     let mut policies = HashMap::new();
-    for route in &config.routes {
-        let scope = symbiotic_ai_runtime::account_scope(
-            &BindingIdentity::new(&route.tenant, &route.route, "validation", &route.account),
-            route.account_sharing_key.as_ref(),
-        )
-        .map_err(|_| EgressError::InvalidRequest)?;
-        policies.insert(
-            scope,
-            (
-                route.max_in_flight,
-                route.requests_per_minute,
-                ModelQueueConfig::default().rate_burst_seconds,
-                route.input_units_per_minute.is_some() || route.provider_request_limit.is_some(),
-            ),
-        );
-    }
     for route in &pass.routes {
         if route.name.is_empty()
             || route.name.len() > 128
@@ -277,7 +334,7 @@ pub(crate) fn validate(config: &ProcessConfig) -> Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
             || !names.insert(&route.name)
-            || !paths.insert((route.method, &route.path))
+            || !paths.insert((forwarded(route), route.method, &route.path))
             || route.tenant.trim().is_empty()
             || route.account.trim().is_empty()
             || !path_valid(&route.path)
@@ -287,12 +344,20 @@ pub(crate) fn validate(config: &ProcessConfig) -> Result<()> {
             || route.max_in_flight == 0
             || route.requests_per_minute == Some(0)
             || route.idle_timeout_seconds == 0
+            || route.error_messages.len() > 32
+            || route.error_messages.iter().any(|rule| {
+                rule.contains.is_empty()
+                    || rule.contains.len() > 256
+                    || !printable(rule.code.as_bytes(), 128)
+            })
             || !retry_policy::valid(&route.retry_policy)
             || route.fallback_routes.iter().any(|n| {
-                !pass
-                    .routes
-                    .iter()
-                    .any(|r| &r.name == n && r.stream == route.stream && r.method == route.method)
+                !pass.routes.iter().any(|r| {
+                    &r.name == n
+                        && r.stream == route.stream
+                        && r.method == route.method
+                        && forwarded(r) == forwarded(route)
+                })
             })
             || route.new_session.as_ref().is_some_and(|c| {
                 c.session_headers.is_empty() || !header_list_valid(&c.session_headers, false)
@@ -300,14 +365,21 @@ pub(crate) fn validate(config: &ProcessConfig) -> Result<()> {
             || !header_list_valid(&route.forward_headers, false)
             || !header_list_valid(&route.return_headers, true)
         {
-            return Err(EgressError::InvalidRequest);
+            return Err(GatewayError::InvalidRequest);
+        }
+        if route
+            .balance
+            .as_ref()
+            .is_some_and(|b| !b.valid(&route.destination))
+        {
+            return Err(GatewayError::InvalidRequest);
         }
         route
             .policy()
             .validate()
-            .map_err(|_| EgressError::InvalidRequest)?;
+            .map_err(|_| GatewayError::InvalidRequest)?;
         let url =
-            reqwest::Url::parse(&route.destination).map_err(|_| EgressError::InvalidRequest)?;
+            reqwest::Url::parse(&route.destination).map_err(|_| GatewayError::InvalidRequest)?;
         if url.scheme() != "https"
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -315,28 +387,27 @@ pub(crate) fn validate(config: &ProcessConfig) -> Result<()> {
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return Err(EgressError::InvalidRequest);
+            return Err(GatewayError::InvalidRequest);
         }
         if !matches!(&route.secret, SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } if path.is_absolute())
         {
-            return Err(EgressError::InvalidRequest);
+            return Err(GatewayError::InvalidRequest);
         }
         let scope = symbiotic_ai_runtime::account_scope(
             &route.identity(),
             route.account_sharing_key.as_ref(),
         )
-        .map_err(|_| EgressError::InvalidRequest)?;
+        .map_err(|_| GatewayError::InvalidRequest)?;
         let policy = (
             route.max_in_flight,
             route.requests_per_minute,
             route.rate_burst_seconds,
-            false,
         );
         if policies
             .insert(scope, policy)
             .is_some_and(|existing| existing != policy)
         {
-            return Err(EgressError::InvalidRequest);
+            return Err(GatewayError::InvalidRequest);
         }
     }
     Ok(())
@@ -354,9 +425,11 @@ struct Route {
     retries: AccountRetries,
     seen: Mutex<SeenSessions>,
     health: Arc<Mutex<RouteActivity>>,
+    balance_refresh: Notify,
 }
 pub(crate) struct Passthrough {
     routes: Vec<Route>,
+    records: Arc<crate::records::Records>,
     changed: Arc<Notify>,
     retry_policies: HashMap<String, RetryPolicy>,
     pub(crate) retry_hook: Option<RetryHook>,
@@ -366,18 +439,18 @@ pub(crate) struct Passthrough {
 }
 impl Passthrough {
     pub(crate) fn open(
-        config: &ProcessConfig,
+        config: &GatewayConfig,
         runtime: &Runtime,
         clock: symbiotic_queue::jobs::JobClock,
-    ) -> Result<Option<Self>> {
-        let Some(pass) = &config.passthrough else {
-            return Ok(None);
-        };
+    ) -> Result<Self> {
+        let pass = &config.passthrough;
         let changed = Arc::new(Notify::new());
         let mut logins: HashMap<PathBuf, (LoginFamily, Arc<Login>)> = HashMap::new();
         let mut routes = Vec::new();
         let mut retry_accounts: HashMap<String, Arc<std::sync::atomic::AtomicU32>> = HashMap::new();
         let mut session_accounts: HashMap<String, Arc<session::SessionAdmission>> = HashMap::new();
+        let mut concurrency_accounts: HashMap<String, Arc<session::AccountConcurrency>> =
+            HashMap::new();
         for config_route in &pass.routes {
             let account = runtime
                 .account_admission(
@@ -385,13 +458,13 @@ impl Passthrough {
                     config_route.account_sharing_key.as_ref(),
                     config_route.policy(),
                 )
-                .map_err(|_| EgressError::InvalidRequest)?;
+                .map_err(|_| GatewayError::InvalidRequest)?;
             let credential = match &config_route.secret {
                 SecretSource::LoginFile { path, family } => {
                     let entry = match logins.entry(path.clone()) {
                         std::collections::hash_map::Entry::Occupied(entry) => {
                             if entry.get().0 != *family {
-                                return Err(EgressError::InvalidRequest);
+                                return Err(GatewayError::InvalidRequest);
                             }
                             entry.into_mut()
                         }
@@ -409,15 +482,14 @@ impl Passthrough {
                     let bytes = config_route.secret.load(config.max_secret_bytes)?;
                     let key = SecretValue::new(
                         std::str::from_utf8(&bytes)
-                            .map_err(|_| EgressError::CredentialUnavailable)?
+                            .map_err(|_| GatewayError::CredentialUnavailable)?
                             .to_owned(),
                     );
                     if key.is_empty() || !key.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
-                        return Err(EgressError::CredentialUnavailable);
+                        return Err(GatewayError::CredentialUnavailable);
                     }
                     Credential::Static(key)
                 }
-                _ => return Err(EgressError::InvalidRequest),
             };
             let client = reqwest::Client::builder()
                 .https_only(true)
@@ -432,18 +504,24 @@ impl Passthrough {
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .build()
-                .map_err(|_| EgressError::StateUnavailable)?;
+                .map_err(|_| GatewayError::StateUnavailable)?;
             let scope = symbiotic_ai_runtime::account_scope(
                 &config_route.identity(),
                 config_route.account_sharing_key.as_ref(),
             )
-            .map_err(|_| EgressError::InvalidRequest)?;
+            .map_err(|_| GatewayError::InvalidRequest)?;
             let session_key = match &config_route.secret {
                 SecretSource::LoginFile { path, .. } => format!("login:{}", path.display()),
                 _ => scope.clone(),
             };
             let retries = AccountRetries {
-                failures: retry_accounts.entry(scope).or_default().clone(),
+                failures: retry_accounts.entry(scope.clone()).or_default().clone(),
+                concurrency: concurrency_accounts
+                    .entry(scope)
+                    .or_insert_with(|| {
+                        Arc::new(session::AccountConcurrency::new(config_route.max_in_flight))
+                    })
+                    .clone(),
                 sessions: session_accounts.entry(session_key).or_default().clone(),
             };
             routes.push(Route {
@@ -454,9 +532,11 @@ impl Passthrough {
                 retries,
                 seen: Default::default(),
                 health: Default::default(),
+                balance_refresh: Notify::new(),
             });
         }
-        Ok(Some(Self {
+        Ok(Self {
+            records: crate::records::Records::open(config, clock.clone())?,
             routes,
             changed,
             retry_policies: pass.retry_policies.clone(),
@@ -464,7 +544,7 @@ impl Passthrough {
             #[cfg(test)]
             wire_base: None,
             clock,
-        }))
+        })
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -493,7 +573,7 @@ impl Route {
             Credential::Static(key) => {
                 let mut headers = HeaderMap::new();
                 let mut value = HeaderValue::from_str(&format!("Bearer {}", **key))
-                    .map_err(|_| EgressError::CredentialUnavailable)?;
+                    .map_err(|_| GatewayError::CredentialUnavailable)?;
                 value.set_sensitive(true);
                 headers.insert("authorization", value);
                 Ok((headers, None))
@@ -503,22 +583,18 @@ impl Route {
 }
 
 /// Bind the configured passthrough socket with the same directory and bind-lock rules.
-pub fn bind(process: &CredentialProcess) -> Result<UnixListener> {
-    let config = process
-        .config()
-        .passthrough
-        .as_ref()
-        .ok_or(EgressError::InvalidRequest)?;
+pub fn bind(process: &Gateway) -> Result<UnixListener> {
+    let config = &process.config().passthrough;
     crate::server::bind_path(&config.socket_path)
 }
 
 /// Serve HTTP until SIGTERM/SIGINT. Publish `stopping` before closing the listener.
 /// Every handler is owned here and cancelled on shutdown or server failure.
-pub async fn serve(process: CredentialProcess, listener: UnixListener) -> Result<()> {
+pub async fn serve(process: Gateway, listener: UnixListener) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).map_err(|_| EgressError::StateUnavailable)?;
+    let mut term = signal(SignalKind::terminate()).map_err(|_| GatewayError::StateUnavailable)?;
     let mut interrupt =
-        signal(SignalKind::interrupt()).map_err(|_| EgressError::StateUnavailable)?;
+        signal(SignalKind::interrupt()).map_err(|_| GatewayError::StateUnavailable)?;
     serve_until(
         process,
         listener,
@@ -527,7 +603,7 @@ pub async fn serve(process: CredentialProcess, listener: UnixListener) -> Result
                 received = term.recv() => received,
                 received = interrupt.recv() => received,
             };
-            received.ok_or(EgressError::StateUnavailable)
+            received.ok_or(GatewayError::StateUnavailable)
         },
         current_uid(),
     )
@@ -535,30 +611,40 @@ pub async fn serve(process: CredentialProcess, listener: UnixListener) -> Result
 }
 
 async fn serve_until(
-    process: CredentialProcess,
+    process: Gateway,
     listener: UnixListener,
     shutdown: impl std::future::Future<Output = Result<()>>,
     owner_uid: u32,
 ) -> Result<()> {
-    let pass = process
-        .inner
-        .passthrough
+    let pass = &process.inner.passthrough;
+    let config = &process.config().passthrough;
+    let forwarder = config
+        .forwarder
         .as_ref()
-        .ok_or(EgressError::InvalidRequest)?;
-    let config = process
-        .config()
-        .passthrough
-        .as_ref()
-        .ok_or(EgressError::InvalidRequest)?;
+        .map(|f| crate::server::bind_forwarder_path(&f.socket_path))
+        .transpose()?;
     let mut cooldown_changes = pass
         .routes
         .first()
-        .ok_or(EgressError::InvalidRequest)?
+        .ok_or(GatewayError::InvalidRequest)?
         .account
         .subscribe_cooldowns();
     pass.publish_health(config, "running").await?;
     let connections = Arc::new(Semaphore::new(config.max_connections));
     let mut handlers = tokio::task::JoinSet::new();
+    // Pollers are owned by this server and cancelled when it shuts down or fails.
+    let mut balances = tokio::task::JoinSet::new();
+    for (index, route) in pass.routes.iter().enumerate() {
+        if route.config.balance.is_some() {
+            let owner = process.clone();
+            balances.spawn(async move {
+                let pass = &owner.inner.passthrough;
+                pass.balance_loop(&pass.routes[index]).await
+            });
+        }
+    }
+    let records = pass.records.clone();
+    balances.spawn(async move { records.run().await });
     tokio::pin!(shutdown);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
     loop {
@@ -569,31 +655,42 @@ async fn serve_until(
                 pass.publish_health(config, "stopping").await?;
                 handlers.abort_all();
                 while handlers.join_next().await.is_some() {}
+                pass.records.outbox.flush().await?;
                 return shutdown_result;
             }
             _ = heartbeat.tick() => { pass.publish_health(config, "running").await?; }
             () = pass.changed.notified() => { pass.publish_health(config, "running").await?; }
             result = cooldown_changes.changed() => {
-                result.map_err(|_| EgressError::StateUnavailable)?;
+                result.map_err(|_| GatewayError::StateUnavailable)?;
                 pass.publish_health(config, "running").await?;
             }
+            Some(result) = balances.join_next(), if !balances.is_empty() => {
+                result.map_err(|_| GatewayError::StateUnavailable)??;
+            }
             Some(result) = handlers.join_next(), if !handlers.is_empty() => {
-                if result.is_err() { return Err(EgressError::StateUnavailable); }
+                if result.is_err() { return Err(GatewayError::StateUnavailable); }
             }
             accepted = async {
-                let permit = connections.clone().acquire_owned().await.map_err(|_| EgressError::StateUnavailable)?;
-                let (socket, _) = listener.accept().await.map_err(|_| EgressError::Transport)?;
-                Ok::<_, EgressError>((socket, permit))
+                let permit = connections.clone().acquire_owned().await.map_err(|_| GatewayError::StateUnavailable)?;
+                let (accepted, forwarded) = tokio::select! {
+                    accepted = listener.accept() => (accepted, false),
+                    accepted = async { match &forwarder {
+                        Some(listener) => listener.accept().await,
+                        None => std::future::pending().await,
+                    }} => (accepted, true),
+                };
+                let (socket, _) = accepted.map_err(|_| GatewayError::Transport)?;
+                Ok::<_, GatewayError>((socket, permit, forwarded))
             } => {
-                let (socket, permit) = accepted?;
+                let (socket, permit, forwarded) = accepted?;
                 let Ok(peer) = socket.peer_cred() else { continue; };
-                // SAFETY: geteuid takes no arguments and retains no memory.
-                if peer.uid() != owner_uid { continue; }
+                let expected = if forwarded { config.forwarder.as_ref().map_or(owner_uid, |f| f.peer_uid) } else { owner_uid };
+                if peer.uid() != expected { continue; }
                 let process = process.clone();
                 handlers.spawn(async move {
                     let _permit = permit;
                     // The handler logs failures inside the request span.
-                    let _ = connection(&process, socket).await;
+                    let _ = connection(&process, socket, forwarded).await;
                 });
             }
         }
@@ -620,13 +717,18 @@ struct Request {
     headers: Vec<(String, Vec<u8>)>,
     length: usize,
 }
-async fn read_request(socket: &mut UnixStream, max_frame_bytes: u32) -> Result<Request> {
+async fn read_request(socket: &mut UnixStream, max_header_bytes: u32) -> Result<Request> {
     let mut bytes = Vec::new();
     loop {
-        if bytes.len() >= max_frame_bytes as usize {
-            return Err(EgressError::LimitExceeded);
+        if bytes.len() >= max_header_bytes as usize {
+            return Err(GatewayError::LimitExceeded);
         }
-        bytes.push(socket.read_u8().await.map_err(|_| EgressError::Transport)?);
+        bytes.push(
+            socket
+                .read_u8()
+                .await
+                .map_err(|_| GatewayError::Transport)?,
+        );
         if bytes.ends_with(b"\r\n\r\n") {
             break;
         }
@@ -635,14 +737,14 @@ async fn read_request(socket: &mut UnixStream, max_frame_bytes: u32) -> Result<R
         .split_inclusive(|b| *b == b'\n')
         .map(|line| {
             line.strip_suffix(b"\r\n")
-                .ok_or(EgressError::InvalidRequest)
+                .ok_or(GatewayError::InvalidRequest)
         })
         .collect::<Result<_>>()?;
-    let first = std::str::from_utf8(lines.first().ok_or(EgressError::InvalidRequest)?)
-        .map_err(|_| EgressError::InvalidRequest)?;
+    let first = std::str::from_utf8(lines.first().ok_or(GatewayError::InvalidRequest)?)
+        .map_err(|_| GatewayError::InvalidRequest)?;
     let parts: Vec<_> = first.split(' ').collect();
     if parts.len() != 3 || parts[2] != "HTTP/1.1" {
-        return Err(EgressError::InvalidRequest);
+        return Err(GatewayError::InvalidRequest);
     }
     let (method, path) = (parts[0].to_owned(), parts[1].to_owned());
     let mut headers = Vec::new();
@@ -651,23 +753,23 @@ async fn read_request(socket: &mut UnixStream, max_frame_bytes: u32) -> Result<R
         let colon = line
             .iter()
             .position(|b| *b == b':')
-            .ok_or(EgressError::InvalidRequest)?;
+            .ok_or(GatewayError::InvalidRequest)?;
         let name = &line[..colon];
         let name = HeaderName::from_bytes(name)
-            .map_err(|_| EgressError::InvalidRequest)?
+            .map_err(|_| GatewayError::InvalidRequest)?
             .as_str()
             .to_owned();
         if !names.insert(name.clone()) || matches!(name.as_str(), "transfer-encoding" | "expect") {
-            return Err(EgressError::InvalidRequest);
+            return Err(GatewayError::InvalidRequest);
         }
         let value = trim_ows(&line[colon + 1..]);
         if value.contains(&b'\r') || value.contains(&b'\n') {
-            return Err(EgressError::InvalidRequest);
+            return Err(GatewayError::InvalidRequest);
         }
         headers.push((name, value.to_vec()));
     }
     if !names.contains("host") {
-        return Err(EgressError::InvalidRequest);
+        return Err(GatewayError::InvalidRequest);
     }
     let length = headers
         .iter()
@@ -676,7 +778,7 @@ async fn read_request(socket: &mut UnixStream, max_frame_bytes: u32) -> Result<R
         .or_else(|| (method == "GET").then_some(b"0".as_slice()))
         .filter(|v| !v.is_empty() && v.iter().all(u8::is_ascii_digit))
         .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
-        .ok_or(EgressError::InvalidRequest)?;
+        .ok_or(GatewayError::InvalidRequest)?;
     Ok(Request {
         method,
         path,
@@ -684,11 +786,46 @@ async fn read_request(socket: &mut UnixStream, max_frame_bytes: u32) -> Result<R
         length,
     })
 }
-async fn connection(process: &CredentialProcess, socket: UnixStream) -> Result<()> {
-    let wait = RequestLog::new();
+async fn read_run(socket: &mut UnixStream) -> Result<String> {
+    let mut bytes = Vec::new();
+    for _ in 0..70 {
+        let byte = socket
+            .read_u8()
+            .await
+            .map_err(|_| GatewayError::Transport)?;
+        if byte == b'\n' {
+            let identity = bytes
+                .strip_prefix(b"run ")
+                .ok_or(GatewayError::InvalidRequest)?;
+            if identity.is_empty()
+                || identity.len() > 64
+                || !identity
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+            {
+                return Err(GatewayError::InvalidRequest);
+            }
+            return String::from_utf8(identity.to_vec()).map_err(|_| GatewayError::InvalidRequest);
+        }
+        bytes.push(byte);
+    }
+    Err(GatewayError::InvalidRequest)
+}
+async fn connection(process: &Gateway, mut socket: UnixStream, forwarded: bool) -> Result<()> {
+    let mut wait = RequestLog::new();
+    if forwarded {
+        let run = tokio::time::timeout(
+            Duration::from_secs(process.config().io_timeout_seconds),
+            read_run(&mut socket),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout)??;
+        wait.request_id = format!("{run}-{}", uuid::Uuid::new_v4().simple());
+        wait.span.record("request_id", wait.request_id.as_str());
+    }
     let span = wait.span.clone();
     async {
-        let result = connection_request(process, socket, wait).await;
+        let result = connection_request(process, socket, wait, forwarded).await;
         if let Err(error) = &result {
             tracing::warn!(code = %error, "passthrough connection ended");
         }
@@ -698,35 +835,39 @@ async fn connection(process: &CredentialProcess, socket: UnixStream) -> Result<(
     .await
 }
 async fn connection_request(
-    process: &CredentialProcess,
+    process: &Gateway,
     mut socket: UnixStream,
     mut wait: RequestLog,
+    forwarded: bool,
 ) -> Result<()> {
     let timeout = Duration::from_secs(process.config().io_timeout_seconds);
     let request = match tokio::time::timeout(
         timeout,
-        read_request(&mut socket, process.config().max_frame_bytes),
+        read_request(&mut socket, process.config().max_header_bytes),
     )
     .await
     {
         Ok(Ok(request)) => request,
-        Ok(Err(EgressError::Transport)) => return Err(EgressError::Transport),
+        Ok(Err(GatewayError::Transport)) => return Err(GatewayError::Transport),
         _ => return refuse(process, socket, 400, "invalid_request", wait).await,
     };
-    let pass = process
-        .inner
-        .passthrough
-        .as_ref()
-        .ok_or(EgressError::InvalidRequest)?;
+    let pass = &process.inner.passthrough;
     let route = pass.routes.iter().find(|route| {
-        path_valid(&request.path)
+        process
+            .config()
+            .passthrough
+            .forwarder
+            .as_ref()
+            .is_some_and(|f| f.tenant == route.config.tenant)
+            == forwarded
+            && path_valid(&request.path)
             && route.config.path == request.path
             && route.config.method.text() == request.method
     });
     let request_id = request
         .headers
         .iter()
-        .find(|(name, _)| name == REQUEST_ID_HEADER)
+        .find(|(name, _)| !forwarded && name == REQUEST_ID_HEADER)
         .map(|(_, value)| value);
     let mut invalid_id = request_id.is_some_and(|value| !printable(value, 64));
     if let Some(value) = request_id {
@@ -746,11 +887,15 @@ async fn connection_request(
         .and_then(|value| std::str::from_utf8(value).ok());
     if let Some(id) = id {
         wait.span.record("request_id", id);
+        wait.request_id = id.to_owned();
     }
     let Some(route) = route else {
         return refuse(process, socket, 404, "route_not_found", wait).await;
     };
     wait.route = Some(route.config.name.clone());
+    wait.account = route.config.record_account();
+    wait.record_route = route.config.name.clone();
+    wait.records = Some(pass.records.clone());
     if request.length > route.config.max_request_bytes {
         return refuse(process, socket, 413, "request_too_large", wait).await;
     }
@@ -760,8 +905,12 @@ async fn connection_request(
     let mut body = vec![0; request.length];
     tokio::time::timeout(timeout, socket.read_exact(&mut body))
         .await
-        .map_err(|_| EgressError::Transport)?
-        .map_err(|_| EgressError::Transport)?;
+        .map_err(|_| GatewayError::Transport)?
+        .map_err(|_| GatewayError::Transport)?;
+    wait.model = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["model"].as_str().map(str::to_owned))
+        .unwrap_or_default();
     let (mut read, mut write) = socket.into_split();
     // One request per connection. EOF or extra caller bytes cancel the entire work.
     let cancelled = async {
@@ -773,6 +922,7 @@ async fn connection_request(
         () = cancelled => Ok(()),
         result = pass.forward(route, &request, body, &mut write, id, &mut wait) => result,
     };
+    let _ = write.shutdown().await;
     if let Err(error) = &result {
         // These errors carry only static diagnostics, never provider data.
         wait.outcome = error.to_string();
@@ -780,11 +930,11 @@ async fn connection_request(
     result
 }
 
-fn http_error(error: reqwest::Error) -> EgressError {
+fn http_error(error: reqwest::Error) -> GatewayError {
     if error.is_timeout() {
-        EgressError::Timeout
+        GatewayError::Timeout
     } else {
-        EgressError::Transport
+        GatewayError::Transport
     }
 }
 
@@ -804,7 +954,7 @@ fn safe_value(value: &[u8], secrets: &[String], max: usize) -> bool {
     printable(value, max) && !contains_secret(value, secrets)
 }
 
-fn rate_header(name: &str, _route: &PassthroughRoute) -> bool {
+pub(crate) fn rate_header(name: &str) -> bool {
     name == "retry-after" || name.starts_with("x-ratelimit-") || ResponsesAdapter::rate_header(name)
 }
 
@@ -819,7 +969,7 @@ fn returned(
         .filter_map(|(name, value)| {
             let name = name.as_str();
             let rate = ResponsesAdapter::rate_header(name)
-                || (matches!(status, 429 | 503) && rate_header(name, route));
+                || (matches!(status, 429 | 503) && rate_header(name));
             if forbidden_header(name)
                 || contains_secret(name.as_bytes(), secrets)
                 || !(rate || route.return_headers.iter().any(|h| h == name))
@@ -856,7 +1006,7 @@ async fn head(
     write
         .write_all(bytes.as_bytes())
         .await
-        .map_err(|_| EgressError::Transport)
+        .map_err(|_| GatewayError::Transport)
 }
 async fn chunk(write: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() {
@@ -865,27 +1015,27 @@ async fn chunk(write: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &[u8]) -
     write
         .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
         .await
-        .map_err(|_| EgressError::Transport)?;
+        .map_err(|_| GatewayError::Transport)?;
     write
         .write_all(bytes)
         .await
-        .map_err(|_| EgressError::Transport)?;
+        .map_err(|_| GatewayError::Transport)?;
     write
         .write_all(b"\r\n")
         .await
-        .map_err(|_| EgressError::Transport)
+        .map_err(|_| GatewayError::Transport)
 }
 async fn finish(write: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
     write
         .write_all(b"0\r\n\r\n")
         .await
-        .map_err(|_| EgressError::Transport)
+        .map_err(|_| GatewayError::Transport)
 }
 /// Answer before the request body is read, then drain the caller's unread bytes.
 /// Closing a Unix stream with unread input resets the peer on Linux, which can
 /// discard this response before the caller reads it.
 async fn refuse(
-    process: &CredentialProcess,
+    process: &Gateway,
     mut socket: UnixStream,
     status: u16,
     code: &str,
@@ -896,7 +1046,7 @@ async fn refuse(
     wait.status = Some(status);
     drop(wait);
     let _ = socket.shutdown().await;
-    let unread = u64::from(process.config().max_frame_bytes);
+    let unread = u64::from(process.config().max_header_bytes);
     let timeout = Duration::from_secs(process.config().io_timeout_seconds);
     let _ = tokio::time::timeout(
         timeout,

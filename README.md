@@ -7,6 +7,8 @@ Reusable Rust contracts for durable AI work:
 - `symbiotic-credential-process` — credential-owning daemon with owner-only-file
   credentials and keyless routes, single-use permits and typed usage. It reuses the
   model runtime with caching off. See [model egress](docs/architecture/model-egress.md).
+- `symbiotic-gateway` — same-user HTTP passthrough with account admission, streaming,
+  renewable login import, durable request records and a provider quota gate. See [its README](crates/symbiotic-gateway/README.md).
 - `symbiotic-ai-connect` — control-side native CLI/API broker
   (`symbiotic-ai-connection-service`) and worker-side sandboxed MCP harness
   (`symbiotic-agent-harness`) communicating over Spaceport `/agent/streams/ai-connect`.
@@ -16,9 +18,12 @@ Reusable Rust contracts for durable AI work:
   ready chat, embedding, rerank and classifier providers. Queueing, retries,
   limits, cooldowns, attempt budgets, caching, traces, usage receipts and
   persistence are internal. See [docs/architecture/ai-runtime.md](docs/architecture/ai-runtime.md).
-- `symbiotic-core` — tiny shared vocabulary, identifiers, and the public `retry`
-  module for Retry-After parsing, backoff, and deterministic jitter. It needs no
+- `symbiotic-core` — tiny shared vocabulary, identifiers, the public `retry`
+  module for Retry-After parsing, backoff, and deterministic jitter, and the
+  contract types other systems exchange (decision and event; see
+  [its README](crates/symbiotic-core/README.md)). It needs no
   HTTP client, async runtime, queue, or database.
+- [`symbiotic-core-service`](crates/symbiotic-core-service/README.md) — local service for jobs, request records, budgets, decisions and reconciliation.
 - `symbiotic-queue` — durable execution queue traits and state vocabulary,
   plus the in-process `MemoryQueue` backend and a backend conformance suite; no
   storage dependency.
