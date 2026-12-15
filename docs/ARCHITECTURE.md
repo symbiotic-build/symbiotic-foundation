@@ -195,7 +195,8 @@ Auth is modeled as provider modes, not as one global OAuth abstraction:
 
 These describe provider authentication, distinct from gateway authentication of
 callers. Current owner-only-file and keyless support is described in
-[model egress](architecture/model-egress.md).
+[model egress](architecture/model-egress.md). Native CLI agent/headless execution and
+Spaceport worker MCP bridging live in `symbiotic-ai-connect` ([AI connect](architecture/ai-connect.md)).
 The full mode and ownership contract is in
 [boundary.md](architecture/boundary.md#supported-modes-and-trusted-channels).
 

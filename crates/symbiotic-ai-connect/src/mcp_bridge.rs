@@ -1,0 +1,355 @@
+//! Ephemeral per-run loopback HTTP MCP relay inside `symbiotic-ai-connection-service`.
+//! Native CLIs connect to `http://127.0.0.1:<port>/mcp` with a per-run Bearer token,
+//! and each JSON-RPC request is tunneled over the active `/agent/streams/ai-connect` stream to
+//! `symbiotic-agent-harness` inside the worker sandbox.
+
+use crate::{AiError, Result, protocol::ServerFrame};
+use aws_lc_rs::rand::fill;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::Incoming,
+    header::{AUTHORIZATION, CONTENT_TYPE},
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fmt,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+
+const MAX_MCP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PENDING_MCP_CALLS: usize = 16;
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<(u16, Value)>>>>;
+
+/// Loopback URL and per-run bearer token passed to native CLI MCP configs.
+/// Custom `Debug` redacts `bearer_token`.
+#[derive(Clone)]
+pub struct McpEndpoint {
+    pub url: String,
+    pub bearer_token: String,
+}
+
+impl fmt::Debug for McpEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpEndpoint")
+            .field("url", &self.url)
+            .field("bearer_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Handle used by the invocation stream reader to complete tunneled MCP requests.
+#[derive(Clone)]
+pub struct McpRelayHandle {
+    pending: PendingMap,
+}
+
+impl McpRelayHandle {
+    /// Deliver a worker's `ClientFrame::McpResponse` back to the waiting CLI HTTP request.
+    pub fn deliver_response(&self, id: &str, status: u16, body: Value) {
+        let sender = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        if let Some(tx) = sender {
+            let _ = tx.send((status, body));
+        }
+    }
+}
+
+/// Owns the per-run loopback TCP listener; dropping it shuts down the listener and cancels
+/// all in-flight MCP requests.
+pub struct McpRelay {
+    endpoint: McpEndpoint,
+    handle: McpRelayHandle,
+    task: JoinHandle<()>,
+}
+
+impl Drop for McpRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+        let mut guard = self
+            .handle
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+impl McpRelay {
+    /// Bind an ephemeral `127.0.0.1:0` HTTP/1.1 MCP endpoint forwarding requests into `tx_to_worker`.
+    pub async fn start(tx_to_worker: mpsc::Sender<ServerFrame>) -> Result<(Self, McpRelayHandle)> {
+        let mut token_bytes = [0u8; 32];
+        fill(&mut token_bytes).map_err(|_| AiError::Driver("mcp_token_rng_failed".into()))?;
+        let bearer_token = hex::encode(token_bytes);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr: SocketAddr = listener.local_addr()?;
+        let url = format!("http://{addr}/mcp");
+
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let handle = McpRelayHandle {
+            pending: pending.clone(),
+        };
+        let state = Arc::new(RelayState {
+            bearer: format!("Bearer {bearer_token}"),
+            next_id: AtomicU64::new(1),
+            pending,
+            tx_to_worker,
+        });
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _ =
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                TokioIo::new(stream),
+                                service_fn(move |req| {
+                                    let state = state.clone();
+                                    async move {
+                                        Ok::<_, std::convert::Infallible>(state.handle(req).await)
+                                    }
+                                }),
+                            )
+                            .await;
+                });
+            }
+        });
+
+        Ok((
+            Self {
+                endpoint: McpEndpoint { url, bearer_token },
+                handle: handle.clone(),
+                task,
+            },
+            handle,
+        ))
+    }
+
+    pub fn endpoint(&self) -> &McpEndpoint {
+        &self.endpoint
+    }
+}
+
+struct RelayState {
+    bearer: String,
+    next_id: AtomicU64,
+    pending: PendingMap,
+    tx_to_worker: mpsc::Sender<ServerFrame>,
+}
+
+impl RelayState {
+    async fn handle(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+        if request.method() != Method::POST || request.uri().path() != "/mcp" {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &serde_json::json!({"error": "mcp_path_not_found"}),
+            );
+        }
+        let authorized = request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|presented| {
+                constant_time_eq(presented.as_bytes(), self.bearer.as_bytes())
+            });
+        if !authorized {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                &serde_json::json!({"error": "mcp_unauthorized"}),
+            );
+        }
+        let Ok(collected) = Limited::new(request.into_body(), MAX_MCP_BODY_BYTES)
+            .collect()
+            .await
+        else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({"error": "mcp_body_invalid"}),
+            );
+        };
+        let raw = collected.to_bytes();
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            return Response::builder()
+                .status(StatusCode::ACCEPTED)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+        let Ok(payload): std::result::Result<Value, _> = serde_json::from_slice(&raw) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({"error": "mcp_json_invalid"}),
+            );
+        };
+        let is_notification = payload
+            .get("method")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| m.starts_with("notifications/"))
+            && payload.get("id").is_none();
+        if is_notification {
+            return Response::builder()
+                .status(StatusCode::ACCEPTED)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+
+        let relay_id = format!("mcp-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_PENDING_MCP_CALLS {
+                return json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &serde_json::json!({"error": "mcp_too_many_pending_calls"}),
+                );
+            }
+            guard.insert(relay_id.clone(), tx);
+        }
+
+        if self
+            .tx_to_worker
+            .send(ServerFrame::McpRequest {
+                id: relay_id.clone(),
+                body: payload,
+            })
+            .await
+            .is_err()
+        {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&relay_id);
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                &serde_json::json!({"error": "worker_stream_closed"}),
+            );
+        }
+
+        match tokio::time::timeout(DEFAULT_CALL_TIMEOUT, rx).await {
+            Ok(Ok((status, body))) => {
+                let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                if status == StatusCode::ACCEPTED {
+                    Response::builder()
+                        .status(StatusCode::ACCEPTED)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap()
+                } else {
+                    json_response(status, &body)
+                }
+            }
+            Ok(Err(_)) => json_response(
+                StatusCode::BAD_GATEWAY,
+                &serde_json::json!({"error": "worker_cancelled"}),
+            ),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&relay_id);
+                json_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    &serde_json::json!({"error": "worker_mcp_timeout"}),
+                )
+            }
+        }
+    }
+}
+
+fn json_response(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_endpoint_debug_redacts_token() {
+        let ep = McpEndpoint {
+            url: "http://127.0.0.1:9999/mcp".into(),
+            bearer_token: "super-secret-token".into(),
+        };
+        let rendered = format!("{ep:?}");
+        assert!(!rendered.contains("super-secret-token"));
+        assert!(rendered.contains("REDACTED"));
+    }
+
+    #[tokio::test]
+    async fn mcp_relay_enforces_bearer_and_routes_rpc() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let (relay, handle) = McpRelay::start(tx).await.unwrap();
+        let endpoint = relay.endpoint().clone();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let unauthorized = client
+            .post(&endpoint.url)
+            .header("Authorization", "Bearer wrong")
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let respond_task = tokio::spawn(async move {
+            let Some(ServerFrame::McpRequest { id, body }) = rx.recv().await else {
+                panic!("expected mcp request");
+            };
+            assert_eq!(body["method"], "tools/list");
+            handle.deliver_response(
+                &id,
+                200,
+                serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}}),
+            );
+        });
+
+        let ok = client
+            .post(&endpoint.url)
+            .header("Authorization", format!("Bearer {}", endpoint.bearer_token))
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let json: Value = ok.json().await.unwrap();
+        assert_eq!(json["result"]["tools"], serde_json::json!([]));
+        respond_task.await.unwrap();
+    }
+}
