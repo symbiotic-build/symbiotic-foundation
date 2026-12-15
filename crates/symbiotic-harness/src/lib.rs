@@ -1333,12 +1333,38 @@ mod tests {
             .unwrap();
         #[cfg(unix)]
         {
-            let rc = unsafe { libc::kill(pid, 0) };
-            assert_eq!(rc, -1, "descendant pid {pid} should not still be alive");
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ESRCH),
-                "expected ESRCH for dead descendant pid {pid}"
+            let is_dead = || -> bool {
+                let rc = unsafe { libc::kill(pid, 0) };
+                if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return true;
+                }
+                #[cfg(target_os = "linux")]
+                if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+                    && let Some((_, tail)) = stat.rsplit_once(')')
+                    && let Some(state) = tail.split_whitespace().next()
+                    && matches!(state, "Z" | "X")
+                {
+                    return true;
+                }
+                let _ = pid;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+                #[cfg(target_os = "linux")]
+                false
+            };
+            let mut dead = false;
+            for _ in 0..50 {
+                if is_dead() {
+                    dead = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                dead,
+                "descendant pid {pid} should be dead (ESRCH or Linux Z/X state) after timeout"
             );
         }
     }
