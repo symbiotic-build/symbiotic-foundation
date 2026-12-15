@@ -2,21 +2,17 @@
 
 use super::{
     DriverContext, DriverOutcome, accumulate_usage, apply_isolated_env, drain_stderr,
-    prepare_empty_cwd, spawn_error, try_extract_structured_output, write_private_file,
-};
-use crate::{
-    AiError, Result,
-    protocol::{InvokeRequest, Mode, ServerFrame, UsageReport},
+    prepare_empty_cwd, try_extract_structured_output, wait_cancelled, write_private_file,
 };
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Instant};
+use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::{mpsc, watch},
 };
 
-/// Build an isolated `codex exec --json` command with shell tools disabled and `--` separator.
 pub(crate) fn build_command(
     ctx: &DriverContext,
     req: &InvokeRequest,
@@ -76,7 +72,6 @@ pub(crate) fn build_command(
     cmd
 }
 
-/// Parsed event from `codex exec --json`.
 #[derive(Debug)]
 pub enum CodexEvent {
     MessageText(String),
@@ -84,7 +79,6 @@ pub enum CodexEvent {
     Usage(UsageReport),
 }
 
-/// Parse one JSONL line emitted by `codex exec --json`.
 pub fn parse_stream_line(line: &str) -> Option<CodexEvent> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let kind = v.get("type").and_then(Value::as_str)?;
@@ -150,12 +144,13 @@ pub async fn run(
     req: &InvokeRequest,
     tx: mpsc::Sender<ServerFrame>,
     mut cancel: watch::Receiver<bool>,
-) -> Result<DriverOutcome> {
+) -> Result<DriverOutcome, String> {
     let started = Instant::now();
     let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
     let schema_path = if let Some(schema) = &req.json_schema {
         let p = ctx.runtime_dir.join("codex-output-schema.json");
-        write_private_file(&p, serde_json::to_vec(schema)?.as_slice())?;
+        let bytes = serde_json::to_vec(schema).map_err(|e| e.to_string())?;
+        write_private_file(&p, &bytes)?;
         Some(p)
     } else {
         None
@@ -167,11 +162,13 @@ pub async fn run(
         ctx.binary.clone()
     };
     let mut cmd = build_command(ctx, req, &empty_cwd, schema_path.as_deref());
-    let mut child = cmd.spawn().map_err(|e| spawn_error(&binary, e))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| AiError::Driver("missing child stdout".into()))?;
+        .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr_task = drain_stderr(child.stderr.take());
     let mut lines = BufReader::new(stdout).lines();
 
@@ -185,14 +182,14 @@ pub async fn run(
     loop {
         if *cancel.borrow() {
             let _ = child.kill().await;
-            return Err(AiError::Driver("cancelled".into()));
+            return Err("cancelled".into());
         }
         let next = tokio::select! {
-            _ = super::wait_cancelled(&mut cancel) => {
+            _ = wait_cancelled(&mut cancel) => {
                 let _ = child.kill().await;
-                return Err(AiError::Driver("cancelled".into()));
+                return Err("cancelled".into());
             }
-            res = lines.next_line() => res?,
+            res = lines.next_line() => res.map_err(|e| e.to_string())?,
         };
         let Some(line) = next else {
             break;
@@ -222,10 +219,10 @@ pub async fn run(
         }
     }
 
-    let status = child.wait().await?;
+    let status = child.wait().await.map_err(|e| e.to_string())?;
     let _ = stderr_task.await;
     if !status.success() {
-        return Err(AiError::Driver(format!("codex exec exited with {status}")));
+        return Err(format!("codex exec exited with {status}"));
     }
     usage.duration_ms = started.elapsed().as_millis() as u64;
     let structured_output = try_extract_structured_output(req.json_schema.as_ref(), &full_response);
@@ -253,7 +250,6 @@ mod tests {
             runtime_dir: dir.path().to_path_buf(),
             home_dir: None,
             api_key: None,
-            api_base: None,
             env: BTreeMap::new(),
             egress_proxy: None,
             mcp_endpoint: None,

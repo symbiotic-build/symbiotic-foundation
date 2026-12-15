@@ -1,10 +1,9 @@
-//! Ephemeral per-run loopback HTTP MCP relay inside `symbiotic-ai-connection-service`.
-//! Native CLIs connect to `http://127.0.0.1:<port>/mcp` with a per-run Bearer token,
-//! and each JSON-RPC request is tunneled over the active `/agent/streams/ai-connect` stream to
-//! `symbiotic-agent-harness` inside the worker sandbox.
+//! Ephemeral per-run loopback HTTP MCP relay inside `symbiotic-gateway`.
+//! Native CLIs connect to `http://127.0.0.1:<port>/mcp` with a per-run 256-bit Bearer token,
+//! and each JSON-RPC request is tunneled over the active `/agent/streams/harness` stream to
+//! `symbiotic-harness` inside the worker sandbox.
 
-use crate::{AiError, Result, protocol::ServerFrame};
-use aws_lc_rs::rand::fill;
+use crate::GatewayError;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -25,11 +24,13 @@ use std::{
     },
     time::Duration,
 };
+use symbiotic_harness::protocol::ServerFrame;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
+use uuid::Uuid;
 
 const MAX_MCP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PENDING_MCP_CALLS: usize = 16;
@@ -96,12 +97,17 @@ impl Drop for McpRelay {
 
 impl McpRelay {
     /// Bind an ephemeral `127.0.0.1:0` HTTP/1.1 MCP endpoint forwarding requests into `tx_to_worker`.
-    pub async fn start(tx_to_worker: mpsc::Sender<ServerFrame>) -> Result<(Self, McpRelayHandle)> {
+    pub async fn start(
+        tx_to_worker: mpsc::Sender<ServerFrame>,
+    ) -> Result<(Self, McpRelayHandle), GatewayError> {
         let mut token_bytes = [0u8; 32];
-        fill(&mut token_bytes).map_err(|_| AiError::Driver("mcp_token_rng_failed".into()))?;
+        token_bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        token_bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         let bearer_token = hex::encode(token_bytes);
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr: SocketAddr = listener.local_addr()?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| GatewayError::Transport)?;
+        let addr: SocketAddr = listener.local_addr().map_err(|_| GatewayError::Transport)?;
         let url = format!("http://{addr}/mcp");
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));

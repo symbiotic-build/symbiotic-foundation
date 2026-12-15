@@ -10,6 +10,7 @@ mod records;
 pub use error::GatewayError;
 mod process_security;
 pub use process_security::protect_process;
+pub mod cli;
 pub mod login;
 pub mod passthrough;
 pub use passthrough::{PassthroughConfig, PassthroughMethod, PassthroughRoute};
@@ -38,19 +39,27 @@ pub struct GatewayConfig {
     pub max_header_bytes: u32,
     /// Time allowed for caller socket I/O and each core record delivery.
     pub io_timeout_seconds: u64,
-    /// Required same-user HTTP server and routes.
+    /// Required same-user HTTP server and routes (may be `routes: []` when `cli` is set).
     pub passthrough: PassthroughConfig,
+    /// Optional native CLI session server and reverse MCP bridge (`/agent/streams/harness`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<cli::CliConfig>,
 }
 impl GatewayConfig {
     /// Validate route policies without opening state or credentials.
     pub fn validate_routes(&self) -> Result<(), GatewayError> {
-        passthrough::validate(self)
+        passthrough::validate(self)?;
+        if let Some(ref cli) = self.cli {
+            cli::validate(self, cli)?;
+        }
+        Ok(())
     }
 }
 
 struct Inner {
     config: GatewayConfig,
     passthrough: passthrough::Passthrough,
+    cli: Option<Arc<cli::CliState>>,
     _process_lock: ProcessLock,
 }
 
@@ -96,10 +105,16 @@ impl Gateway {
             _ => GatewayError::StateUnavailable,
         })?;
         let passthrough = passthrough::Passthrough::open(&config, &runtime, clock)?;
+        let cli = config
+            .cli
+            .as_ref()
+            .map(|c| cli::CliState::open(&config, c, passthrough.records_handle()))
+            .transpose()?;
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
                 passthrough,
+                cli,
                 _process_lock: process_lock,
             }),
         })
@@ -116,6 +131,10 @@ impl Gateway {
     /// Deployment settings without credential values.
     pub fn config(&self) -> &GatewayConfig {
         &self.inner.config
+    }
+
+    pub(crate) fn cli_state(&self) -> Option<Arc<cli::CliState>> {
+        self.inner.cli.clone()
     }
 }
 

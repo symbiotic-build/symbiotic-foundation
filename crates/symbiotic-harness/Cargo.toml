@@ -1,0 +1,23 @@
+[package]
+name = "symbiotic-harness"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Worker-side sandboxed workspace MCP harness and duplex /agent/streams/harness client"
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "process", "rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

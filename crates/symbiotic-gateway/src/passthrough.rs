@@ -294,7 +294,7 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<()> {
         || !pass.socket_path.is_absolute()
         || pass.max_connections == 0
         || pass.max_connections > Semaphore::MAX_PERMITS
-        || pass.routes.is_empty()
+        || (pass.routes.is_empty() && config.cli.is_none())
         || pass
             .retry_policies
             .iter()
@@ -545,6 +545,10 @@ impl Passthrough {
             wire_base: None,
             clock,
         })
+    }
+
+    pub(crate) fn records_handle(&self) -> Arc<crate::records::Records> {
+        self.records.clone()
     }
 
     fn now(&self) -> DateTime<Utc> {

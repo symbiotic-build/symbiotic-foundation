@@ -1,14 +1,14 @@
-//! Duplex HTTP/2 NDJSON wire contract between `symbiotic-agent-harness` and
-//! `symbiotic-ai-connection-service` over `/agent/streams/ai-connect`.
-//! Wire-compatible with `spaceport-core::http::ai_connect`.
+//! Duplex HTTP/2 NDJSON wire contract between `symbiotic-harness` and
+//! `symbiotic-gateway` CLI sessions over `/agent/streams/harness`.
+//! Wire-compatible with `spaceport-core::http::harness`.
 
-use crate::{AiError, Result};
+use crate::{HarnessError, Result};
 use serde::{Deserialize, Serialize};
 
-/// Stream path opened on `/agent/streams/ai-connect`.
-pub const ROUTE: &str = "/agent/streams/ai-connect";
+/// Stream path opened on `/agent/streams/harness`.
+pub const ROUTE: &str = "/agent/streams/harness";
 /// Response header carrying an opening refusal code.
-pub const ERROR: &str = "spaceport-ai-connect-error";
+pub const ERROR: &str = "spaceport-harness-error";
 /// Registry-bound machine attribution header.
 pub const MACHINE: &str = "x-symbiotic-machine";
 /// Run attribution header supplied by the caller.
@@ -26,15 +26,15 @@ const MAX_TIMEOUT_SECS: u64 = 3600;
 pub enum Mode {
     /// Single prompt + optional structured output schema, zero reverse tool calls.
     Stateless,
-    /// Bidirectional MCP tool calls executed inside the worker sandbox.
+    /// Bidirectional workspace tool calls executed inside the worker sandbox.
     McpBridge,
 }
 
-/// Initial prompt invocation sent by `symbiotic-agent-harness`.
+/// Initial prompt invocation sent by `symbiotic-harness`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvokeRequest {
-    /// Target family (`agy`, `claude`, `codex`, `mimo`, `kimi`, `glm`, `grok`, etc.).
+    /// Target family (`agy`, `claude`, `codex`, etc.).
     pub family: String,
     /// Optional explicit model identifier within the family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,7 +61,7 @@ impl InvokeRequest {
     /// Validate bounds and reject flag-injection / control-character inputs before dispatch.
     pub fn validate(&self) -> Result<()> {
         if !valid_family(&self.family) {
-            return Err(AiError::Config(
+            return Err(HarnessError::InvalidInput(
                 "family must be 1..=64 ASCII [a-z0-9-] chars".into(),
             ));
         }
@@ -72,21 +72,21 @@ impl InvokeRequest {
             || self.prompt.len() > MAX_PROMPT_BYTES
             || self.prompt.bytes().any(|b| b == 0)
         {
-            return Err(AiError::Config(
+            return Err(HarnessError::InvalidInput(
                 "prompt must be non-empty, <= 4 MiB, and free of NUL bytes".into(),
             ));
         }
         if let Some(sys) = &self.system_prompt_append
             && (sys.len() > MAX_SYSTEM_APPEND_BYTES || sys.bytes().any(|b| b == 0))
         {
-            return Err(AiError::Config(
+            return Err(HarnessError::InvalidInput(
                 "system_prompt_append must be <= 256 KiB and free of NUL bytes".into(),
             ));
         }
         if let Some(secs) = self.timeout_secs
             && (secs == 0 || secs > MAX_TIMEOUT_SECS)
         {
-            return Err(AiError::Config(
+            return Err(HarnessError::InvalidInput(
                 "timeout_secs must be within 1..=3600".into(),
             ));
         }
@@ -106,13 +106,17 @@ pub fn valid_family(family: &str) -> bool {
 /// Validate an optional explicit model name against flag-injection and control characters.
 pub fn validate_model_id(model: &str) -> Result<()> {
     if model.is_empty() || model.len() > MAX_MODEL_LEN {
-        return Err(AiError::Config("model must be 1..=128 characters".into()));
+        return Err(HarnessError::InvalidInput(
+            "model must be 1..=128 characters".into(),
+        ));
     }
     if model.starts_with('-') {
-        return Err(AiError::Config("model must not start with '-'".into()));
+        return Err(HarnessError::InvalidInput(
+            "model must not start with '-'".into(),
+        ));
     }
     if model.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(AiError::Config(
+        return Err(HarnessError::InvalidInput(
             "model must not contain NUL or control characters".into(),
         ));
     }
@@ -127,7 +131,7 @@ pub fn valid_identity(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// NDJSON frame sent from worker (`symbiotic-agent-harness`) to control (`symbiotic-ai-connection-service`).
+/// NDJSON frame sent from worker (`symbiotic-harness`) to control (`symbiotic-gateway`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientFrame {
@@ -146,7 +150,7 @@ pub enum ClientFrame {
     Cancel,
 }
 
-/// Canonical token, cost, and timing accounting captured by the control-side CLI/API driver.
+/// Canonical token, cost, and timing accounting captured by the control-side CLI driver.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageReport {
@@ -172,7 +176,7 @@ pub struct UsageReport {
     pub num_turns: u32,
 }
 
-/// NDJSON frame sent from control (`symbiotic-ai-connection-service`) to worker (`symbiotic-agent-harness`).
+/// NDJSON frame sent from control (`symbiotic-gateway`) to worker (`symbiotic-harness`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServerFrame {

@@ -1,26 +1,18 @@
 //! `claude --print --output-format stream-json --verbose` driver.
-//!
-//! Disables all host built-in tools (`--tools ""`), isolates MCP config via
-//! `--strict-mcp-config`, disables session persistence, separates positional prompt
-//! with `--` so prompts starting with `-` cannot inject CLI flags, and drains stderr.
 
 use super::{
     DriverContext, DriverOutcome, accumulate_usage, apply_isolated_env, drain_stderr,
-    prepare_empty_cwd, spawn_error, try_extract_structured_output, write_private_file,
-};
-use crate::{
-    AiError, Result,
-    protocol::{InvokeRequest, Mode, ServerFrame, UsageReport},
+    prepare_empty_cwd, try_extract_structured_output, wait_cancelled, write_private_file,
 };
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Instant};
+use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::{mpsc, watch},
 };
 
-/// Build a `claude` CLI command with zero host tools, strict MCP config, and `--` separator.
 pub(crate) fn build_command(
     ctx: &DriverContext,
     req: &InvokeRequest,
@@ -76,7 +68,6 @@ pub(crate) fn build_command(
     cmd
 }
 
-/// Parsed event from `claude -p --output-format stream-json --verbose`.
 #[derive(Debug)]
 pub enum ClaudeEvent {
     TextDelta(String),
@@ -92,7 +83,6 @@ pub enum ClaudeEvent {
     },
 }
 
-/// Parse a single NDJSON line from Claude stream-json output.
 pub fn parse_stream_line(line: &str) -> Option<ClaudeEvent> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let kind = v.get("type").and_then(Value::as_str)?;
@@ -195,7 +185,7 @@ pub async fn run(
     req: &InvokeRequest,
     tx: mpsc::Sender<ServerFrame>,
     mut cancel: watch::Receiver<bool>,
-) -> Result<DriverOutcome> {
+) -> Result<DriverOutcome, String> {
     let started = Instant::now();
     let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
     let mcp_config = match (req.mode, &ctx.mcp_endpoint) {
@@ -211,17 +201,13 @@ pub async fn run(
             }
         }),
         (Mode::McpBridge, None) => {
-            return Err(AiError::Driver(
-                "mcp_bridge mode requires an active McpEndpoint".into(),
-            ));
+            return Err("mcp_bridge mode requires an active McpEndpoint".into());
         }
         (Mode::Stateless, _) => json!({ "mcpServers": {} }),
     };
     let mcp_config_path = ctx.runtime_dir.join("claude-mcp.json");
-    write_private_file(
-        &mcp_config_path,
-        serde_json::to_vec(&mcp_config)?.as_slice(),
-    )?;
+    let mcp_bytes = serde_json::to_vec(&mcp_config).map_err(|e| e.to_string())?;
+    write_private_file(&mcp_config_path, &mcp_bytes)?;
 
     let binary = if ctx.binary.as_os_str().is_empty() {
         std::path::PathBuf::from("claude")
@@ -229,11 +215,13 @@ pub async fn run(
         ctx.binary.clone()
     };
     let mut cmd = build_command(ctx, req, &empty_cwd, &mcp_config_path);
-    let mut child = cmd.spawn().map_err(|e| spawn_error(&binary, e))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| AiError::Driver("missing child stdout".into()))?;
+        .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr_task = drain_stderr(child.stderr.take());
     let mut lines = BufReader::new(stdout).lines();
 
@@ -245,14 +233,14 @@ pub async fn run(
     loop {
         if *cancel.borrow() {
             let _ = child.kill().await;
-            return Err(AiError::Driver("cancelled".into()));
+            return Err("cancelled".into());
         }
         let next = tokio::select! {
-            _ = super::wait_cancelled(&mut cancel) => {
+            _ = wait_cancelled(&mut cancel) => {
                 let _ = child.kill().await;
-                return Err(AiError::Driver("cancelled".into()));
+                return Err("cancelled".into());
             }
-            res = lines.next_line() => res?,
+            res = lines.next_line() => res.map_err(|e| e.to_string())?,
         };
         let Some(line) = next else {
             break;
@@ -290,10 +278,10 @@ pub async fn run(
         }
     }
 
-    let status = child.wait().await?;
+    let status = child.wait().await.map_err(|e| e.to_string())?;
     let _ = stderr_task.await;
     if !status.success() && final_status == "success" {
-        return Err(AiError::Driver(format!("claude -p exited with {status}")));
+        return Err(format!("claude -p exited with {status}"));
     }
     if usage.duration_ms == 0 {
         usage.duration_ms = started.elapsed().as_millis() as u64;
@@ -325,10 +313,9 @@ mod tests {
             runtime_dir: dir.path().to_path_buf(),
             home_dir: None,
             api_key: None,
-            api_base: None,
             env: BTreeMap::new(),
             egress_proxy: None,
-            mcp_endpoint: Some(crate::mcp_bridge::McpEndpoint {
+            mcp_endpoint: Some(crate::cli::mcp_relay::McpEndpoint {
                 url: "http://127.0.0.1:4321/mcp".into(),
                 bearer_token: "t".into(),
             }),

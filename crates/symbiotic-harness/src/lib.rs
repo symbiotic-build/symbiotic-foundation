@@ -1,19 +1,21 @@
-//! `symbiotic-agent-harness`: thin worker-side sandboxed harness.
+//! `symbiotic-harness`: thin worker-side sandboxed harness.
 //!
-//! Enforces a canonical `WorkspaceJail`, executes local workspace MCP tools
-//! (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `run_command`),
-//! and connects over HTTP/2 `h2c` to `POST /agent/streams/ai-connect` (via `ai.sock` or
-//! directly to `symbiotic-ai-connection-service`) to process bidirectional `McpRequest` frames.
+//! Enforces a canonical `WorkspaceJail`, executes local workspace tools
+//! (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `run_command`)
+//! over JSON-RPC 2.0 payloads, and connects via HTTP/2 (`h2c`) to
+//! `POST /agent/streams/harness` (either through Spaceport's `harness.sock` or directly
+//! to `symbiotic-gateway`'s CLI socket).
 
-use crate::{
-    AiError, NdjsonReader, Result,
-    protocol::{self, ClientFrame, InvokeRequest, Mode, ServerFrame, UsageReport},
-};
+pub mod ndjson;
+pub mod protocol;
+
 use bytes::Bytes;
 use futures_util::stream::poll_fn;
 use http_body_util::StreamBody;
 use hyper::{Method, Request, StatusCode, body::Frame, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use ndjson::NdjsonReader;
+use protocol::{ClientFrame, InvokeRequest, Mode, ServerFrame, UsageReport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +25,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use thiserror::Error;
 use tokio::{
     net::UnixStream,
     sync::{Mutex, Semaphore, mpsc},
@@ -38,6 +41,32 @@ const MAX_CONCURRENT_MCP_TASKS: usize = 16;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_CMD_TIMEOUT_SECS: u64 = 120;
 
+/// Unified worker harness errors.
+#[derive(Debug, Error)]
+pub enum HarnessError {
+    /// Invalid request or CLI input.
+    #[error("invalid_input:{0}")]
+    InvalidInput(String),
+    /// Wire protocol or remote stream failure.
+    #[error("protocol_error:{0}")]
+    Protocol(String),
+    /// Workspace jail or tool failure.
+    #[error("workspace_error:{0}")]
+    Workspace(String),
+    /// Upstream CLI/driver failure surfaced via `ServerFrame::Error`.
+    #[error("remote_error:{0}")]
+    Remote(String),
+    /// Transport or file I/O failure.
+    #[error("io_error:{0}")]
+    Io(#[from] std::io::Error),
+    /// JSON codec error.
+    #[error("json_error:{0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Convenience result alias.
+pub type Result<T> = std::result::Result<T, HarnessError>;
+
 /// Canonical workspace confinement enforcing zero traversal or symlink escapes.
 #[derive(Clone, Debug)]
 pub struct WorkspaceJail {
@@ -48,9 +77,11 @@ impl WorkspaceJail {
     /// Open a jail rooted at `root` (canonicalized at construction time).
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         let canon = fs::canonicalize(root.as_ref())
-            .map_err(|e| AiError::Harness(format!("workspace_root_invalid: {e}")))?;
+            .map_err(|e| HarnessError::Workspace(format!("workspace_root_invalid: {e}")))?;
         if !canon.is_dir() {
-            return Err(AiError::Harness("workspace_root_not_directory".into()));
+            return Err(HarnessError::Workspace(
+                "workspace_root_not_directory".into(),
+            ));
         }
         Ok(Self { root: canon })
     }
@@ -64,9 +95,11 @@ impl WorkspaceJail {
     pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf> {
         let candidate = self.join_checked(raw)?;
         let canon = fs::canonicalize(&candidate)
-            .map_err(|e| AiError::Harness(format!("path_not_accessible ({raw}): {e}")))?;
+            .map_err(|e| HarnessError::Workspace(format!("path_not_accessible ({raw}): {e}")))?;
         if !canon.starts_with(&self.root) {
-            return Err(AiError::Harness(format!("path_escapes_workspace: {raw}")));
+            return Err(HarnessError::Workspace(format!(
+                "path_escapes_workspace: {raw}"
+            )));
         }
         Ok(canon)
     }
@@ -80,24 +113,30 @@ impl WorkspaceJail {
         if let Ok(meta) = fs::symlink_metadata(&joined)
             && meta.file_type().is_symlink()
         {
-            return Err(AiError::Harness(format!("refusing_symlink_target: {raw}")));
+            return Err(HarnessError::Workspace(format!(
+                "refusing_symlink_target: {raw}"
+            )));
         }
 
         let mut cursor = joined.as_path();
         let mut missing = Vec::new();
         while !cursor.exists() {
             let Some(name) = cursor.file_name() else {
-                return Err(AiError::Harness(format!("invalid_target_path: {raw}")));
+                return Err(HarnessError::Workspace(format!(
+                    "invalid_target_path: {raw}"
+                )));
             };
             missing.push(name.to_os_string());
             cursor = cursor
                 .parent()
-                .ok_or_else(|| AiError::Harness(format!("invalid_target_path: {raw}")))?;
+                .ok_or_else(|| HarnessError::Workspace(format!("invalid_target_path: {raw}")))?;
         }
         let canon_ancestor = fs::canonicalize(cursor)
-            .map_err(|e| AiError::Harness(format!("ancestor_invalid ({raw}): {e}")))?;
+            .map_err(|e| HarnessError::Workspace(format!("ancestor_invalid ({raw}): {e}")))?;
         if !canon_ancestor.starts_with(&self.root) {
-            return Err(AiError::Harness(format!("path_escapes_workspace: {raw}")));
+            return Err(HarnessError::Workspace(format!(
+                "path_escapes_workspace: {raw}"
+            )));
         }
         let mut resolved = canon_ancestor;
         for seg in missing.into_iter().rev() {
@@ -109,13 +148,15 @@ impl WorkspaceJail {
     fn join_checked(&self, raw: &str) -> Result<PathBuf> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0) {
-            return Err(AiError::Harness("invalid_or_empty_path".into()));
+            return Err(HarnessError::Workspace("invalid_or_empty_path".into()));
         }
         let p = Path::new(trimmed);
         if p.components()
             .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
         {
-            return Err(AiError::Harness(format!("parent_dir_forbidden: {raw}")));
+            return Err(HarnessError::Workspace(format!(
+                "parent_dir_forbidden: {raw}"
+            )));
         }
         if p.is_absolute() {
             let canon_or_lex = if p.exists() {
@@ -124,7 +165,9 @@ impl WorkspaceJail {
                 p.to_path_buf()
             };
             if !canon_or_lex.starts_with(&self.root) {
-                return Err(AiError::Harness(format!("path_escapes_workspace: {raw}")));
+                return Err(HarnessError::Workspace(format!(
+                    "path_escapes_workspace: {raw}"
+                )));
             }
             return Ok(canon_or_lex);
         }
@@ -216,7 +259,7 @@ impl WorkerMcpServer {
             "list_dir" => self.tool_list_dir(args),
             "search_files" => self.tool_search_files(args),
             "run_command" => self.tool_run_command(args).await,
-            other => Err(AiError::Harness(format!("unknown_tool: {other}"))),
+            other => Err(HarnessError::Workspace(format!("unknown_tool: {other}"))),
         }
     }
 
@@ -224,14 +267,14 @@ impl WorkerMcpServer {
         let raw = args
             .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| AiError::Harness("read_file requires 'path'".into()))?;
+            .ok_or_else(|| HarnessError::Workspace("read_file requires 'path'".into()))?;
         let path = self.jail.resolve_existing(raw)?;
         let meta = fs::metadata(&path)?;
         if !meta.is_file() {
-            return Err(AiError::Harness(format!("not_a_file: {raw}")));
+            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
         }
         if meta.len() > MAX_FILE_READ_BYTES {
-            return Err(AiError::Harness(format!("file_too_large: {raw}")));
+            return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
         }
         let content = fs::read_to_string(&path)?;
         let start = args
@@ -262,13 +305,15 @@ impl WorkerMcpServer {
         let raw = args
             .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| AiError::Harness("write_file requires 'path'".into()))?;
+            .ok_or_else(|| HarnessError::Workspace("write_file requires 'path'".into()))?;
         let content = args
             .get("content")
             .and_then(Value::as_str)
-            .ok_or_else(|| AiError::Harness("write_file requires 'content'".into()))?;
+            .ok_or_else(|| HarnessError::Workspace("write_file requires 'content'".into()))?;
         if content.len() > MAX_FILE_WRITE_BYTES {
-            return Err(AiError::Harness("write_file exceeds 2 MiB cap".into()));
+            return Err(HarnessError::Workspace(
+                "write_file exceeds 2 MiB cap".into(),
+            ));
         }
         let path = self.jail.resolve_for_write(raw)?;
         if let Some(parent) = path.parent() {
@@ -282,38 +327,42 @@ impl WorkerMcpServer {
         let raw = args
             .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| AiError::Harness("edit_file requires 'path'".into()))?;
+            .ok_or_else(|| HarnessError::Workspace("edit_file requires 'path'".into()))?;
         let target = args
             .get("target")
             .and_then(Value::as_str)
-            .ok_or_else(|| AiError::Harness("edit_file requires 'target'".into()))?;
+            .ok_or_else(|| HarnessError::Workspace("edit_file requires 'target'".into()))?;
         if target.is_empty() {
-            return Err(AiError::Harness(
+            return Err(HarnessError::Workspace(
                 "edit_file requires non-empty 'target'".into(),
             ));
         }
         let replacement = args
             .get("replacement")
             .and_then(Value::as_str)
-            .ok_or_else(|| AiError::Harness("edit_file requires 'replacement'".into()))?;
+            .ok_or_else(|| HarnessError::Workspace("edit_file requires 'replacement'".into()))?;
         let path = self.jail.resolve_existing(raw)?;
         let meta = fs::metadata(&path)?;
         if meta.len() > MAX_FILE_READ_BYTES {
-            return Err(AiError::Harness(format!("file_too_large: {raw}")));
+            return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
         }
         let content = fs::read_to_string(&path)?;
         let count = content.matches(target).count();
         if count == 0 {
-            return Err(AiError::Harness(format!("target_not_found in {raw}")));
+            return Err(HarnessError::Workspace(format!(
+                "target_not_found in {raw}"
+            )));
         }
         if count > 1 {
-            return Err(AiError::Harness(format!(
+            return Err(HarnessError::Workspace(format!(
                 "target_ambiguous ({count} matches) in {raw}"
             )));
         }
         let updated = content.replacen(target, replacement, 1);
         if updated.len() > MAX_FILE_WRITE_BYTES {
-            return Err(AiError::Harness("edit_file exceeds 2 MiB cap".into()));
+            return Err(HarnessError::Workspace(
+                "edit_file exceeds 2 MiB cap".into(),
+            ));
         }
         fs::write(&path, updated.as_bytes())?;
         Ok(format!("edited {raw}"))
@@ -323,7 +372,7 @@ impl WorkerMcpServer {
         let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let path = self.jail.resolve_existing(raw)?;
         if !path.is_dir() {
-            return Err(AiError::Harness(format!("not_a_directory: {raw}")));
+            return Err(HarnessError::Workspace(format!("not_a_directory: {raw}")));
         }
         let mut entries = Vec::new();
         for entry in fs::read_dir(&path)? {
@@ -340,9 +389,9 @@ impl WorkerMcpServer {
         let pattern = args
             .get("pattern")
             .and_then(Value::as_str)
-            .ok_or_else(|| AiError::Harness("search_files requires 'pattern'".into()))?;
+            .ok_or_else(|| HarnessError::Workspace("search_files requires 'pattern'".into()))?;
         if pattern.is_empty() {
-            return Err(AiError::Harness(
+            return Err(HarnessError::Workspace(
                 "search_files requires non-empty 'pattern'".into(),
             ));
         }
@@ -412,7 +461,7 @@ impl WorkerMcpServer {
         let command = args
             .get("command")
             .and_then(Value::as_str)
-            .ok_or_else(|| AiError::Harness("run_command requires 'command'".into()))?;
+            .ok_or_else(|| HarnessError::Workspace("run_command requires 'command'".into()))?;
         let timeout_secs = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
@@ -442,7 +491,7 @@ impl WorkerMcpServer {
         let output =
             tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
                 .await
-                .map_err(|_| AiError::Harness("command_timed_out".into()))??;
+                .map_err(|_| HarnessError::Workspace("command_timed_out".into()))??;
 
         let stdout = cap_utf8(&output.stdout, MAX_CMD_OUTPUT_BYTES);
         let stderr = cap_utf8(&output.stderr, MAX_CMD_OUTPUT_BYTES);
@@ -556,11 +605,11 @@ pub struct HarnessResult {
     pub usage: UsageReport,
 }
 
-/// Client connecting from a worker sandbox over HTTP/2 `h2c` to `ai.sock` or `service.sock`.
+/// Client connecting from a worker sandbox over HTTP/2 `h2c` to `harness.sock` or `cli.sock`.
 pub struct HarnessClient;
 
 impl HarnessClient {
-    /// Execute one invocation end-to-end, serving `McpRequest` calls via `server` concurrently.
+    /// Execute one invocation end-to-end, serving `McpRequest` calls via `WorkerMcpServer`.
     pub async fn invoke(
         socket_path: &Path,
         workspace_root: &Path,
@@ -574,13 +623,13 @@ impl HarnessClient {
             request.mcp_tools = WorkerMcpServer::tool_names();
         }
 
-        let stream = UnixStream::connect(socket_path)
-            .await
-            .map_err(|e| AiError::Harness(format!("connect {}: {e}", socket_path.display())))?;
+        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
+            HarnessError::Protocol(format!("connect {}: {e}", socket_path.display()))
+        })?;
         let (mut sender, conn) =
             hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
                 .await
-                .map_err(|e| AiError::Harness(format!("h2c handshake failed: {e}")))?;
+                .map_err(|e| HarnessError::Protocol(format!("h2c handshake failed: {e}")))?;
         let conn_task = tokio::spawn(conn);
 
         let (tx, mut rx) = mpsc::channel::<ClientFrame>(64);
@@ -607,24 +656,24 @@ impl HarnessClient {
         }
         let http_req = builder
             .body(StreamBody::new(body_stream))
-            .map_err(|e| AiError::Harness(format!("build_request: {e}")))?;
+            .map_err(|e| HarnessError::Protocol(format!("build_request: {e}")))?;
 
         tx.send(ClientFrame::Invoke(request))
             .await
-            .map_err(|_| AiError::Harness("send_invoke_failed".into()))?;
+            .map_err(|_| HarnessError::Protocol("send_invoke_failed".into()))?;
 
         let response = sender
             .send_request(http_req)
             .await
-            .map_err(|e| AiError::Harness(format!("send_request_failed: {e}")))?;
+            .map_err(|e| HarnessError::Protocol(format!("send_request_failed: {e}")))?;
         if response.status() != StatusCode::OK {
             let reason = response
                 .headers()
                 .get(protocol::ERROR)
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("ai_connect_rejected")
+                .unwrap_or("harness_rejected")
                 .to_string();
-            return Err(AiError::Harness(format!(
+            return Err(HarnessError::Protocol(format!(
                 "http {}: {reason}",
                 response.status()
             )));
@@ -640,7 +689,9 @@ impl HarnessClient {
 
         let final_outcome = loop {
             let Some(line) = reader.next_line().await? else {
-                return Err(AiError::Harness("stream_closed_before_completed".into()));
+                return Err(HarnessError::Protocol(
+                    "stream_closed_before_completed".into(),
+                ));
             };
             let frame: ServerFrame = serde_json::from_str(&line)?;
             match frame {
@@ -691,7 +742,7 @@ impl HarnessClient {
                     });
                 }
                 ServerFrame::Error { code, message } => {
-                    break Err(AiError::Driver(format!("{code}: {message}")));
+                    break Err(HarnessError::Remote(format!("{code}: {message}")));
                 }
                 ServerFrame::TextDelta { .. }
                 | ServerFrame::ToolEvent { .. }
@@ -709,15 +760,9 @@ impl HarnessClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        drivers::DriverKind,
-        service::{AccountConfig, ServiceConfig, start},
-        vault::Environment,
-    };
-    use std::collections::BTreeMap;
 
     #[test]
-    fn workspace_jail_blocks_traversal_symlink_escape_and_oversized_writes() {
+    fn workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let outside = dir.path().join("outside");
@@ -726,6 +771,7 @@ mod tests {
         fs::write(outside.join("secret.txt"), "top-secret").unwrap();
         fs::write(ws.join("inside.txt"), "ok").unwrap();
 
+        #[cfg(unix)]
         std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape.txt")).unwrap();
 
         let jail = WorkspaceJail::new(&ws).unwrap();
@@ -733,7 +779,9 @@ mod tests {
         assert!(jail.resolve_existing("a\0b").is_err());
         assert!(jail.resolve_existing("../outside/secret.txt").is_err());
         assert!(jail.resolve_for_write("../outside/new.txt").is_err());
+        #[cfg(unix)]
         assert!(jail.resolve_existing("escape.txt").is_err());
+        #[cfg(unix)]
         assert!(jail.resolve_for_write("escape.txt").is_err());
         assert!(jail.resolve_for_write("sub/created.txt").is_ok());
     }
@@ -782,9 +830,18 @@ mod tests {
             .await;
         assert_eq!(empty_search.1["result"]["isError"], json!(true));
 
-        let cmd_resp = srv
+        let big_write = "x".repeat(MAX_FILE_WRITE_BYTES + 1);
+        let big_resp = srv
             .handle_rpc(&json!({
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "write_file", "arguments": {"path": "big.txt", "content": big_write}}
+            }))
+            .await;
+        assert_eq!(big_resp.1["result"]["isError"], json!(true));
+
+        let cmd_resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
                 "params": {"name": "run_command", "arguments": {"command": "printf '%s' \"${OPENAI_API_KEY:-scrubbed}:${SYMBIOTIC_VAULT_KEY:-scrubbed}\""}}
             }))
             .await;
@@ -794,93 +851,5 @@ mod tests {
                 .unwrap()
                 .contains("scrubbed:scrubbed")
         );
-    }
-
-    #[tokio::test]
-    async fn full_duplex_harness_service_mcp_bridge_reads_workspace_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("workspace");
-        fs::create_dir_all(&ws).unwrap();
-        fs::write(ws.join("note.txt"), "BRIDGE_VERIFIED_99").unwrap();
-
-        let fake_agy = dir.path().join("fake-agy.sh");
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
-      ;;
-    *'"method":"session/new"'*)
-      MCP_URL=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
-      TOKEN=$(printf '%s' "$line" | sed -n 's/.*"value":"Bearer \([^"]*\)".*/\1/p')
-      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
-      ;;
-    *'"method":"session/set_model"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
-      ;;
-    *'"method":"session/prompt"'*)
-      RESP=$(curl -sS -X POST "$MCP_URL" \
-        -H "Authorization: Bearer $TOKEN" \
-        -H "Content-Type: application/json" \
-        -d '{"jsonrpc":"2.0","id":"mcp-1","method":"tools/call","params":{"name":"read_file","arguments":{"path":"note.txt"}}}')
-      TEXT=$(printf '%s' "$RESP" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
-      printf '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","response":"%s","usage":{"inputTokens":9,"outputTokens":4,"totalTokens":13}}}\n' "$TEXT"
-      ;;
-  esac
-done
-"#;
-        fs::write(&fake_agy, script).unwrap();
-        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let cfg = ServiceConfig {
-            listen_socket: dir.path().join("svc.sock"),
-            socket_mode: 0o600,
-            vault_dir: None,
-            environment: Environment::Development,
-            vault_key_file: None,
-            runtime_root: dir.path().join("runtime"),
-            ledger_path: dir.path().join("ledger.jsonl"),
-            egress_proxy: None,
-            accounts: vec![AccountConfig {
-                id: "agy-1".into(),
-                family: "agy".into(),
-                driver: DriverKind::AgyAcp,
-                binary: Some(fake_agy),
-                home_dir: None,
-                vault_secret: None,
-                api_base: None,
-                default_model: Some("gemini-4-carbon-low".into()),
-                egress_proxy: None,
-                env: BTreeMap::new(),
-                max_in_flight: 1,
-                cooldown_secs: 60,
-                enabled: true,
-            }],
-        };
-
-        let running = start(cfg, None).await.unwrap();
-        let res = HarnessClient::invoke(
-            running.socket_path(),
-            &ws,
-            Some("run-duplex-test"),
-            InvokeRequest {
-                family: "agy".into(),
-                model: None,
-                mode: Mode::McpBridge,
-                prompt: "read note.txt".into(),
-                system_prompt_append: None,
-                json_schema: None,
-                timeout_secs: Some(10),
-                mcp_tools: vec![],
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(res.response, "BRIDGE_VERIFIED_99");
-        assert_eq!(res.usage.total_tokens, 13);
-        running.shutdown().await;
     }
 }

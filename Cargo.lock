@@ -1578,28 +1578,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "symbiotic-ai-connect"
-version = "0.2.0"
-dependencies = [
- "aws-lc-rs",
- "bytes",
- "futures-util",
- "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "zeroize",
-]
-
-[[package]]
 name = "symbiotic-ai-runtime"
 version = "0.2.0"
 dependencies = [
@@ -1703,7 +1681,13 @@ name = "symbiotic-gateway"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "chrono",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "reqwest",
  "rusqlite",
@@ -1712,6 +1696,7 @@ dependencies = [
  "socket2",
  "symbiotic-ai-runtime",
  "symbiotic-core",
+ "symbiotic-harness",
  "symbiotic-queue",
  "symbiotic-supervise",
  "symbiotic-trace",
@@ -1720,6 +1705,23 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "symbiotic-harness"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
