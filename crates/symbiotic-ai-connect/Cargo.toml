@@ -1,0 +1,37 @@
+[package]
+name = "symbiotic-ai-connect"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Control-side native AI CLI/API broker and worker-side sandboxed MCP harness"
+
+[[bin]]
+name = "symbiotic-ai-connection-service"
+path = "src/bin/symbiotic-ai-connection-service.rs"
+
+[[bin]]
+name = "symbiotic-agent-harness"
+path = "src/bin/symbiotic-agent-harness.rs"
+
+[dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+bytes = "1"
+futures-util = "0.3"
+hex.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "process", "rt-multi-thread", "signal"] }
+tracing.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

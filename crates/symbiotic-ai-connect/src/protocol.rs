@@ -1,0 +1,277 @@
+//! Duplex HTTP/2 NDJSON wire contract between `symbiotic-agent-harness` and
+//! `symbiotic-ai-connection-service` over `/agent/streams/ai-connect`.
+//! Wire-compatible with `spaceport-core::http::ai_connect`.
+
+use crate::{AiError, Result};
+use serde::{Deserialize, Serialize};
+
+/// Stream path opened on `/agent/streams/ai-connect`.
+pub const ROUTE: &str = "/agent/streams/ai-connect";
+/// Response header carrying an opening refusal code.
+pub const ERROR: &str = "spaceport-ai-connect-error";
+/// Registry-bound machine attribution header.
+pub const MACHINE: &str = "x-symbiotic-machine";
+/// Run attribution header supplied by the caller.
+pub const RUN: &str = "x-symbiotic-run";
+
+const MAX_FAMILY_LEN: usize = 64;
+const MAX_MODEL_LEN: usize = 128;
+const MAX_PROMPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SYSTEM_APPEND_BYTES: usize = 256 * 1024;
+const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// Execution mode requested by the worker harness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Single prompt + optional structured output schema, zero reverse tool calls.
+    Stateless,
+    /// Bidirectional MCP tool calls executed inside the worker sandbox.
+    McpBridge,
+}
+
+/// Initial prompt invocation sent by `symbiotic-agent-harness`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvokeRequest {
+    /// Target family (`agy`, `claude`, `codex`, `mimo`, `kimi`, `glm`, `grok`, etc.).
+    pub family: String,
+    /// Optional explicit model identifier within the family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Stateless structured output or duplex MCP bridge.
+    pub mode: Mode,
+    /// Well-scoped task prompt constructed by the worker harness.
+    pub prompt: String,
+    /// Optional system prompt appendix (for example, ACP `systemPrompt.append`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_append: Option<String>,
+    /// Optional JSON Schema enforcing structured final output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_schema: Option<serde_json::Value>,
+    /// Optional execution deadline in seconds (`1..=3600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Advertised worker MCP tool names (informational / preflight check).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_tools: Vec<String>,
+}
+
+impl InvokeRequest {
+    /// Validate bounds and reject flag-injection / control-character inputs before dispatch.
+    pub fn validate(&self) -> Result<()> {
+        if !valid_family(&self.family) {
+            return Err(AiError::Config(
+                "family must be 1..=64 ASCII [a-z0-9-] chars".into(),
+            ));
+        }
+        if let Some(model) = &self.model {
+            validate_model_id(model)?;
+        }
+        if self.prompt.trim().is_empty()
+            || self.prompt.len() > MAX_PROMPT_BYTES
+            || self.prompt.bytes().any(|b| b == 0)
+        {
+            return Err(AiError::Config(
+                "prompt must be non-empty, <= 4 MiB, and free of NUL bytes".into(),
+            ));
+        }
+        if let Some(sys) = &self.system_prompt_append
+            && (sys.len() > MAX_SYSTEM_APPEND_BYTES || sys.bytes().any(|b| b == 0))
+        {
+            return Err(AiError::Config(
+                "system_prompt_append must be <= 256 KiB and free of NUL bytes".into(),
+            ));
+        }
+        if let Some(secs) = self.timeout_secs
+            && (secs == 0 || secs > MAX_TIMEOUT_SECS)
+        {
+            return Err(AiError::Config(
+                "timeout_secs must be within 1..=3600".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate a model family identifier (`1..=64` ASCII lowercase/digits/hyphen).
+pub fn valid_family(family: &str) -> bool {
+    !family.is_empty()
+        && family.len() <= MAX_FAMILY_LEN
+        && family
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Validate an optional explicit model name against flag-injection and control characters.
+pub fn validate_model_id(model: &str) -> Result<()> {
+    if model.is_empty() || model.len() > MAX_MODEL_LEN {
+        return Err(AiError::Config("model must be 1..=128 characters".into()));
+    }
+    if model.starts_with('-') {
+        return Err(AiError::Config("model must not start with '-'".into()));
+    }
+    if model.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(AiError::Config(
+            "model must not contain NUL or control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate Spaceport machine or run identity header value (`1..=64` `[A-Za-z0-9._-]`).
+pub fn valid_identity(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// NDJSON frame sent from worker (`symbiotic-agent-harness`) to control (`symbiotic-ai-connection-service`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClientFrame {
+    /// Start an invocation (must be the first frame).
+    Invoke(InvokeRequest),
+    /// Reply to a matching `ServerFrame::McpRequest`.
+    McpResponse {
+        /// Correlation ID copied from `McpRequest::id`.
+        id: String,
+        /// HTTP status code from the worker MCP handler (200 or 202).
+        status: u16,
+        /// JSON-RPC response payload (or `null` for 202 Accepted).
+        body: serde_json::Value,
+    },
+    /// Request cancellation of the running invocation.
+    Cancel,
+}
+
+/// Canonical token, cost, and timing accounting captured by the control-side CLI/API driver.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageReport {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub thinking_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_basis: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub num_turns: u32,
+}
+
+/// NDJSON frame sent from control (`symbiotic-ai-connection-service`) to worker (`symbiotic-agent-harness`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServerFrame {
+    Started {
+        run_id: String,
+        family: String,
+        account_id: String,
+        driver: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    ToolEvent {
+        name: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    McpRequest {
+        id: String,
+        body: serde_json::Value,
+    },
+    Usage(UsageReport),
+    Completed {
+        status: String,
+        response: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structured_output: Option<serde_json::Value>,
+        usage: UsageReport,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_invoke() -> InvokeRequest {
+        InvokeRequest {
+            family: "agy".into(),
+            model: Some("gemini-4-carbon-low".into()),
+            mode: Mode::McpBridge,
+            prompt: "Inspect Cargo.toml".into(),
+            system_prompt_append: Some("Use worker tools only.".into()),
+            json_schema: None,
+            timeout_secs: Some(60),
+            mcp_tools: vec!["read_file".into()],
+        }
+    }
+
+    #[test]
+    fn client_and_server_frames_round_trip_ndjson() {
+        let client = ClientFrame::Invoke(base_invoke());
+        let line = serde_json::to_string(&client).unwrap();
+        let decoded: ClientFrame = serde_json::from_str(&line).unwrap();
+        assert_eq!(decoded, client);
+
+        let server = ServerFrame::Completed {
+            status: "end_turn".into(),
+            response: "OK".into(),
+            structured_output: Some(serde_json::json!({"ok": true})),
+            usage: UsageReport {
+                input_tokens: 100,
+                output_tokens: 20,
+                total_tokens: 120,
+                cost_basis: "token_only_oauth".into(),
+                ..Default::default()
+            },
+        };
+        let line = serde_json::to_string(&server).unwrap();
+        let decoded: ServerFrame = serde_json::from_str(&line).unwrap();
+        assert_eq!(decoded, server);
+    }
+
+    #[test]
+    fn invoke_request_validation_rejects_flag_injection_and_invalid_bounds() {
+        base_invoke().validate().unwrap();
+
+        let mut bad_model = base_invoke();
+        bad_model.model = Some("--dangerously-skip-permissions".into());
+        assert!(bad_model.validate().is_err());
+
+        let mut nul_prompt = base_invoke();
+        nul_prompt.prompt = "hello\0world".into();
+        assert!(nul_prompt.validate().is_err());
+
+        let mut empty_prompt = base_invoke();
+        empty_prompt.prompt = "   ".into();
+        assert!(empty_prompt.validate().is_err());
+
+        let mut bad_family = base_invoke();
+        bad_family.family = "Agy/Bad".into();
+        assert!(bad_family.validate().is_err());
+
+        let mut zero_timeout = base_invoke();
+        zero_timeout.timeout_secs = Some(0);
+        assert!(zero_timeout.validate().is_err());
+    }
+}
