@@ -1,7 +1,8 @@
 //! One retry engine for HTTP failures, connection failures and interrupted items.
 use super::*;
-use model::{CredentialScrubber, item_stream::ChatCompletionsAdapter};
+use model::CredentialScrubber;
 use std::sync::atomic::Ordering;
+use symbiotic_ai_runtime::model::item_stream::ChatCompletionsAdapter;
 
 struct AttemptLog<'a> {
     route: &'a str,
@@ -17,6 +18,7 @@ impl AttemptLog<'_> {
         bytes_reached_caller: bool,
         action: &str,
         delay_ms: Option<u128>,
+        provider_message: Option<&str>,
     ) {
         tracing::warn!(
             route = self.route,
@@ -28,6 +30,7 @@ impl AttemptLog<'_> {
             bytes_reached_caller,
             action,
             delay_ms,
+            provider_message,
             "upstream failure"
         );
     }
@@ -39,6 +42,7 @@ struct Failure {
     class: ErrorClass,
     headers: HeaderMap,
     event: Option<Vec<u8>>,
+    message: Option<String>,
     new_session: bool,
 }
 impl Failure {
@@ -49,12 +53,13 @@ impl Failure {
             class: ResponsesAdapter::classify(None, code),
             headers: headers.cloned().unwrap_or_default(),
             event: None,
+            message: None,
             new_session: false,
         }
     }
 }
 enum AnswerOutcome {
-    Complete(Option<symbiotic_trace::UsageTrace>),
+    Complete,
     Terminated(&'static str),
     Failure(Failure),
 }
@@ -68,6 +73,17 @@ pub(super) struct RequestLog {
     pub(super) outcome: String,
     pub(super) status: Option<u16>,
     attempts: u32,
+    pub(super) request_id: String,
+    pub(super) account: String,
+    pub(super) record_route: String,
+    pub(super) model: String,
+    pub(super) records: Option<Arc<crate::records::Records>>,
+    usage: Option<crate::records::Usage>,
+    meter: crate::records::Meter,
+    refused: bool,
+    record_pending: bool,
+    record_status: Option<u16>,
+    record_attempt: u32,
     // Start of the wait in progress, so cancellation still counts it.
     waiting_since: Option<Instant>,
 }
@@ -80,11 +96,47 @@ impl RequestLog {
             route: None,
             // ERROR keeps correlation on warnings under a warn-only filter.
             span: tracing::error_span!("model_request", request_id = %log_id),
+            request_id: log_id,
+            record_route: String::new(),
+            account: String::new(),
+            model: String::new(),
+            records: None,
+            usage: None,
+            meter: Default::default(),
+            refused: false,
+            record_pending: true,
+            record_status: None,
+            record_attempt: 1,
             started_at: Instant::now(),
             outcome: "cancelled".into(),
             status: None,
             attempts: 0,
             waiting_since: None,
+        }
+    }
+    fn report_model(&mut self, value: &serde_json::Value, chat: bool) {
+        let model = if chat {
+            value.get("model")
+        } else {
+            value
+                .pointer("/response/model")
+                .or_else(|| value.get("model"))
+        };
+        if let Some(model) = model.and_then(serde_json::Value::as_str) {
+            self.model = model.to_owned();
+        }
+    }
+    fn json_usage(&mut self, value: &serde_json::Value, chat: bool) {
+        let trace = if chat {
+            ChatCompletionsAdapter::json_usage(value)
+        } else {
+            ResponsesAdapter::json_usage(value)
+        };
+        if let Some(usage) = trace
+            .ok()
+            .and_then(|trace| crate::records::Usage::new(&value["usage"], &trace))
+        {
+            self.usage = Some(usage);
         }
     }
     fn wait_started(&mut self) {
@@ -107,8 +159,68 @@ impl RequestLog {
         }
     }
 }
+impl RequestLog {
+    fn finish_record(&mut self) {
+        if !std::mem::replace(&mut self.record_pending, false) {
+            return;
+        }
+        if let Some(records) = &self.records {
+            let time = (records.clock)();
+            let mut meter = std::mem::take(&mut self.meter);
+            if let Some(reading) = records.balance(&self.account) {
+                meter.readings.push(reading);
+            }
+            let request_id = if self.record_attempt == 1 {
+                self.request_id.clone()
+            } else {
+                format!("{}.{}", self.request_id, self.record_attempt)
+            };
+            let record = crate::records::RequestRecord {
+                request_id: request_id.clone(),
+                job_id: self
+                    .request_id
+                    .rsplit_once('-')
+                    .map_or(self.request_id.as_str(), |(job, _)| job)
+                    .to_owned(),
+                account: self.account.clone(),
+                route: self.record_route.clone(),
+                model: self.model.clone(),
+                status: self
+                    .record_status
+                    .or_else(|| (self.attempts == 0).then_some(self.status).flatten())
+                    .unwrap_or(502),
+                time,
+                refused: self.refused.then_some("quota_exhausted"),
+                usage: self.usage.take(),
+                meter,
+            };
+            match serde_json::to_string(&record) {
+                Ok(body) => records.outbox.insert(request_id, body),
+                Err(_) => tracing::error!(
+                    code = "outbox_write_failed",
+                    request_id = self.request_id,
+                    "request record encoding failed"
+                ),
+            }
+        }
+    }
+    fn prepare_record(&mut self, route: &Route, model: &str) {
+        if !self.record_pending {
+            self.record_pending = true;
+            self.record_status = None;
+            self.refused = false;
+            self.usage = None;
+            self.meter = Default::default();
+            self.record_attempt = self.attempts.saturating_add(1);
+        }
+        self.account = route.config.record_account();
+        self.record_route = route.config.name.clone();
+        self.model = model.to_owned();
+    }
+}
 impl Drop for RequestLog {
     fn drop(&mut self) {
+        self.finish_record();
         // Cancellation can drop the future outside Instrument's polling scope.
         self.span.in_scope(|| {
             tracing::info!(
@@ -148,6 +260,7 @@ impl Passthrough {
         key: &Option<Vec<Option<Vec<u8>>>>,
         id: Option<&str>,
         wait: &mut RequestLog,
+        release: &mut (dyn FnMut() + Send),
     ) -> Result<std::result::Result<Option<tokio::sync::OwnedSemaphorePermit>, DateTime<Utc>>> {
         let mut changes = route.retries.sessions.changes.subscribe();
         loop {
@@ -160,14 +273,14 @@ impl Passthrough {
                     .sessions
                     .state
                     .lock()
-                    .map_err(|_| EgressError::StateUnavailable)?;
+                    .map_err(|_| GatewayError::StateUnavailable)?;
                 (s.until, s.probing)
             };
             let now = self.now();
             if let Some(until) = until.filter(|t| *t > now) {
                 let remaining = (until - now)
                     .to_std()
-                    .map_err(|_| EgressError::StateUnavailable)?;
+                    .map_err(|_| GatewayError::StateUnavailable)?;
                 let budget = route
                     .config
                     .max_queue_wait_seconds
@@ -175,6 +288,7 @@ impl Passthrough {
                 if budget == Some(Duration::ZERO) {
                     return Ok(Err(until));
                 }
+                release();
                 self.pause(
                     route,
                     id,
@@ -189,11 +303,12 @@ impl Passthrough {
             if !probing {
                 return Ok(Ok(None));
             }
+            release();
             let _entry = self.waiting(route, id, "new_session")?;
             wait.wait_started();
             let permit = tokio::select! {
-                p=route.retries.sessions.probe.clone().acquire_owned()=>Some(p.map_err(|_|EgressError::StateUnavailable)?),
-                r=changes.changed()=>{r.map_err(|_|EgressError::StateUnavailable)?;None},
+                p=route.retries.sessions.probe.clone().acquire_owned()=>Some(p.map_err(|_|GatewayError::StateUnavailable)?),
+                r=changes.changed()=>{r.map_err(|_|GatewayError::StateUnavailable)?;None},
             };
             wait.waited(route, "new_session");
             route.usable().await?;
@@ -203,7 +318,7 @@ impl Passthrough {
                     .sessions
                     .state
                     .lock()
-                    .map_err(|_| EgressError::StateUnavailable)?;
+                    .map_err(|_| GatewayError::StateUnavailable)?;
                 if s.until.is_none_or(|t| t <= self.now()) {
                     return Ok(Ok(Some(permit)));
                 }
@@ -221,14 +336,14 @@ impl Passthrough {
                 .account
                 .cooldown_until()
                 .await
-                .map_err(|_| EgressError::StateUnavailable)?;
+                .map_err(|_| GatewayError::StateUnavailable)?;
             let now = self.now();
             let Some(until) = until.filter(|t| *t > now) else {
                 return Ok(None);
             };
             let remaining = (until - now)
                 .to_std()
-                .map_err(|_| EgressError::StateUnavailable)?;
+                .map_err(|_| GatewayError::StateUnavailable)?;
             let budget = route
                 .config
                 .max_queue_wait_seconds
@@ -257,6 +372,9 @@ impl Passthrough {
         until: Option<DateTime<Utc>>,
     ) -> Result<()> {
         wait.outcome = code.into();
+        if wait.record_pending && wait.attempts < wait.record_attempt {
+            wait.record_status = Some(status);
+        }
         if !started {
             wait.status = Some(status);
         }
@@ -296,7 +414,7 @@ impl Passthrough {
         fallback_available: bool,
     ) -> Result<RetryDecision> {
         if contains_secret(failure.code.as_bytes(), &route.secrets().await) {
-            return Err(EgressError::InvalidProviderJson);
+            return Err(GatewayError::InvalidProviderJson);
         }
         let class = route
             .config
@@ -304,6 +422,9 @@ impl Passthrough {
             .get(&failure.code)
             .copied()
             .unwrap_or(failure.class);
+        if class == ErrorClass::Throttle {
+            route.retries.concurrency.outcome(true, &route.config)?;
+        }
         let context = RetryContext {
             class,
             code: failure.code.clone(),
@@ -325,17 +446,17 @@ impl Passthrough {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 Some(n.saturating_add(1))
             })
-            .map_err(|_| EgressError::StateUnavailable)?;
+            .map_err(|_| GatewayError::StateUnavailable)?;
         if rule.action != RetryAction::Fail {
             let mut health = route
                 .health
                 .lock()
-                .map_err(|_| EgressError::StateUnavailable)?;
+                .map_err(|_| GatewayError::StateUnavailable)?;
             let n = health
                 .retried_events
                 .entry(failure.code.clone())
                 .or_default();
-            *n = n.checked_add(1).ok_or(EgressError::StateUnavailable)?;
+            *n = n.checked_add(1).ok_or(GatewayError::StateUnavailable)?;
             self.changed.notify_one();
         }
         let delay = if rule.action == RetryAction::RetrySame {
@@ -356,7 +477,7 @@ impl Passthrough {
                         0,
                         0,
                     )
-                    .map_err(|_| EgressError::StateUnavailable)?,
+                    .map_err(|_| GatewayError::StateUnavailable)?,
                 ),
             })
         } else {
@@ -373,26 +494,28 @@ impl Passthrough {
                 RetryAction::Fail => "fail",
             },
             delay.map(|d| d.as_millis()),
+            failure.message.as_deref(),
         );
         if let Some(delay) = delay {
             let until = self
                 .now()
                 .checked_add_signed(
-                    chrono::Duration::from_std(delay).map_err(|_| EgressError::StateUnavailable)?,
+                    chrono::Duration::from_std(delay)
+                        .map_err(|_| GatewayError::StateUnavailable)?,
                 )
-                .ok_or(EgressError::StateUnavailable)?;
+                .ok_or(GatewayError::StateUnavailable)?;
             if failure.new_session {
                 let _gate = route
                     .account
                     .send_gate()
                     .await
-                    .map_err(|_| EgressError::StateUnavailable)?;
+                    .map_err(|_| GatewayError::StateUnavailable)?;
                 let mut hold = route
                     .retries
                     .sessions
                     .state
                     .lock()
-                    .map_err(|_| EgressError::StateUnavailable)?;
+                    .map_err(|_| GatewayError::StateUnavailable)?;
                 hold.until = Some(hold.until.map_or(until, |t| t.max(until)));
                 hold.probing = true;
                 route.retries.sessions.changes.send_replace(());
@@ -402,7 +525,7 @@ impl Passthrough {
                     .account
                     .note_cooldown(until)
                     .await
-                    .map_err(|_| EgressError::StateUnavailable)?;
+                    .map_err(|_| GatewayError::StateUnavailable)?;
             }
         }
         Ok(rule)
@@ -431,6 +554,7 @@ impl Passthrough {
             return fixed(write, 400, "retry_policy_unknown", &[]).await;
         }
         tracing::info!(route = initial.config.name, "request admitted");
+        let request_model = wait.model.clone();
         let mut route = initial;
         let mut fallback = initial.config.fallback_routes.iter();
         let mut started = false;
@@ -438,43 +562,61 @@ impl Passthrough {
         let mut buffered = reqwest::Request::new(
             reqwest::Method::POST,
             reqwest::Url::parse("https://provider.invalid")
-                .map_err(|_| EgressError::InvalidRequest)?,
+                .map_err(|_| GatewayError::InvalidRequest)?,
         );
         *buffered.body_mut() = Some(original.clone().into());
         let mut slot = None;
+        let mut concurrency = None;
         let mut authentication: Option<(HeaderMap, Option<LoginRequest>)> = None;
         loop {
+            wait.prepare_record(route, &request_model);
+            if self
+                .records
+                .closed(&wait.account, self.usage_reader(route))
+                .await?
+            {
+                wait.refused = true;
+                return self
+                    .local_error(write, started, 402, "quota_exhausted", wait, None)
+                    .await;
+            }
             if route.usable().await.is_err() {
                 return self
                     .local_error(write, started, 503, "credential_unavailable", wait, None)
                     .await;
             }
             let key = route.session_key(request);
-            if route.is_new(&key)? {
-                let hold = route
-                    .retries
-                    .sessions
-                    .state
-                    .lock()
-                    .map_err(|_| EgressError::StateUnavailable)?;
-                if hold.probing {
-                    slot = None;
-                }
-            }
-            let mut session = match self.session_permit(route, &key, id, wait).await {
+            // A new session gives back its runtime slot and adaptive permit together, and
+            // only when it actually waits for a hold or the probe. Sessions already admitted
+            // keep moving during the hold, a probe holder never waits for permits held by a
+            // request that waits for that probe, and pacing or ordinary retries keep both.
+            let mut release = || {
+                slot = None;
+                concurrency = None;
+            };
+            let mut session = match self
+                .session_permit(route, &key, id, wait, &mut release)
+                .await
+            {
                 Ok(Ok(p)) => p,
                 Ok(Err(until)) => {
                     return self
                         .local_error(write, started, 429, "rate_limited", wait, Some(until))
                         .await;
                 }
-                Err(EgressError::CredentialUnavailable) => {
+                Err(GatewayError::CredentialUnavailable) => {
                     return self
                         .local_error(write, started, 503, "credential_unavailable", wait, None)
                         .await;
                 }
                 Err(error) => return Err(error),
             };
+            if concurrency.is_none() {
+                let _entry = self.waiting(route, id, "slot")?;
+                wait.wait_started();
+                concurrency = Some(route.retries.concurrency.acquire().await?);
+                wait.waited(route, "slot");
+            }
             if slot.is_none() {
                 let _entry = self.waiting(route, id, "slot")?;
                 wait.wait_started();
@@ -483,13 +625,13 @@ impl Passthrough {
                         .account
                         .acquire()
                         .await
-                        .map_err(|_| EgressError::StateUnavailable)?,
+                        .map_err(|_| GatewayError::StateUnavailable)?,
                 );
                 wait.waited(route, "slot");
             }
             let cooldown = match self.cooldown(route, id, wait).await {
                 Ok(c) => c,
-                Err(EgressError::CredentialUnavailable) => {
+                Err(GatewayError::CredentialUnavailable) => {
                     return self
                         .local_error(write, started, 503, "credential_unavailable", wait, None)
                         .await;
@@ -528,7 +670,7 @@ impl Passthrough {
             }
             let mut headers = authentication
                 .as_ref()
-                .ok_or(EgressError::StateUnavailable)?
+                .ok_or(GatewayError::StateUnavailable)?
                 .0
                 .clone();
             let connection_headers: HashSet<_> = request
@@ -550,8 +692,8 @@ impl Passthrough {
                 {
                     headers.insert(
                         HeaderName::from_bytes(name.as_bytes())
-                            .map_err(|_| EgressError::InvalidRequest)?,
-                        HeaderValue::from_bytes(value).map_err(|_| EgressError::InvalidRequest)?,
+                            .map_err(|_| GatewayError::InvalidRequest)?,
+                        HeaderValue::from_bytes(value).map_err(|_| GatewayError::InvalidRequest)?,
                     );
                 }
             }
@@ -572,7 +714,7 @@ impl Passthrough {
                 .account
                 .request_admission()
                 .await
-                .map_err(|_| EgressError::StateUnavailable)?
+                .map_err(|_| GatewayError::StateUnavailable)?
             {
                 model::ModelRequestAdmission::Cooldown => continue,
                 model::ModelRequestAdmission::Wait(d) => {
@@ -602,19 +744,26 @@ impl Passthrough {
                     buffered
                         .try_clone()
                         .and_then(|mut request| request.body_mut().take())
-                        .ok_or(EgressError::StateUnavailable)?,
+                        .ok_or(GatewayError::StateUnavailable)?,
                 )
                 .build()
-                .map_err(|_| EgressError::InvalidRequest)?;
+                .map_err(|_| GatewayError::InvalidRequest)?;
             // execute() starts reqwest's timers; defer it until the grant actually sends.
             let transport = async { route.client.execute(transport_request).await };
             let mut was_new = false;
-            let mut receipt = None;
+            let mut quota_refused = false;
+            wait.model = request_model.clone();
             let queue_waited_ms = wait.total.as_millis() as u64;
             let next_attempt = wait.attempts.saturating_add(1);
             let sent = grant
                 .start_checked(
                     || {
+                        if self.records.is_closed(&wait.account).map_err(|_| {
+                            model::ModelError::Queue(model::DiagnosticCode::QueueFailure)
+                        })? {
+                            quota_refused = true;
+                            return Ok(None);
+                        }
                         let hold = route.retries.sessions.state.lock().map_err(|_| {
                             model::ModelError::Queue(model::DiagnosticCode::QueueFailure)
                         })?;
@@ -627,15 +776,6 @@ impl Passthrough {
                         {
                             Ok(None)
                         } else {
-                            if route.config.stream == StreamDialect::OpenaiChatCompletions
-                                && route.config.method == PassthroughMethod::Post
-                            {
-                                receipt = Some(
-                                    route
-                                        .account
-                                        .reserve_passthrough(&route.config.identity())?,
-                                );
-                            }
                             was_new = new;
                             // Counted and logged inside the check, which runs just before the
                             // transport starts, so a cancelled send still counts.
@@ -652,9 +792,23 @@ impl Passthrough {
                     },
                     transport,
                 )
-                .await
-                .map_err(|_| EgressError::StateUnavailable)?;
+                .await;
+            let sent = match sent {
+                Ok(sent) => sent,
+                Err(_) => return Err(GatewayError::StateUnavailable),
+            };
             let Some(sent) = sent else {
+                if quota_refused
+                    && self
+                        .records
+                        .closed(&wait.account, self.usage_reader(route))
+                        .await?
+                {
+                    wait.refused = true;
+                    return self
+                        .local_error(write, started, 402, "quota_exhausted", wait, None)
+                        .await;
+                }
                 slot = None;
                 continue;
             };
@@ -675,15 +829,22 @@ impl Passthrough {
             let failure = match sent {
                 Err(_) => Failure::network("network", None),
                 Ok(mut response) => {
+                    wait.record_status = Some(response.status().as_u16());
+                    wait.meter = crate::records::Meter::headers(response.headers());
                     self.observed_headers(route, response.headers()).await?;
+                    self.records
+                        .observe(&wait.account, &wait.meter.readings, self.now());
                     let status = response.status().as_u16();
+                    if status == 402 {
+                        route.balance_refresh.notify_one();
+                    }
                     let response_headers = response.headers().clone();
                     if (200..300).contains(&status) {
                         if let Some(key) = &key {
                             route
                                 .seen
                                 .lock()
-                                .map_err(|_| EgressError::StateUnavailable)?
+                                .map_err(|_| GatewayError::StateUnavailable)?
                                 .insert(key.clone());
                         }
                         if was_new {
@@ -692,7 +853,7 @@ impl Passthrough {
                                 .sessions
                                 .state
                                 .lock()
-                                .map_err(|_| EgressError::StateUnavailable)?;
+                                .map_err(|_| GatewayError::StateUnavailable)?;
                             if session.is_some() && hold.until.is_none_or(|t| t <= self.now()) {
                                 hold.until = None;
                                 hold.probing = false;
@@ -705,21 +866,16 @@ impl Passthrough {
                             .answer(route, &mut response, write, &mut started, &mut join, wait)
                             .await?
                         {
-                            AnswerOutcome::Complete(usage) => {
-                                if let (Some(receipt), Some(usage)) = (&receipt, usage) {
-                                    route
-                                        .account
-                                        .finish_passthrough(receipt, &usage)
-                                        .map_err(|_| EgressError::StateUnavailable)?;
-                                }
-                                // A failed ledger write must leave HTTP visibly incomplete.
+                            AnswerOutcome::Complete => {
+                                wait.finish_record();
                                 finish(write).await?;
                                 route.retries.failures.store(0, Ordering::Release);
+                                route.retries.concurrency.outcome(false, &route.config)?;
                                 wait.outcome = "complete".into();
                                 return Ok(());
                             }
                             AnswerOutcome::Terminated(code) => {
-                                log.warn(code, ErrorClass::Final, started, "fail", None);
+                                log.warn(code, ErrorClass::Final, started, "fail", None, None);
                                 return self
                                     .local_error(write, started, 502, code, wait, None)
                                     .await;
@@ -727,8 +883,26 @@ impl Passthrough {
                             AnswerOutcome::Failure(f) => f,
                         }
                     } else {
+                        let body = error_body(&mut response, route.config.max_response_bytes).await;
+                        let value = body
+                            .as_ref()
+                            .ok()
+                            .and_then(|bytes| {
+                                serde_json::from_slice::<serde_json::Value>(bytes).ok()
+                            })
+                            .unwrap_or(serde_json::Value::Null);
+                        let chat = route.config.stream == StreamDialect::OpenaiChatCompletions;
+                        wait.report_model(&value, chat);
+                        wait.json_usage(&value, chat);
                         if status == 401 && matches!(route.credential, Credential::Static(_)) {
-                            log.warn("upstream_status", ErrorClass::Final, started, "fail", None);
+                            log.warn(
+                                "upstream_status",
+                                ErrorClass::Final,
+                                started,
+                                "fail",
+                                None,
+                                None,
+                            );
                             return self
                                 .local_error(write, false, 401, "upstream_status", wait, None)
                                 .await;
@@ -745,8 +919,10 @@ impl Passthrough {
                                     started,
                                     "renew",
                                     None,
+                                    None,
                                 );
                                 *injected = login_request.headers().clone();
+                                wait.finish_record();
                                 continue;
                             }
                             if !renewed {
@@ -755,6 +931,7 @@ impl Passthrough {
                                     ErrorClass::Final,
                                     started,
                                     "fail",
+                                    None,
                                     None,
                                 );
                                 return self
@@ -769,24 +946,42 @@ impl Passthrough {
                                     .await;
                             }
                         }
-                        match error_body(&mut response, route.config.max_response_bytes).await {
+                        match body {
                             Ok(bytes) => {
-                                let (code, class) = ResponsesAdapter::http_failure(status, &bytes);
+                                let message = failure_message(&value, &route.secrets().await)?;
+                                let (mut code, mut class) =
+                                    ResponsesAdapter::http_failure(status, &bytes);
+                                if let Some(extended) = route.error_code(&value, false) {
+                                    code = extended.to_owned();
+                                    class = ResponsesAdapter::classify(Some(status), &code);
+                                }
+                                if status == 402
+                                    && message.as_deref().is_some_and(|m| {
+                                        m.to_ascii_lowercase().contains("insufficient balance")
+                                    })
+                                {
+                                    code = model::DiagnosticCode::ProviderBalanceExhausted
+                                        .code()
+                                        .into();
+                                    class = ErrorClass::Final;
+                                }
                                 Failure {
                                     status,
                                     class,
                                     code,
                                     headers: response_headers,
                                     event: None,
+                                    message,
                                     new_session: status == 429 && was_new,
                                 }
                             }
-                            Err(EgressError::LimitExceeded) => {
+                            Err(GatewayError::LimitExceeded) => {
                                 log.warn(
                                     "response_too_large",
                                     ErrorClass::Final,
                                     started,
                                     "fail",
+                                    None,
                                     None,
                                 );
                                 return self
@@ -805,18 +1000,35 @@ impl Passthrough {
                     }
                 }
             };
+            wait.finish_record();
             let mut policy = route.config.retry_policy.clone();
             if let Some(named) = named {
                 policy.extend(named.clone());
             }
-            let decision = self
-                .retry_decision(route, &failure, &log, &policy, started, fallback.len() != 0)
-                .await?;
+            let decision = if failure.code == model::DiagnosticCode::ProviderBalanceExhausted.code()
+            {
+                log.warn(
+                    &failure.code,
+                    ErrorClass::Final,
+                    started,
+                    "fail",
+                    None,
+                    failure.message.as_deref(),
+                );
+                RetryDecision {
+                    action: RetryAction::Fail,
+                    max_attempts: None,
+                    backoff: Default::default(),
+                }
+            } else {
+                self.retry_decision(route, &failure, &log, &policy, started, fallback.len() != 0)
+                    .await?
+            };
             // Keep the single probe until its outcome has recorded the shared hold.
             drop(session);
             let complete = join
                 .discard_partial()
-                .map_err(|_| EgressError::InvalidProviderJson)?;
+                .map_err(|_| GatewayError::InvalidProviderJson)?;
             if !complete.is_empty() {
                 if !started {
                     let mut headers =
@@ -833,9 +1045,20 @@ impl Passthrough {
             }
             match decision.action {
                 RetryAction::Fail => {
-                    if started && let Some(bytes) = failure.event {
+                    if let Some(bytes) = failure.event {
+                        let secrets = route.secrets().await;
+                        if !started {
+                            let mut headers =
+                                returned(&route.config, &failure.headers, &secrets, 200);
+                            headers.push((
+                                "x-symbiotic-queue-waited-ms".into(),
+                                wait.total.as_millis().to_string(),
+                            ));
+                            wait.status = Some(200);
+                            head(write, 200, "text/event-stream", &headers).await?;
+                        }
                         wait.outcome = failure.code.clone();
-                        chunk(write, &bytes).await?;
+                        chunk(write, &scrub_failure(&bytes, &secrets)?).await?;
                         return finish(write).await;
                     }
                     if !started {
@@ -846,9 +1069,16 @@ impl Passthrough {
                             "x-symbiotic-queue-waited-ms".into(),
                             wait.total.as_millis().to_string(),
                         ));
-                        wait.outcome = "upstream_status".into();
+                        let code = if failure.code
+                            == model::DiagnosticCode::ProviderBalanceExhausted.code()
+                        {
+                            model::DiagnosticCode::ProviderBalanceExhausted.code()
+                        } else {
+                            "upstream_status"
+                        };
+                        wait.outcome = code.into();
                         wait.status = Some(failure.status);
-                        return fixed(write, failure.status, "upstream_status", &h).await;
+                        return fixed(write, failure.status, code, &h).await;
                     }
                     return self
                         .local_error(
@@ -878,10 +1108,11 @@ impl Passthrough {
                         .routes
                         .iter()
                         .find(|r| &r.config.name == name)
-                        .ok_or(EgressError::InvalidRequest)?;
+                        .ok_or(GatewayError::InvalidRequest)?;
                     wait.route = Some(route.config.name.clone());
                     slot = None;
                     authentication = None;
+                    concurrency = None;
                 }
                 RetryAction::RetrySame => {}
             }
@@ -891,7 +1122,7 @@ impl Passthrough {
             if join.has_completed_items() {
                 *buffered.body_mut() = Some(
                     join.continuation(&original)
-                        .map_err(|_| EgressError::InvalidProviderJson)?
+                        .map_err(|_| GatewayError::InvalidProviderJson)?
                         .into(),
                 );
             }
@@ -947,24 +1178,23 @@ impl Passthrough {
         let mut scrubber = if chat || route.config.method == PassthroughMethod::Get {
             Some(
                 CredentialScrubber::new(&route.secrets().await)
-                    .map_err(|_| EgressError::InvalidProviderJson)?,
+                    .map_err(|_| GatewayError::InvalidProviderJson)?,
             )
         } else {
             None
         };
         let mut adapter = ResponsesAdapter::default();
         let mut chat_adapter = ChatCompletionsAdapter::default();
-        let mut usage = symbiotic_trace::UsageTrace::default();
         let mut received = 0usize;
         let mut json = Vec::new();
+        let mut failure: Option<Failure> = None;
         loop {
             let next = match response.chunk().await {
                 Ok(c) => c,
                 Err(_) => {
-                    return Ok(AnswerOutcome::Failure(Failure::network(
-                        "upstream_disconnect",
-                        Some(response.headers()),
-                    )));
+                    return Ok(AnswerOutcome::Failure(failure.unwrap_or_else(|| {
+                        Failure::network("upstream_disconnect", Some(response.headers()))
+                    })));
                 }
             };
             let Some(bytes) = next else {
@@ -976,24 +1206,51 @@ impl Passthrough {
                                 return Ok(AnswerOutcome::Terminated("invalid_provider_json"));
                             }
                         };
+                        wait.report_model(&event.record().value, true);
                         match event {
                             ItemEvent::Usage {
-                                usage: reported, ..
-                            } => usage = reported,
-                            ItemEvent::Error { code, kind, .. } => {
+                                record,
+                                usage: reported,
+                                ..
+                            } => {
+                                wait.usage =
+                                    crate::records::Usage::new(&record.value["usage"], &reported);
+                            }
+                            ItemEvent::Error {
+                                record, code, kind, ..
+                            } => {
+                                wait.json_usage(&record.value, true);
                                 return Ok(AnswerOutcome::Failure(Failure {
                                     status: 502,
                                     code,
                                     class: kind,
                                     headers: response.headers().clone(),
                                     event: None,
+                                    message: failure_message(
+                                        &serde_json::from_slice(&json)
+                                            .map_err(|_| GatewayError::InvalidProviderJson)?,
+                                        &route.secrets().await,
+                                    )?,
                                     new_session: false,
                                 }));
                             }
                             _ => return Ok(AnswerOutcome::Terminated("invalid_provider_json")),
                         }
-                    } else if serde_json::from_slice::<serde_json::Value>(&json).is_err() {
-                        return Ok(AnswerOutcome::Terminated("invalid_provider_json"));
+                    } else {
+                        let value: serde_json::Value = match serde_json::from_slice(&json) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                return Ok(AnswerOutcome::Terminated("invalid_provider_json"));
+                            }
+                        };
+                        wait.report_model(&value, false);
+                        // Recording never fails a call: unreadable usage is recorded as absent.
+                        if route.config.method == PassthroughMethod::Post {
+                            wait.usage =
+                                ResponsesAdapter::json_usage(&value).ok().and_then(|trace| {
+                                    crate::records::Usage::new(&value["usage"], &trace)
+                                });
+                        }
                     }
                     if let Some(scrubber) = &mut scrubber {
                         let mut clean = scrubber.feed(&json);
@@ -1006,12 +1263,11 @@ impl Passthrough {
                         *started = true;
                     }
                     chunk(write, &json).await?;
-                    return Ok(AnswerOutcome::Complete(chat.then_some(usage)));
+                    return Ok(AnswerOutcome::Complete);
                 }
-                return Ok(AnswerOutcome::Failure(Failure::network(
-                    "upstream_disconnect",
-                    Some(response.headers()),
-                )));
+                return Ok(AnswerOutcome::Failure(failure.unwrap_or_else(|| {
+                    Failure::network("upstream_disconnect", Some(response.headers()))
+                })));
             };
             received = received.saturating_add(bytes.len());
             if received > route.config.max_response_bytes {
@@ -1034,32 +1290,80 @@ impl Passthrough {
                 }
             };
             for event in events {
-                if let ItemEvent::Error { code, kind, .. } = &event {
-                    if !chat {
-                        join.add_usage(
-                            &ResponsesAdapter::event_usage(&event)
-                                .map_err(|_| EgressError::InvalidProviderJson)?,
-                        )
-                        .map_err(|_| EgressError::InvalidProviderJson)?;
-                    }
-                    let mut wire = if chat {
-                        event.record().wire().to_vec()
+                wait.report_model(&event.record().value, chat);
+                if let ItemEvent::Usage {
+                    record,
+                    usage: trace,
+                    ..
+                } = &event
+                {
+                    let raw = if chat {
+                        &record.value["usage"]
                     } else {
-                        ResponsesAdapter::encode(&event)
-                            .map_err(|_| EgressError::InvalidProviderJson)?
+                        &record.value["response"]["usage"]
                     };
+                    if let Some(reported) = crate::records::Usage::new(raw, trace) {
+                        wait.usage = Some(reported);
+                    }
+                }
+                if let ItemEvent::Error { code, kind, .. } = &event {
+                    if chat {
+                        wait.json_usage(&event.record().value, true);
+                    } else {
+                        let trace = ResponsesAdapter::event_usage(&event)
+                            .map_err(|_| GatewayError::InvalidProviderJson)?;
+                        if let Some(usage) = crate::records::Usage::new(
+                            &event.record().value["response"]["usage"],
+                            &trace,
+                        ) {
+                            wait.usage = Some(usage);
+                        }
+                        join.add_usage(&trace)
+                            .map_err(|_| GatewayError::InvalidProviderJson)?;
+                    }
+                    let terminal = chat
+                        || matches!(
+                            event.record().value["type"].as_str(),
+                            Some("response.failed" | "response.incomplete")
+                        );
+                    let previous = failure.take();
+                    let message = failure_message(&event.record().value, &route.secrets().await)?
+                        .or_else(|| previous.as_ref().and_then(|f| f.message.clone()));
+                    let mut wire = previous.and_then(|f| f.event).unwrap_or_default();
                     if let Some(scrubber) = &mut scrubber {
-                        wire = scrubber.feed(&wire);
                         wire.extend(scrubber.finish());
                     }
-                    return Ok(AnswerOutcome::Failure(Failure {
+                    wire.extend_from_slice(event.record().wire());
+                    if wire.len() > route.config.max_held_event_bytes {
+                        return Ok(AnswerOutcome::Terminated("max_held_event_bytes"));
+                    }
+                    let extended = route.error_code(&event.record().value, true);
+                    let next_failure = Failure {
                         status: 502,
-                        code: code.clone(),
-                        class: *kind,
+                        code: extended.unwrap_or(code).to_owned(),
+                        class: extended
+                            .map_or(*kind, |code| ResponsesAdapter::classify(None, code)),
                         headers: response.headers().clone(),
                         event: Some(wire),
+                        message,
                         new_session: false,
-                    }));
+                    };
+                    if terminal {
+                        return Ok(AnswerOutcome::Failure(next_failure));
+                    }
+                    failure = Some(next_failure);
+                    continue;
+                }
+                if let Some(failure) = &mut failure {
+                    let wire = failure
+                        .event
+                        .as_mut()
+                        .ok_or(GatewayError::StateUnavailable)?;
+                    wire.extend_from_slice(event.record().wire());
+                    if wire.len() > route.config.max_held_event_bytes {
+                        return Ok(AnswerOutcome::Terminated("max_held_event_bytes"));
+                    }
+                    continue;
                 }
                 let completed = matches!(
                     event,
@@ -1069,15 +1373,6 @@ impl Passthrough {
                     }
                 );
                 let mut clean = if chat {
-                    match &event {
-                        ItemEvent::Usage {
-                            usage: reported,
-                            completed: false,
-                            ..
-                        } => usage = reported.clone(),
-                        ItemEvent::ItemDelta(_) => usage = Default::default(),
-                        _ => {}
-                    }
                     event.record().wire().to_vec()
                 } else {
                     match join.accept(event) {
@@ -1100,7 +1395,7 @@ impl Passthrough {
                     chunk(write, &clean).await?;
                 }
                 if completed {
-                    return Ok(AnswerOutcome::Complete(chat.then_some(usage)));
+                    return Ok(AnswerOutcome::Complete);
                 }
             }
         }
@@ -1128,13 +1423,69 @@ impl Passthrough {
     }
 }
 
+fn scrub_failure(bytes: &[u8], secrets: &[String]) -> Result<Vec<u8>> {
+    let mut scrubber =
+        CredentialScrubber::new(secrets).map_err(|_| GatewayError::InvalidProviderJson)?;
+    let mut clean = scrubber.feed(bytes);
+    clean.extend(scrubber.finish());
+    Ok(clean)
+}
+
+fn failure_message(value: &serde_json::Value, secrets: &[String]) -> Result<Option<String>> {
+    ["/response/error/message", "/error/message", "/message"]
+        .iter()
+        .find_map(|path| value.pointer(path).and_then(serde_json::Value::as_str))
+        .map(|message| {
+            String::from_utf8(scrub_failure(message.as_bytes(), secrets)?)
+                .map_err(|_| GatewayError::InvalidProviderJson)
+        })
+        .transpose()
+}
+
 async fn error_body(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(http_error)? {
         if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(EgressError::LimitExceeded);
+            return Err(GatewayError::LimitExceeded);
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+impl Route {
+    /// Select the provider `error.code`, then the first configured message match, then `error.type`.
+    /// Stream terminal errors nest under `response`; flat stream codes retain priority.
+    fn error_code<'a>(&'a self, value: &'a serde_json::Value, stream: bool) -> Option<&'a str> {
+        let error = if stream {
+            value
+                .pointer("/response/error")
+                .or_else(|| value.get("error"))
+        } else {
+            value.get("error")
+        };
+        let code = error
+            .and_then(|e| e.get("code"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                stream
+                    .then(|| value.get("code").and_then(serde_json::Value::as_str))
+                    .flatten()
+            });
+        // Message rules come before `error.type`: Kimi sends its quota and risk-control
+        // 429s with the generic type `rate_limit_error`, so only the message tells them apart.
+        code.or_else(|| {
+            let message = error?.get("message")?.as_str()?.to_lowercase();
+            self.config
+                .error_messages
+                .iter()
+                .find(|rule| message.contains(&rule.contains.to_lowercase()))
+                .map(|rule| rule.code.as_str())
+        })
+        .or_else(|| {
+            error
+                .and_then(|e| e.get("type"))
+                .and_then(serde_json::Value::as_str)
+        })
+    }
 }

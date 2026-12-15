@@ -246,7 +246,7 @@ impl ResponsesAdapter {
                 if !record.value["response"].is_object() {
                     return Err(ItemStreamError::InvalidEvent);
                 }
-                let usage = Self::usage(&record.value)?;
+                let usage = Self::usage(&record.value["response"])?;
                 ItemEvent::Usage {
                     record,
                     usage,
@@ -384,6 +384,7 @@ impl ResponsesAdapter {
             | "quota_exhausted"
             | "context_length_exceeded"
             | "content_policy_violation"
+            | "cyber_policy"
             | "invalid_api_key" => ErrorClass::Final,
             "server_is_overloaded" | "rate_limit_exceeded" | "slow_down" => ErrorClass::Throttle,
             "network" | "upstream_disconnect" => ErrorClass::Network,
@@ -427,18 +428,22 @@ impl ResponsesAdapter {
     }
     /// Read a terminal attempt's usage without interpreting its error policy.
     pub fn event_usage(event: &ItemEvent) -> Result<UsageTrace, ItemStreamError> {
-        Self::usage(&event.record().value)
+        Self::usage(&event.record().value["response"])
+    }
+    /// Decode the usage of a non-streaming Responses response with the same reader.
+    pub fn json_usage(value: &Value) -> Result<UsageTrace, ItemStreamError> {
+        Self::usage(value)
     }
     fn usage(value: &Value) -> Result<UsageTrace, ItemStreamError> {
         let mut usage = decode_usage(
-            &value["response"]["usage"],
+            &value["usage"],
             "input_tokens",
             "output_tokens",
             "input_tokens_details",
             "output_tokens_details",
         )?;
-        usage.response_id = value["response"]["id"].as_str().map(str::to_owned);
-        usage.served_model = value["response"]["model"].as_str().map(str::to_owned);
+        usage.response_id = value["id"].as_str().map(str::to_owned);
+        usage.served_model = value["model"].as_str().map(str::to_owned);
         Ok(usage)
     }
 }
@@ -467,16 +472,24 @@ fn decode_usage(
             v.as_u64().map(Some).ok_or(ItemStreamError::InvalidEvent)
         }
     };
+    let chat_completions = input == "prompt_tokens";
     let input = number(&u[input])?;
-    let cached = number(&u[input_details]["cached_tokens"])?;
-    if cached.zip(input).is_some_and(|(c, i)| c > i) {
-        return Err(ItemStreamError::InvalidEvent);
-    }
+    let nested_hit = number(&u[input_details]["cached_tokens"])?;
+    let (hit, miss) = if chat_completions {
+        (
+            number(&u["prompt_cache_hit_tokens"])?,
+            number(&u["prompt_cache_miss_tokens"])?,
+        )
+    } else {
+        (None, None)
+    };
+    let (cached, cache_miss) = crate::normalize_prompt_cache_counts(input, hit, miss, nested_hit)
+        .map_err(|_| ItemStreamError::InvalidEvent)?;
     Ok(UsageTrace {
         input_tokens: input,
         output_tokens: number(&u[output])?,
         cache_hit_tokens: cached,
-        cache_miss_tokens: input.zip(cached).map(|(i, c)| i - c),
+        cache_miss_tokens: cache_miss,
         reasoning_tokens: number(&u[output_details]["reasoning_tokens"])?,
         ..Default::default()
     })
@@ -525,6 +538,16 @@ impl ChatCompletionsAdapter {
         let value = serde_json::from_slice(bytes).map_err(|_| ItemStreamError::InvalidEvent)?;
         Self::decode(value, bytes.to_vec(), true)
     }
+    /// Read reported usage independently of response success or error classification.
+    pub fn json_usage(value: &Value) -> Result<UsageTrace, ItemStreamError> {
+        decode_usage(
+            &value["usage"],
+            "prompt_tokens",
+            "completion_tokens",
+            "prompt_tokens_details",
+            "completion_tokens_details",
+        )
+    }
     fn record(value: Value, wire: Vec<u8>) -> ItemRecord {
         ItemRecord {
             response_id: value["id"].as_str().map(str::to_owned),
@@ -569,13 +592,7 @@ impl ChatCompletionsAdapter {
         }) {
             return Err(ItemStreamError::InvalidEvent);
         }
-        let usage = decode_usage(
-            &value["usage"],
-            "prompt_tokens",
-            "completion_tokens",
-            "prompt_tokens_details",
-            "completion_tokens_details",
-        )?;
+        let usage = Self::json_usage(&value)?;
         let record = Self::record(value, wire);
         if completed || !record.value["usage"].is_null() {
             Ok(ItemEvent::Usage {
@@ -632,6 +649,79 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+    #[test]
+    fn chat_completions_deepseek_cache_usage_is_validated_in_json_and_streams() {
+        for (usage, expected) in [
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_cache_hit_tokens":2,"prompt_cache_miss_tokens":5}),
+                Some((Some(2), Some(5))),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_cache_hit_tokens":2}),
+                Some((Some(2), Some(5))),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_cache_miss_tokens":5}),
+                Some((Some(2), Some(5))),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_cache_miss_tokens":"5"}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_cache_hit_tokens":2,"prompt_cache_miss_tokens":5}),
+                Some((Some(2), Some(5))),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_tokens_details":{"cached_tokens":3},"prompt_cache_hit_tokens":99,"prompt_cache_miss_tokens":99}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_cache_hit_tokens":8}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_cache_hit_tokens":2,"prompt_cache_miss_tokens":4}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_cache_hit_tokens":2,"prompt_cache_miss_tokens":-1}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":7,"prompt_cache_hit_tokens":"2"}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":u64::MAX,"prompt_cache_hit_tokens":u64::MAX,"prompt_cache_miss_tokens":1}),
+                None,
+            ),
+        ] {
+            let value = serde_json::json!({"choices":[], "usage":usage});
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let wire = format!("data: {value}\n\n");
+            let streamed = ChatCompletionsAdapter::default()
+                .feed(wire.as_bytes(), 4096)
+                .map(|mut events| events.remove(0));
+            for result in [ChatCompletionsAdapter::json(&bytes), streamed] {
+                if let Some(expected) = expected {
+                    let ItemEvent::Usage { usage, .. } = result.unwrap() else {
+                        panic!("usage event")
+                    };
+                    assert_eq!(
+                        (usage.cache_hit_tokens, usage.cache_miss_tokens),
+                        expected,
+                        "{value}"
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Err(ItemStreamError::InvalidEvent)),
+                        "{value}"
+                    );
+                }
+            }
         }
     }
     #[test]
@@ -771,6 +861,16 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn cyber_policy_refusal_is_final_regardless_of_http_status() {
+        for status in [None, Some(429), Some(500), Some(503)] {
+            assert_eq!(
+                ResponsesAdapter::classify(status, "cyber_policy"),
+                ErrorClass::Final
+            );
+        }
+    }
+
     #[test]
     fn provider_failure_and_rate_header_classification_is_exact() {
         assert_eq!(

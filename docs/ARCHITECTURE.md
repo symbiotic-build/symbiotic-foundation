@@ -13,6 +13,8 @@ APIs still require changes to meet that contract.
 
 ## Crate Boundaries
 
+- [`symbiotic-core-service`](../crates/symbiotic-core-service/README.md) owns the local job, request, budget and decision store with append-only events and reconciliation.
+
 ```mermaid
 flowchart TB
     Core["symbiotic-core\nids, labels, retry policy"]
@@ -39,7 +41,9 @@ flowchart TB
 
 ### `symbiotic-core`
 
-Owns tiny stable vocabulary and the dependency-light `retry` module:
+Owns tiny stable vocabulary, the dependency-light `retry` module, and the
+serde-only contract modules `decision` and `event`
+([crate README](../crates/symbiotic-core/README.md)):
 
 - `TraceId`
 - `QueueId`
@@ -103,6 +107,8 @@ Owns provider-neutral model contracts:
 - rerank;
 - classification (typed Noul / Choice / Score questions answered with
   probabilities; see [classification](architecture/classification.md));
+- OpenAI Responses requests with function tools, and the function calls in
+  their answers (`responses`), for the agent runtime;
 - future vision/media/agent-task capabilities;
 - provider identity and capability descriptions;
 - auth mode descriptions;
@@ -147,6 +153,14 @@ the response cache, traces, receipts and persistence: SQLite under
 links SQLite; contract crates do not. Typed tenant/provider/revision/account identity scopes results; account sharing is
 explicit. The canonical request-spend ledger shares the operational database with queue and attempt state. Details: [architecture/ai-runtime.md](architecture/ai-runtime.md).
 
+### `symbiotic-agent`
+
+Runs one job as bounded steps inside a sandbox
+([crate README](../crates/symbiotic-agent/README.md)). It sends every model request
+to the URL supplied by the launcher, through the gateway path. It uses neither
+`symbiotic-ai-runtime` nor a provider adapter. `symbiotic-ai-runtime` remains the
+host call layer.
+
 ### `symbiotic-egress` and `symbiotic-credential-process`
 
 The versioned WP14 schema/client is `symbiotic-egress`; Memory consumes its
@@ -155,6 +169,18 @@ attempt records, issues/consumes single-use permits, resolves owner-only-file
 credentials and invokes existing HTTP adapters through `symbiotic-ai-runtime`.
 It extends the runtime database with durable replay metadata, has no second scheduler,
 and disables response caching. Details: [model egress](architecture/model-egress.md).
+
+### `symbiotic-gateway`
+
+Owns the same-user Unix-socket HTTP passthrough, renewable login stores and login
+import. It opens `symbiotic-ai-runtime` without a model registry for account
+admission. It records each passthrough attempt in a SQLite outbox for the core
+and persists quota observations for its Codex gate. The core owns budgets and
+credit decisions. The gateway publishes the configured health file.
+The typed credential process keeps the signed egress protocol.
+Until that typed path retires, both binaries hold their own copies of process protection,
+the state lock, the socket bind and the owner-only file reader; issue #207 tracks removing them.
+Details: [gateway configuration and commands](../crates/symbiotic-gateway/README.md).
 
 ### `symbiotic-trace`
 

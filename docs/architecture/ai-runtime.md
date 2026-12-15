@@ -187,7 +187,10 @@ even after lease reclaim marks the queue item dead. A later identical call can
 reconsider a pre-dispatch storage failure once the ledger is available again.
 `Runtime::reconcile_spend` requires external charge evidence. An unresolved reservation
 counts against the absolute account request allowance until reconciliation; unknown
-replay returns `SpendReconciliationRequired`. Money is reporting, never a hard ceiling.
+replay returns `SpendReconciliationRequired`. Typed-route money remains reporting.
+The gateway records passthrough attempts, usage and provider-unit meters in its
+SQLite outbox for the core. The core owns budgets and credit decisions; the
+gateway persists quota observations and gates exhausted Codex accounts.
 
 Ledger accounting receipts survive queue retention. Only explicit invocations save
 recovery answers, until completion time plus `RuntimeConfig::retention`, host acceptance
@@ -235,6 +238,13 @@ Tenant erasure matches `binding.tenant`, independently of free-text source label
 hot path. Until the Foundation job queue implements its purge flag and settlement
 without an answer (queue PR 3), the host drains in-flight calls for the affected
 input before declaring erasure complete.
+
+## Gateway accounting
+
+The gateway uses runtime account admission, pacing and cooldowns.
+It records model requests through the core in provider units.
+The runtime's typed path retains its existing receipt accounting and recovery.
+See the [gateway record contract](../../crates/symbiotic-gateway/README.md#request-records-and-the-quota-gate).
 
 ## Calls in flight
 
@@ -341,7 +351,7 @@ now enforce charge certainty across the shared queued chat, embedding, rerank an
 paths; timeout or unknown charge requires reconciliation.
 
 `provider_request_limit` (default `None`) is an absolute account request allowance
-with no implicit reset/window; `Some(0)` refuses dispatch. Money remains reporting.
+with no implicit reset/window; `Some(0)` refuses dispatch. Typed-route money remains reporting.
 
 `ModelQueueConfig` fields:
 
@@ -586,8 +596,9 @@ them in CI:
 - unknown items.
 
 A new backend passes the same macro. SQLite creates only the current schema;
-queue files require schema version 7 and the current queue table layouts.
-Other layouts are refused without migration. Queue and ledger mutations acquire
+queue files require schema version 18 and the current queue table layouts.
+Older schemas are refused without migration; deploying version 18 requires
+rebuilding the queue database. Queue and ledger mutations acquire
 the SQLite write lock before reading state, so concurrent writers do not require
 a read-to-write transaction upgrade. Unknown stored failure codes/classes
 are refused with a static error. Terminal items without a recorded error class

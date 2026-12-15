@@ -125,7 +125,7 @@ impl Fixture {
     }
 }
 struct Harness {
-    process: CredentialProcess,
+    process: Gateway,
     task: tokio::task::JoinHandle<Result<()>>,
     stop: Option<oneshot::Sender<()>>,
     _dir: tempfile::TempDir,
@@ -139,13 +139,11 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
-pub(super) fn config(dir: &std::path::Path) -> ProcessConfig {
+pub(super) fn config(dir: &std::path::Path) -> GatewayConfig {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    write_private(&dir.join("admission"), &[b'a'; 32]);
     serde_json::from_value(json!({
-        "version":4,"state_dir":dir.join("state"),"socket_path":dir.join("typed.sock"),
-        "admission_key":{"backend":"owner_only_file","path":dir.join("admission")},
-        "max_secret_bytes":65536,"max_frame_bytes":8388608,"max_connections":32,"io_timeout_seconds":2,"routes":[],
+        "state_dir":dir.join("state"),"core_socket_path":dir.join("core.sock"),
+        "max_secret_bytes":65536,"max_header_bytes":8388608,"io_timeout_seconds":2,
         "passthrough":{"socket_path":dir.join("pass.sock"),"health_path":dir.join("health.json"),"max_connections":16,
         "routes":[{"name":"responses","tenant":"tenant","account":"account","account_sharing_key":null,
             "method":"post","path":"/v1/responses","destination":"https://provider.invalid/answer",
@@ -155,40 +153,38 @@ pub(super) fn config(dir: &std::path::Path) -> ProcessConfig {
             "max_in_flight":2,"requests_per_minute":null,"idle_timeout_seconds":1}]}
     })).unwrap()
 }
-pub(super) fn open(config: ProcessConfig) -> Result<CredentialProcess> {
+pub(super) fn open(config: GatewayConfig) -> Result<Gateway> {
     open_with_clock(config, test_clock::clock())
 }
 fn open_with_clock(
-    config: ProcessConfig,
+    config: GatewayConfig,
     clock: symbiotic_queue::jobs::JobClock,
-) -> Result<CredentialProcess> {
+) -> Result<Gateway> {
     let key = config.state_dir.parent().unwrap().join("key");
     if config
         .passthrough
-        .as_ref()
-        .unwrap()
         .routes
         .iter()
         .any(|route| matches!(&route.secret, SecretSource::OwnerOnlyFile { path } if path == &key))
     {
         write_private(&key, KEY.as_bytes());
     }
-    CredentialProcess::open_with_clock(config, clock)
+    Gateway::open_with_clock(config, clock)
 }
 impl Harness {
-    async fn start(fixture: &Fixture, change: impl FnOnce(&mut ProcessConfig)) -> Self {
+    async fn start(fixture: &Fixture, change: impl FnOnce(&mut GatewayConfig)) -> Self {
         Self::with_hook(fixture, change, None).await
     }
     async fn with_hook(
         fixture: &Fixture,
-        change: impl FnOnce(&mut ProcessConfig),
+        change: impl FnOnce(&mut GatewayConfig),
         hook: Option<RetryHook>,
     ) -> Self {
         Self::with_clock(fixture, change, hook, None).await
     }
     async fn with_clock(
         fixture: &Fixture,
-        change: impl FnOnce(&mut ProcessConfig),
+        change: impl FnOnce(&mut GatewayConfig),
         hook: Option<RetryHook>,
         clock: Option<Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>>,
     ) -> Self {
@@ -196,13 +192,11 @@ impl Harness {
         let mut config = config(dir.path());
         change(&mut config);
         let mut process = open_with_clock(config, clock.unwrap_or_else(test_clock::clock)).unwrap();
-        let pass = Arc::get_mut(&mut process.inner)
-            .unwrap()
-            .passthrough
-            .as_mut()
-            .unwrap();
+        if let Some(hook) = hook {
+            process = process.with_retry_hook(hook).unwrap();
+        }
+        let pass = &mut Arc::get_mut(&mut process.inner).unwrap().passthrough;
         pass.wire_base = Some(fixture.base.clone());
-        pass.retry_hook = hook;
         for mut route in std::mem::take(&mut pass.routes) {
             route.client = reqwest::Client::builder()
                 .no_proxy()
@@ -262,18 +256,10 @@ impl Harness {
         result
     }
     fn path(&self) -> &std::path::Path {
-        &self
-            .process
-            .config()
-            .passthrough
-            .as_ref()
-            .unwrap()
-            .socket_path
+        &self.process.config().passthrough.socket_path
     }
     fn account(&self) -> AccountAdmission {
-        self.process.inner.passthrough.as_ref().unwrap().routes[0]
-            .account
-            .clone()
+        self.process.inner.passthrough.routes[0].account.clone()
     }
     async fn connect(&self, path: &str, body: &[u8], extra: &str) -> UnixStream {
         let mut socket = UnixStream::connect(self.path()).await.unwrap();
@@ -294,8 +280,6 @@ impl Harness {
             .process
             .config()
             .passthrough
-            .as_ref()
-            .unwrap()
             .health_path
             .as_ref()
             .unwrap();
@@ -352,7 +336,7 @@ fn decoded(bytes: &[u8]) -> (u16, String, Vec<u8>) {
 async fn forwarding_preserves_body_and_only_allowed_headers_and_scrubs_return_headers() {
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |config| {
-        config.passthrough.as_mut().unwrap().routes[0]
+        config.passthrough.routes[0]
             .forward_headers
             .extend(["x-long", "x-empty", "x-nonascii"].map(str::to_owned));
     })
@@ -444,16 +428,14 @@ async fn unmatched_and_ambiguous_requests_never_reach_provider() {
 async fn redirects_and_provider_failures_return_fixed_bodies_and_safe_headers() {
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0]
-            .retry_policy
-            .insert(
-                ErrorClass::Server,
-                RetryRule {
-                    action: RetryAction::Fail,
-                    max_attempts: None,
-                    backoff: Default::default(),
-                },
-            );
+        c.passthrough.routes[0].retry_policy.insert(
+            ErrorClass::Server,
+            RetryRule {
+                action: RetryAction::Fail,
+                max_attempts: None,
+                backoff: Default::default(),
+            },
+        );
     })
     .await;
     for status in [302, 401, 403, 500, 503] {
@@ -536,7 +518,7 @@ async fn concurrent_429s_both_wait_and_resend_under_the_shared_deadline() {
 async fn five_callers_share_two_slots_and_slot_wait_never_uses_cooldown_budget() {
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].max_queue_wait_seconds = Some(0)
+        c.passthrough.routes[0].max_queue_wait_seconds = Some(0)
     })
     .await;
     let mut calls = Vec::new();
@@ -563,10 +545,7 @@ async fn five_callers_share_two_slots_and_slot_wait_never_uses_cooldown_budget()
 #[tokio::test]
 async fn a_cooldown_recorded_during_slot_wait_is_checked_before_dispatch() {
     let mut fixture = Fixture::start().await;
-    let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].max_in_flight = 1
-    })
-    .await;
+    let harness = Harness::start(&fixture, |c| c.passthrough.routes[0].max_in_flight = 1).await;
     let first = harness.call().await;
     let upstream = fixture.next().await;
     let second = harness.call().await;
@@ -589,10 +568,7 @@ async fn a_cooldown_recorded_during_slot_wait_is_checked_before_dispatch() {
 #[tokio::test]
 async fn disconnect_during_slot_or_cooldown_wait_cancels_without_sending() {
     let mut fixture = Fixture::start().await;
-    let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].max_in_flight = 1
-    })
-    .await;
+    let harness = Harness::start(&fixture, |c| c.passthrough.routes[0].max_in_flight = 1).await;
     let slot = harness.account().acquire().await.unwrap();
     let pending = harness.connect("/v1/responses", b"{}", "").await;
     drop(pending);
@@ -618,7 +594,7 @@ async fn disconnect_during_slot_or_cooldown_wait_cancels_without_sending() {
 async fn maximum_cooldown_wait_returns_fixed_429_and_rounded_remaining_retry_after() {
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].max_queue_wait_seconds = Some(1)
+        c.passthrough.routes[0].max_queue_wait_seconds = Some(1)
     })
     .await;
     let call = tokio::spawn(read(
@@ -655,14 +631,10 @@ async fn maximum_cooldown_wait_returns_fixed_429_and_rounded_remaining_retry_aft
 async fn passthrough_contract_retry_after_rounds_fractional_seconds_up() {
     let directory = tempfile::tempdir().unwrap();
     let mut settings = config(directory.path());
-    settings.passthrough.as_mut().unwrap().routes[0].max_queue_wait_seconds = Some(0);
+    settings.passthrough.routes[0].max_queue_wait_seconds = Some(0);
     let frozen_at = Utc::now() + chrono::Duration::seconds(60);
     let mut process = open_with_clock(settings, Arc::new(move || frozen_at)).unwrap();
-    let pass = Arc::get_mut(&mut process.inner)
-        .unwrap()
-        .passthrough
-        .as_mut()
-        .unwrap();
+    let pass = &mut Arc::get_mut(&mut process.inner).unwrap().passthrough;
     let account = pass.routes[0].account.clone();
     for (nanoseconds, seconds) in [(1, 1), (1_000_000_000, 1), (1_000_000_001, 2)] {
         account
@@ -675,7 +647,7 @@ async fn passthrough_contract_retry_after_rounds_fractional_seconds_up() {
             .await
             .unwrap();
         let owner = process.clone();
-        let handler = tokio::spawn(async move { connection(&owner, server).await });
+        let handler = tokio::spawn(async move { connection(&owner, server, false).await });
         let (status, headers, body) = decoded(&read(caller).await);
         assert_eq!(status, 429);
         assert!(
@@ -690,10 +662,8 @@ async fn passthrough_contract_retry_after_rounds_fractional_seconds_up() {
 #[tokio::test]
 async fn invalid_content_encoding_and_type_and_response_overflow_end_without_final_chunk() {
     let mut fixture = Fixture::start().await;
-    let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].max_response_bytes = 8
-    })
-    .await;
+    let harness =
+        Harness::start(&fixture, |c| c.passthrough.routes[0].max_response_bytes = 8).await;
     for headers in [
         vec![("content-type".into(), "text/plain".into())],
         vec![
@@ -718,17 +688,15 @@ async fn upstream_idle_timeout_with_fail_policy_releases_the_shared_slot() {
     let mut fixture = Fixture::start().await;
     fixture.idle_timeout = Some(Duration::from_secs(2));
     let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].max_in_flight = 1;
-        c.passthrough.as_mut().unwrap().routes[0]
-            .retry_policy
-            .insert(
-                ErrorClass::Network,
-                RetryRule {
-                    action: RetryAction::Fail,
-                    max_attempts: None,
-                    backoff: Default::default(),
-                },
-            );
+        c.passthrough.routes[0].max_in_flight = 1;
+        c.passthrough.routes[0].retry_policy.insert(
+            ErrorClass::Network,
+            RetryRule {
+                action: RetryAction::Fail,
+                max_attempts: None,
+                backoff: Default::default(),
+            },
+        );
     })
     .await;
     let call = harness.call().await;
@@ -753,7 +721,7 @@ async fn cooldown_is_durable_across_runtime_restart() {
     };
     let mut harness = Harness::with_clock(
         &fixture,
-        |config| config.passthrough.as_mut().unwrap().routes[0].max_queue_wait_seconds = Some(0),
+        |config| config.passthrough.routes[0].max_queue_wait_seconds = Some(0),
         None,
         Some(clock.clone()),
     )
@@ -766,11 +734,7 @@ async fn cooldown_is_durable_across_runtime_restart() {
     let retained = std::mem::replace(&mut harness._dir, tempfile::tempdir().unwrap());
     drop(harness);
     let mut process = open_with_clock(config, clock).unwrap();
-    let pass = Arc::get_mut(&mut process.inner)
-        .unwrap()
-        .passthrough
-        .as_mut()
-        .unwrap();
+    let pass = &mut Arc::get_mut(&mut process.inner).unwrap().passthrough;
     pass.wire_base = Some(fixture.base.clone());
     for route in &mut pass.routes {
         route.client = reqwest::Client::builder()
@@ -818,7 +782,7 @@ async fn cooldown_is_durable_across_runtime_restart() {
         response = &mut call => panic!("expired durable cooldown refused dispatch: {:?}", decoded(&response.unwrap())),
     };
     assert!(
-        restarted.process.inner.passthrough.as_ref().unwrap().now() >= until,
+        restarted.process.inner.passthrough.now() >= until,
         "restarted process dispatched inside its durable cooldown"
     );
     upstream.reply.send(Reply::json()).ok().unwrap();
@@ -829,12 +793,12 @@ async fn cooldown_is_durable_across_runtime_restart() {
 async fn health_heartbeat_replaces_complete_sanitized_json_and_stopping_precedes_close() {
     let fixture = Fixture::without_provider();
     let mut harness = Harness::start(&fixture, |_| {}).await;
-    let config = harness.process.config().passthrough.as_ref().unwrap();
+    let config = &harness.process.config().passthrough;
     let path = config.health_path.as_ref().unwrap();
     let initial = harness.health_where(|h| h["state"] == "running").await;
     assert_eq!(
         initial,
-        json!({"version":1,"state":"running","updated_at":initial["updated_at"],"routes":[{"name":"responses","login":"static","expires_at":null,"cooldown_until":null,"retried_events":{},"waiting":[],"rate_limits":{},"rate_limits_seen_at":null,"new_session_hold_until":null}]})
+        json!({"version":1,"state":"running","updated_at":initial["updated_at"],"routes":[{"name":"responses","login":"static","expires_at":null,"cooldown_until":null,"retried_events":{},"waiting":[],"rate_limits":{},"rate_limits_seen_at":null,"new_session_hold_until":null,"balance":null}]})
     );
     assert_eq!(
         fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -849,11 +813,11 @@ async fn health_heartbeat_replaces_complete_sanitized_json_and_stopping_precedes
     assert_eq!((&mut harness.task).await.unwrap(), Ok(()));
 }
 
-fn login_config(config: &mut ProcessConfig) {
+fn login_config(config: &mut GatewayConfig) {
     let path = config.state_dir.parent().unwrap().join("login.json");
     let now = Utc::now().timestamp() as u64;
     write_private(&path,serde_json::to_string(&json!({"version":1,"family":"chatgpt_codex","issuer":"https://auth.openai.com","client_id":"app_EMoamEEZ73f0CkXaXp7hrann","access_token":"synthetic-old-access","refresh_token":"synthetic-old-refresh","id_token":"synthetic-old-id","account_id":"synthetic-account","principal_type":null,"principal_id":null,"expires_at":now+3600})).unwrap().as_bytes());
-    config.passthrough.as_mut().unwrap().routes[0].secret = SecretSource::LoginFile {
+    config.passthrough.routes[0].secret = SecretSource::LoginFile {
         path,
         family: LoginFamily::ChatgptCodex,
     };
@@ -939,15 +903,7 @@ async fn second_unauthorized_marks_login_failed_and_future_call_is_unavailable()
     assert_eq!(status, 503);
     assert_eq!(body, br#"{"error":{"code":"credential_unavailable"}}"#);
     assert!(fixture.incoming.try_recv().is_err());
-    let store = match &harness
-        .process
-        .config()
-        .passthrough
-        .as_ref()
-        .unwrap()
-        .routes[0]
-        .secret
-    {
+    let store = match &harness.process.config().passthrough.routes[0].secret {
         SecretSource::LoginFile { path, .. } => path.clone(),
         _ => unreachable!(),
     };
@@ -971,9 +927,7 @@ async fn fenced_login_never_sends_a_request() {
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |c| {
         login_config(c);
-        let SecretSource::LoginFile { path, .. } =
-            &c.passthrough.as_ref().unwrap().routes[0].secret
-        else {
+        let SecretSource::LoginFile { path, .. } = &c.passthrough.routes[0].secret else {
             panic!()
         };
         let mut fence = path.as_os_str().to_owned();
@@ -989,101 +943,11 @@ async fn fenced_login_never_sends_a_request() {
 }
 
 #[tokio::test]
-async fn typed_provider_and_passthrough_share_one_durable_cooldown() {
-    use symbiotic_ai_runtime::{
-        ModelBinding, ResponseCacheMode,
-        model::{ChatMessage, ChatRequest, OpenAiCompatibleChatProvider},
-    };
-    let mut fixture = Fixture::start().await;
-    let harness = Harness::start(&fixture, |_| {}).await;
-    let route = &harness.process.inner.passthrough.as_ref().unwrap().routes[0];
-    let typed = harness
-        .process
-        .inner
-        .runtime
-        .chat(
-            ModelBinding::new(OpenAiCompatibleChatProvider::new(
-                "synthetic",
-                "model",
-                &fixture.base,
-                "",
-            ))
-            .with_identity(BindingIdentity::new(
-                &route.config.tenant,
-                "typed_chat",
-                "typed-v1",
-                &route.config.account,
-            ))
-            .with_policy(route.config.policy())
-            .with_answer_recovery(symbiotic_ai_runtime::AnswerRecovery::Off)
-            .with_response_cache(ResponseCacheMode::Off),
-        )
-        .unwrap();
-    let passthrough = harness.call().await;
-    fixture
-        .next()
-        .await
-        .reply
-        .send(Reply::rate(1))
-        .ok()
-        .unwrap();
-    harness
-        .health_where(|h| !h["routes"][0]["cooldown_until"].is_null())
-        .await;
-    let typed = tokio::spawn(async move {
-        typed
-            .chat(ChatRequest {
-                messages: vec![ChatMessage {
-                    role: "user".into(),
-                    content: "synthetic input".into(),
-                }],
-                max_output_tokens: Some(8),
-                temperature: None,
-                response_format: None,
-                role_binding: None,
-                source: None,
-                metadata: Value::Null,
-            })
-            .await
-    });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), fixture.incoming.recv())
-            .await
-            .is_err()
-    );
-    advance_clock(Duration::from_secs(1)).await;
-    for _ in 0..2 {
-        let upstream = fixture.next().await;
-        if upstream.head.starts_with("POST /answer ") {
-            upstream.reply.send(Reply::json()).ok().unwrap();
-        } else {
-            assert!(upstream.head.starts_with("POST /chat/completions "));
-            let mut reply = Reply::json();
-            reply.body=br#"{"choices":[{"message":{"content":"typed answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2}}"#.to_vec();
-            upstream.reply.send(reply).ok().unwrap();
-        }
-    }
-    assert_eq!(decoded(&passthrough.await.unwrap()).0, 200);
-    assert_eq!(typed.await.unwrap().unwrap().text, "typed answer");
-    // Health republishes on the heartbeat and reads cooldown expiry on the process clock.
-    advance_clock(Duration::from_secs(10)).await;
-    harness
-        .health_where(|h| h["routes"][0]["cooldown_until"].is_null())
-        .await;
-}
-
-#[tokio::test]
 async fn peer_uid_check_refuses_a_foreign_uid_before_parsing() {
     let dir = tempfile::tempdir().unwrap();
     let process = open(config(dir.path())).unwrap();
     let listener = bind(&process).unwrap();
-    let socket_path = process
-        .config()
-        .passthrough
-        .as_ref()
-        .unwrap()
-        .socket_path
-        .clone();
+    let socket_path = process.config().passthrough.socket_path.clone();
     let task = tokio::spawn(serve_until(
         process,
         listener,
@@ -1103,10 +967,7 @@ async fn peer_uid_check_refuses_a_foreign_uid_before_parsing() {
 #[tokio::test]
 async fn disconnect_during_an_upstream_call_frees_the_slot_immediately() {
     let mut fixture = Fixture::start().await;
-    let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].max_in_flight = 1
-    })
-    .await;
+    let harness = Harness::start(&fixture, |c| c.passthrough.routes[0].max_in_flight = 1).await;
     let socket = harness.connect("/v1/responses", b"{}", "").await;
     let held = fixture.next().await;
     drop(socket);
@@ -1282,10 +1143,7 @@ async fn account_slot_stays_held_after_response_headers_until_the_stream_finishe
         incoming,
         task,
     };
-    let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].max_in_flight = 1
-    })
-    .await;
+    let harness = Harness::start(&fixture, |c| c.passthrough.routes[0].max_in_flight = 1).await;
     let first = harness.call().await;
     ready_receive.await.unwrap();
     let second = harness.call().await;
@@ -1295,80 +1153,11 @@ async fn account_slot_stays_held_after_response_headers_until_the_stream_finishe
 }
 
 #[tokio::test]
-async fn typed_provider_and_passthrough_spend_the_same_request_pacing_bucket() {
-    use symbiotic_ai_runtime::{
-        ModelBinding, ResponseCacheMode,
-        model::{ChatMessage, ChatRequest, OpenAiCompatibleChatProvider},
-    };
-    let mut fixture = Fixture::start().await;
-    let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().routes[0].requests_per_minute = Some(60)
-    })
-    .await;
-    let route = &harness.process.inner.passthrough.as_ref().unwrap().routes[0];
-    let typed = harness
-        .process
-        .inner
-        .runtime
-        .chat(
-            ModelBinding::new(OpenAiCompatibleChatProvider::new(
-                "synthetic",
-                "model",
-                &fixture.base,
-                "",
-            ))
-            .with_identity(BindingIdentity::new(
-                &route.config.tenant,
-                "typed_chat",
-                "typed-v1",
-                &route.config.account,
-            ))
-            .with_policy(route.config.policy())
-            .with_answer_recovery(symbiotic_ai_runtime::AnswerRecovery::Off)
-            .with_response_cache(ResponseCacheMode::Off),
-        )
-        .unwrap();
-    let typed = tokio::spawn(async move {
-        typed
-            .chat(ChatRequest {
-                messages: vec![ChatMessage {
-                    role: "user".into(),
-                    content: "synthetic input".into(),
-                }],
-                max_output_tokens: Some(8),
-                temperature: None,
-                response_format: None,
-                role_binding: None,
-                source: None,
-                metadata: Value::Null,
-            })
-            .await
-    });
-    let first = fixture.next().await;
-    let started = Instant::now();
-    let mut reply = Reply::json();
-    reply.body=br#"{"choices":[{"message":{"content":"typed answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2}}"#.to_vec();
-    first.reply.send(reply).ok().unwrap();
-    assert_eq!(typed.await.unwrap().unwrap().text, "typed answer");
-    let raw = harness.call().await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), fixture.incoming.recv())
-            .await
-            .is_err()
-    );
-    advance_clock(Duration::from_secs(1)).await;
-    let next = fixture.next().await;
-    assert!(started.elapsed() >= Duration::from_millis(900));
-    next.reply.send(Reply::json()).ok().unwrap();
-    assert_eq!(decoded(&raw.await.unwrap()).0, 200);
-}
-
-#[tokio::test]
 async fn route_event_hold_limit_returns_a_visible_error_for_oversized_items() {
     let mut fixture = Fixture::start().await;
     for (limit, earlier_item_released) in [(1, false), (256, false), (256, true)] {
         let harness = Harness::start(&fixture, |config| {
-            config.passthrough.as_mut().unwrap().routes[0].max_held_event_bytes = limit;
+            config.passthrough.routes[0].max_held_event_bytes = limit;
         })
         .await;
         let complete = b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"complete\",\"type\":\"message\",\"content\":[]}}\n\n";
@@ -1458,7 +1247,7 @@ async fn discovery_timeout_before_exchange_leaves_an_empty_retryable_fence() {
         store["client_id"] = json!("b1a00492-073a-47ea-816f-4c329264a828");
         store["expires_at"] = json!(Utc::now().timestamp() + 60);
         write_private(&path, &serde_json::to_vec(&store).unwrap());
-        config.passthrough.as_mut().unwrap().routes[0].secret = SecretSource::LoginFile {
+        config.passthrough.routes[0].secret = SecretSource::LoginFile {
             path,
             family: LoginFamily::XaiGrok,
         };
@@ -1494,7 +1283,7 @@ async fn rate_limit_and_unauthorized_resends_charge_pacing_while_keeping_the_slo
             if status == 401 {
                 login_config(config);
             }
-            let route = &mut config.passthrough.as_mut().unwrap().routes[0];
+            let route = &mut config.passthrough.routes[0];
             route.requests_per_minute = Some(60);
             route.max_in_flight = 1;
         })
@@ -1556,7 +1345,7 @@ async fn unusable_login_after_slot_cooldown_pacing_or_gate_wait_never_dispatches
             let mut fixture = Fixture::start().await;
             let harness = Harness::start(&fixture, |config| {
                 login_config(config);
-                let route = &mut config.passthrough.as_mut().unwrap().routes[0];
+                let route = &mut config.passthrough.routes[0];
                 route.max_in_flight = if waiting == "slot" { 1 } else { 2 };
                 if waiting == "pacing" {
                     route.requests_per_minute = Some(60);
@@ -1693,7 +1482,7 @@ async fn passthrough_contract_parser_refuses_bare_newlines_before_or_within_the_
         let (mut caller, server) = UnixStream::pair().unwrap();
         caller.write_all(bytes).await.unwrap();
         let owner = process.clone();
-        let handler = tokio::spawn(async move { connection(&owner, server).await });
+        let handler = tokio::spawn(async move { connection(&owner, server, false).await });
         let (actual, _, body) = decoded(&read(caller).await);
         assert_eq!(actual, status, "framing: {bytes:?}");
         assert_eq!(
@@ -1712,7 +1501,7 @@ async fn passthrough_contract_parser_refuses_bare_newlines_before_or_within_the_
 async fn retry_policy_header_selects_named_table_and_unknown_name_is_local_400() {
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |c| {
-        c.passthrough.as_mut().unwrap().retry_policies.insert(
+        c.passthrough.retry_policies.insert(
             "stop".into(),
             HashMap::from([(
                 ErrorClass::Throttle,
@@ -1804,7 +1593,7 @@ async fn server_stops_on_third_attempt_and_switch_without_fallback_fails() {
     for switch in [false, true] {
         let mut fixture = Fixture::start().await;
         let harness = Harness::start(&fixture, |c| {
-            let route = &mut c.passthrough.as_mut().unwrap().routes[0];
+            let route = &mut c.passthrough.routes[0];
             route.retry_policy.insert(
                 ErrorClass::Server,
                 RetryRule {
@@ -1878,7 +1667,7 @@ async fn new_sessions_flow_freely_then_hold_and_probe_without_blocking_seen_sess
     let harness = Harness::with_clock(
         &fixture,
         |c| {
-            let route = &mut c.passthrough.as_mut().unwrap().routes[0];
+            let route = &mut c.passthrough.routes[0];
             route.max_in_flight = 8;
             route.new_session = Some(NewSessionConfig {
                 session_headers: vec!["session-id".into(), "thread-id".into()],
@@ -1982,12 +1771,267 @@ async fn new_sessions_flow_freely_then_hold_and_probe_without_blocking_seen_sess
     assert_eq!(decoded(&read(second).await).0, 200);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn cyber_policy_refusal_reaches_caller_as_provider_failure_event_without_retry() {
+    cyber_policy_refusal(false, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cyber_policy_refusal_reaches_caller_as_both_provider_failure_events_without_retry() {
+    cyber_policy_refusal(true, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cyber_policy_refusal_before_output_reaches_caller_as_200_sse() {
+    for preceding_error in [false, true] {
+        cyber_policy_refusal(preceding_error, false).await;
+    }
+}
+
+async fn cyber_policy_refusal(preceding_error: bool, output: bool) {
+    for message in [
+        "Synthetic refusal".to_owned(),
+        format!("Synthetic refusal {KEY} {}", "detail ".repeat(700)),
+    ] {
+        let (capture, _subscriber) = LogCapture::install("info");
+        let mut fixture = Fixture::start().await;
+        let harness = Harness::start(&fixture, |_| {}).await;
+        let caller = harness.connect("/v1/responses", b"{}", "").await;
+        let created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"synthetic-response\"}}\n\n";
+        let item = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"synthetic-item\",\"type\":\"message\",\"content\":[]}}\n\n";
+        let quoted_message = serde_json::to_string(&message).unwrap();
+        let error = format!(
+            "event: error\r\ndata: {{\"type\":\"error\", \"error\":{{\"code\":\"cyber_policy\",\"message\":{quoted_message}}}}}\r\n\r\n"
+        );
+        let failed = format!(
+            "event: response.failed\r\ndata: {{\"type\":\"response.failed\", \"response\":{{\"id\":\"synthetic-response\",\"error\":{{\"code\":\"cyber_policy\",\"message\":{quoted_message}}}}}}}\r\n\r\n"
+        );
+        let failures = format!("{}{failed}", if preceding_error { &error } else { "" });
+        let prefix = if output {
+            format!("{created}{item}")
+        } else {
+            String::new()
+        };
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: format!("{prefix}{failures}").into_bytes(),
+            })
+            .ok()
+            .unwrap();
+        let (status, head, body) = decoded(&read(caller).await);
+        assert_eq!(status, 200);
+        assert!(head.contains("content-type: text/event-stream\r\n"));
+        assert!(
+            fixture.incoming.try_recv().is_err(),
+            "exactly one upstream request"
+        );
+        let events = ResponsesAdapter::default().feed(&body, 65536).unwrap();
+        let mut expected_types = Vec::new();
+        if output {
+            expected_types.extend(["response.created", "response.output_item.done"]);
+        }
+        if preceding_error {
+            expected_types.push("error");
+        }
+        expected_types.push("response.failed");
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.record().value["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected_types
+        );
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("{prefix}{failures}").replace(KEY, "[REDACTED]")
+        );
+        let lines = capture.lines();
+        let failures: Vec<_> = lines
+            .iter()
+            .filter(|line| line["message"] == "upstream failure")
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            (
+                failures[0]["provider_message"].as_str(),
+                failures[0]["code"].as_str(),
+                failures[0]["class"].as_str(),
+                failures[0]["action"].as_str()
+            ),
+            (
+                Some(message.replace(KEY, "[REDACTED]").as_str()),
+                Some("cyber_policy"),
+                Some("Final"),
+                Some("fail")
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn passthrough_nonterminal_error_waits_for_terminal_code_or_stream_end() {
+    for terminal in [None, Some("response.failed"), Some("response.incomplete")] {
+        let (capture, _subscriber) = LogCapture::install("warn");
+        let mut fixture = Fixture::start().await;
+        let harness = Harness::start(&fixture, |_| {}).await;
+        let caller = harness.connect("/v1/responses", b"{}", "").await;
+        // A terminal refusal must override this retryable preliminary error.
+        let code = if terminal.is_some() {
+            "slow_down"
+        } else {
+            "cyber_policy"
+        };
+        let message = format!("Synthetic error {KEY}");
+        let error = json!({"type":"error","code":code,"message":message});
+        let mut wire = format!("event: error\ndata: {error}\n\n");
+        if let Some(terminal) = terminal {
+            wire.push_str(": synthetic heartbeat\n\n");
+            let value = json!({"type":terminal,"response":{"error":{"code":"cyber_policy","message":"Synthetic terminal refusal"}}});
+            wire.push_str(&format!("event: {terminal}\ndata: {value}\n\n"));
+        }
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: wire.as_bytes().to_vec(),
+            })
+            .ok()
+            .unwrap();
+        let (status, _, body) = decoded(&read(caller).await);
+        assert_eq!(
+            (status, String::from_utf8(body).unwrap()),
+            (200, wire.replace(KEY, "[REDACTED]"))
+        );
+        assert!(
+            fixture.incoming.try_recv().is_err(),
+            "exactly one upstream request"
+        );
+        let lines = capture.lines();
+        let failure = lines
+            .iter()
+            .find(|line| line["message"] == "upstream failure")
+            .unwrap();
+        assert_eq!(
+            (
+                failure["code"].as_str(),
+                failure["class"].as_str(),
+                failure["provider_message"].as_str()
+            ),
+            (
+                Some("cyber_policy"),
+                Some("Final"),
+                Some(if terminal.is_some() {
+                    "Synthetic terminal refusal"
+                } else {
+                    "Synthetic error [REDACTED]"
+                })
+            )
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn passthrough_http_failure_logs_full_scrubbed_message_without_retry() {
+    for status in [429, 503] {
+        let (capture, _subscriber) = LogCapture::install("warn");
+        let mut fixture = Fixture::start().await;
+        let harness = Harness::start(&fixture, |_| {}).await;
+        let caller = harness.connect("/v1/responses", b"{}", "").await;
+        let message = format!("Synthetic refusal {KEY} {}", "detail ".repeat(700));
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply {
+                status,
+                headers: vec![],
+                body: serde_json::to_vec(
+                    &json!({"error":{"code":"cyber_policy","message":message}}),
+                )
+                .unwrap(),
+            })
+            .ok()
+            .unwrap();
+        let (actual_status, _, body) = decoded(&read(caller).await);
+        assert_eq!(
+            (
+                actual_status,
+                serde_json::from_slice::<Value>(&body).unwrap()
+            ),
+            (status, json!({"error":{"code":"upstream_status"}}))
+        );
+        assert!(
+            fixture.incoming.try_recv().is_err(),
+            "exactly one upstream request"
+        );
+        let lines = capture.lines();
+        let failure = lines
+            .iter()
+            .find(|line| line["message"] == "upstream failure")
+            .unwrap();
+        assert_eq!(
+            failure["provider_message"],
+            message.replace(KEY, "[REDACTED]")
+        );
+        assert_eq!(
+            (failure["class"].as_str(), failure["action"].as_str()),
+            (Some("Final"), Some("fail"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn passthrough_pending_failure_events_respect_held_and_response_byte_limits() {
+    for held_limit in [false, true] {
+        let mut fixture = Fixture::start().await;
+        let error = "event: error\ndata: {\"type\":\"error\",\"code\":\"cyber_policy\"}\n\n";
+        let harness = Harness::start(&fixture, |c| {
+            let route = &mut c.passthrough.routes[0];
+            if held_limit {
+                route.max_held_event_bytes = error.len();
+            } else {
+                route.max_response_bytes = error.len();
+            }
+        })
+        .await;
+        let caller = harness.connect("/v1/responses", b"{}", "").await;
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: error.repeat(2).into_bytes(),
+            })
+            .ok()
+            .unwrap();
+        let (status, _, body) = decoded(&read(caller).await);
+        assert_eq!(
+            (status, serde_json::from_slice::<Value>(&body).unwrap()),
+            (
+                502,
+                json!({"error":{"code":if held_limit { "max_held_event_bytes" } else { "response_too_large" }}})
+            )
+        );
+        assert!(fixture.incoming.try_recv().is_err());
+    }
+}
+
 #[tokio::test]
 async fn mid_answer_failure_and_disconnect_continue_with_exact_items_and_one_joined_answer() {
     for disconnect in [false, true] {
         let mut fixture = Fixture::start().await;
         let harness = Harness::start(&fixture, |c| {
-            let route = &mut c.passthrough.as_mut().unwrap().routes[0];
+            let route = &mut c.passthrough.routes[0];
             for class in [ErrorClass::Network, ErrorClass::Throttle] {
                 route.retry_policy.insert(
                     class,
@@ -2120,18 +2164,16 @@ async fn unreachable_provider_recovers_after_several_backoffs_with_one_late_answ
     let harness = Harness::with_hook(
         &absent,
         |c| {
-            c.passthrough.as_mut().unwrap().routes[0]
-                .retry_policy
-                .insert(
-                    ErrorClass::Network,
-                    RetryRule {
-                        action: RetryAction::RetrySame,
-                        max_attempts: Some(8),
-                        backoff: RetryBackoff {
-                            base_delay_ms: Some(10),
-                        },
+            c.passthrough.routes[0].retry_policy.insert(
+                ErrorClass::Network,
+                RetryRule {
+                    action: RetryAction::RetrySame,
+                    max_attempts: Some(8),
+                    backoff: RetryBackoff {
+                        base_delay_ms: Some(10),
                     },
-                );
+                },
+            );
         },
         Some(hook),
     )
@@ -2161,19 +2203,19 @@ async fn slot_wait_publishes_request_identity_and_wait_header_then_removes_waite
     let dir = tempfile::tempdir().unwrap();
     let mut settings = config(dir.path());
     login_config(&mut settings);
-    settings.passthrough.as_mut().unwrap().routes[0].max_in_flight = 1;
+    settings.passthrough.routes[0].max_in_flight = 1;
     let process = open(settings).unwrap();
     assert!(!dir.path().join("key").exists());
-    let pass = process.inner.passthrough.as_ref().unwrap();
+    let pass = &process.inner.passthrough;
     let permit = pass.routes[0].account.acquire().await.unwrap();
     let (mut caller, server) = UnixStream::pair().unwrap();
     caller.write_all(b"POST /v1/responses HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\nx-symbiotic-request-id: synthetic-job\r\n\r\n{}").await.unwrap();
     let owner = process.clone();
-    let handler = tokio::spawn(async move { connection(&owner, server).await });
+    let handler = tokio::spawn(async move { connection(&owner, server, false).await });
     tokio::time::timeout(Duration::from_secs(2), pass.changed.notified())
         .await
         .unwrap();
-    let settings = process.config().passthrough.as_ref().unwrap();
+    let settings = &process.config().passthrough;
     pass.publish_health(settings, "running").await.unwrap();
     let health: Value =
         serde_json::from_slice(&fs::read(settings.health_path.as_ref().unwrap()).unwrap()).unwrap();
@@ -2388,7 +2430,7 @@ async fn credential_in_response_header_name_is_dropped_from_reply_and_health() {
     let configured = format!("x-{KEY}-reply");
     let recognized = format!("x-{KEY}-limit-name");
     let harness = Harness::start(&fixture, |config| {
-        config.passthrough.as_mut().unwrap().routes[0]
+        config.passthrough.routes[0]
             .return_headers
             .push(configured.clone());
     })
@@ -2431,10 +2473,9 @@ async fn deadline_crossing_between_clock_reads_allows_socket_dispatch() {
             &fixture,
             |config| {
                 if session_hold {
-                    config.passthrough.as_mut().unwrap().routes[0].new_session =
-                        Some(NewSessionConfig {
-                            session_headers: vec!["session-id".into()],
-                        });
+                    config.passthrough.routes[0].new_session = Some(NewSessionConfig {
+                        session_headers: vec!["session-id".into()],
+                    });
                 }
             },
             None,
@@ -2442,7 +2483,7 @@ async fn deadline_crossing_between_clock_reads_allows_socket_dispatch() {
         )
         .await;
         if session_hold {
-            let pass = harness.process.inner.passthrough.as_ref().unwrap();
+            let pass = &harness.process.inner.passthrough;
             pass.routes[0].retries.sessions.state.lock().unwrap().until = Some(deadline);
         } else {
             harness.account().note_cooldown(deadline).await.unwrap();
@@ -2507,8 +2548,7 @@ impl LogCapture {
 
 #[tokio::test(flavor = "current_thread")]
 async fn passthrough_retry_logs_share_validated_request_id_and_complete_once() {
-    let (capture, _subscriber) =
-        LogCapture::install("off,symbiotic_credential_process::passthrough=debug");
+    let (capture, _subscriber) = LogCapture::install("off,symbiotic_gateway::passthrough=debug");
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |_| {}).await;
     let caller = harness
@@ -2574,8 +2614,7 @@ async fn passthrough_retry_logs_share_validated_request_id_and_complete_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn passthrough_absent_request_id_logs_one_local_uuid() {
-    let (capture, _subscriber) =
-        LogCapture::install("off,symbiotic_credential_process::passthrough=info");
+    let (capture, _subscriber) = LogCapture::install("off,symbiotic_gateway::passthrough=info");
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |_| {}).await;
     let caller = harness.connect("/v1/responses", b"{}", "").await;
@@ -2623,14 +2662,13 @@ async fn passthrough_local_refusals_log_one_completion_with_returned_code_and_st
             "credential_unavailable",
         ),
     ] {
-        let (capture, _subscriber) =
-            LogCapture::install("off,symbiotic_credential_process::passthrough=info");
+        let (capture, _subscriber) = LogCapture::install("off,symbiotic_gateway::passthrough=info");
         let mut fixture = Fixture::start().await;
         let harness = Harness::start(&fixture, |c| {
             if status == 503 {
                 login_config(c);
             }
-            c.passthrough.as_mut().unwrap().routes[0].max_queue_wait_seconds = Some(0);
+            c.passthrough.routes[0].max_queue_wait_seconds = Some(0);
         })
         .await;
         if status == 503 {
@@ -2709,6 +2747,10 @@ async fn passthrough_warn_only_logging_keeps_request_id_on_upstream_failure() {
         .find(|line| line["message"] == "upstream failure")
         .expect("upstream failure is a warning");
     assert_eq!(failure["spans"][0]["request_id"], "synthetic-request");
+    assert!(
+        failure.get("provider_message").is_none(),
+        "absent provider message stays absent"
+    );
     assert!(lines.iter().all(|line| line["level"] != "INFO"));
 }
 
@@ -2735,11 +2777,10 @@ async fn passthrough_early_refusals_and_body_disconnect_log_one_completion() {
             Some("synthetic-request"),
         ),
     ] {
-        let (capture, _subscriber) =
-            LogCapture::install("off,symbiotic_credential_process::passthrough=info");
+        let (capture, _subscriber) = LogCapture::install("off,symbiotic_gateway::passthrough=info");
         let mut fixture = Fixture::start().await;
         let harness = Harness::start(&fixture, |config| {
-            config.passthrough.as_mut().unwrap().routes[0].max_request_bytes = 2;
+            config.passthrough.routes[0].max_request_bytes = 2;
         })
         .await;
         let mut caller = UnixStream::connect(harness.path()).await.unwrap();
@@ -2804,8 +2845,8 @@ async fn passthrough_early_refusals_and_body_disconnect_log_one_completion() {
     }
 }
 
-fn chat_config(config: &mut ProcessConfig) {
-    let route = &mut config.passthrough.as_mut().unwrap().routes[0];
+fn chat_config(config: &mut GatewayConfig) {
+    let route = &mut config.passthrough.routes[0];
     route.stream = StreamDialect::OpenaiChatCompletions;
     route.path = "/v1/chat/completions".into();
 }
@@ -2840,28 +2881,24 @@ fn chat_reply(stream: bool, usage: bool) -> Reply {
         },
     }
 }
-fn chat_receipts(harness: &Harness) -> Vec<(String, Option<Value>)> {
-    let connection = rusqlite::Connection::open(
-        harness
-            .process
-            .config()
-            .state_dir
-            .join(symbiotic_ai_runtime::QUEUE_DATABASE),
-    )
-    .unwrap();
-    connection
-        .prepare("SELECT state, usage FROM spend_receipts ORDER BY rowid")
+async fn request_records(harness: &Harness) -> Vec<Value> {
+    harness
+        .process
+        .inner
+        .passthrough
+        .records
+        .outbox
+        .flush()
+        .await
+        .unwrap();
+    let conn = rusqlite::Connection::open(harness.process.config().state_dir.join("outbox.sqlite"))
+        .unwrap();
+    conn.prepare("SELECT record FROM outbox ORDER BY seq")
         .unwrap()
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get::<_, Option<String>>(1)?
-                    .map(|v| serde_json::from_str(&v).unwrap()),
-            ))
-        })
+        .query_map([], |r| r.get::<_, String>(0))
         .unwrap()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .unwrap()
+        .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -2895,23 +2932,16 @@ async fn chat_completions_static_key_stream_and_json_preserve_wire_and_record_re
             upstream.reply.send(reply).ok().unwrap();
             let (status, _, body) = decoded(&read(caller).await);
             assert_eq!((status, body), (200, expected));
-            let receipts = chat_receipts(&harness);
-            if usage {
-                let mut expected =
-                    serde_json::to_value(symbiotic_trace::UsageTrace::default()).unwrap();
-                for (key, count) in [
-                    ("input_tokens", 7),
-                    ("output_tokens", 3),
-                    ("cache_hit_tokens", 2),
-                    ("cache_miss_tokens", 5),
-                    ("reasoning_tokens", 1),
-                ] {
-                    expected[key] = json!(count);
+            let records = request_records(&harness).await;
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0]["usage"]["normalized"],
+                if usage {
+                    json!({"input_tokens":7,"cached_input_tokens":2,"output_tokens":3,"reasoning_tokens":1})
+                } else {
+                    Value::Null
                 }
-                assert_eq!(receipts, vec![("settled".into(), Some(expected))]);
-            } else {
-                assert_eq!(receipts, vec![("unknown".into(), None)]);
-            }
+            );
         }
     }
 }
@@ -2938,10 +2968,176 @@ async fn chat_completions_pre_byte_throttle_and_server_failure_retry_through_sha
             .into_bytes();
         fixture.next().await.reply.send(reply).ok().unwrap();
         assert_eq!(decoded(&read(caller).await).2, expected);
-        let receipts = chat_receipts(&harness);
+        let records = request_records(&harness).await;
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["status"], status);
+        assert_eq!(records[0]["usage"], Value::Null);
+        assert_eq!(records[0]["meter"]["provider"]["retry-after"], "60");
         assert_eq!(
-            receipts.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
-            ["unknown", "settled"]
+            records[1]["request_id"],
+            format!("{}.2", records[0]["request_id"].as_str().unwrap())
+        );
+        assert_eq!(records[1]["status"], 200);
+        assert_eq!(
+            records[1]["usage"]["normalized"],
+            json!({"input_tokens":7,"cached_input_tokens":2,"output_tokens":3,"reasoning_tokens":1})
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kimi_429_account_limits_reach_caller_after_one_attempt_as_final() {
+    for message in [
+        "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota",
+        "You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends.",
+        "You've reached your monthly usage limit for this billing cycle. Your quota will be refreshed in the next cycle.",
+        "Your credit balance is insufficient. To continue, purchase extra usage or upgrade your plan.",
+        "Your organization's Extra Usage balance has run out. Please contact your organization admin to add more Extra Usage.",
+        "You've reached the Extra Usage limit set for your account by your organization. Please contact your organization admin to increase your limit.",
+        "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.",
+    ] {
+        let (capture, _subscriber) = LogCapture::install("warn");
+        let mut fixture = Fixture::start().await;
+        let harness = Harness::start(&fixture, |config| {
+            chat_config(config);
+            quota_config(config);
+            config.passthrough.routes[0].error_messages.extend(
+                [
+                    "credit balance is insufficient",
+                    "Extra Usage balance has run out",
+                    "Extra Usage limit set for your account",
+                ]
+                .map(|contains| ErrorMessageRule {
+                    contains: contains.into(),
+                    code: "provider_quota_exhausted".into(),
+                }),
+            );
+        })
+        .await;
+        let caller = harness.connect("/v1/chat/completions", b"{}", "").await;
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply {
+                status: 429,
+                headers: vec![("retry-after".into(), "60".into())],
+                body: serde_json::to_vec(
+                    &json!({"error":{"type":"rate_limit_error","message":message}}),
+                )
+                .unwrap(),
+            })
+            .ok()
+            .unwrap();
+        let (status, _, body) = decoded(&read(caller).await);
+        assert_eq!(
+            (status, serde_json::from_slice::<Value>(&body).unwrap()),
+            (429, json!({"error":{"code":"upstream_status"}})),
+            "{message}"
+        );
+        assert!(
+            fixture.incoming.try_recv().is_err(),
+            "exactly one upstream request: {message}"
+        );
+        let failures: Vec<_> = capture
+            .lines()
+            .into_iter()
+            .filter(|line| line["message"] == "upstream failure")
+            .map(|line| {
+                json!([
+                    line["status"],
+                    line["code"],
+                    line["class"],
+                    line["action"],
+                    line["attempt"],
+                    line["provider_message"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            vec![json!([
+                429,
+                if message.contains("concurrent request limit") {
+                    "provider_risk_control"
+                } else {
+                    "provider_quota_exhausted"
+                },
+                "Final",
+                "fail",
+                1,
+                message
+            ])]
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kimi_429_transient_and_unknown_messages_still_retry_as_throttle() {
+    for message in [
+        "We're receiving too many requests at the moment. Please wait a moment and try again.",
+        "The engine is currently overloaded, please try again later",
+        "Synthetic unknown throttle",
+    ] {
+        let (capture, _subscriber) = LogCapture::install("warn");
+        let mut fixture = Fixture::start().await;
+        let harness = Harness::start(&fixture, chat_config).await;
+        let caller = harness.connect("/v1/chat/completions", b"{}", "").await;
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply {
+                status: 429,
+                headers: vec![("retry-after".into(), "60".into())],
+                body: serde_json::to_vec(
+                    &json!({"error":{"type":"rate_limit_error","message":message}}),
+                )
+                .unwrap(),
+            })
+            .ok()
+            .unwrap();
+        harness
+            .health_where(|h| h["routes"][0]["retried_events"]["rate_limit_error"] == 1)
+            .await;
+        advance_clock(Duration::from_secs(61)).await;
+        let reply = chat_reply(false, true);
+        let expected = String::from_utf8(reply.body.clone())
+            .unwrap()
+            .replace(KEY, "[REDACTED]")
+            .into_bytes();
+        fixture.next().await.reply.send(reply).ok().unwrap();
+        let (status, _, body) = decoded(&read(caller).await);
+        assert_eq!((status, body), (200, expected), "{message}");
+        assert!(
+            fixture.incoming.try_recv().is_err(),
+            "exactly two upstream requests: {message}"
+        );
+        let failures: Vec<_> = capture
+            .lines()
+            .into_iter()
+            .filter(|line| line["message"] == "upstream failure")
+            .map(|line| {
+                json!([
+                    line["status"],
+                    line["code"],
+                    line["class"],
+                    line["action"],
+                    line["attempt"],
+                    line["provider_message"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            vec![json!([
+                429,
+                "rate_limit_error",
+                "Throttle",
+                "retry_same",
+                1,
+                message
+            ])]
         );
     }
 }
@@ -3041,7 +3237,9 @@ async fn chat_completions_failure_after_first_byte_is_visible_even_with_retry_ov
             b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_disconnect\"}\n\n"
         });
         assert_eq!((status, body), (200, expected));
-        assert_eq!(chat_receipts(&harness), vec![("unknown".into(), None)]);
+        let records = request_records(&harness).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["usage"], Value::Null);
     }
 }
 
@@ -3050,18 +3248,16 @@ async fn chat_completions_disconnect_before_first_byte_retries_original_request(
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |c| {
         chat_config(c);
-        c.passthrough.as_mut().unwrap().routes[0]
-            .retry_policy
-            .insert(
-                ErrorClass::Network,
-                RetryRule {
-                    action: RetryAction::RetrySame,
-                    max_attempts: Some(2),
-                    backoff: RetryBackoff {
-                        base_delay_ms: Some(1),
-                    },
+        c.passthrough.routes[0].retry_policy.insert(
+            ErrorClass::Network,
+            RetryRule {
+                action: RetryAction::RetrySame,
+                max_attempts: Some(2),
+                backoff: RetryBackoff {
+                    base_delay_ms: Some(1),
                 },
-            );
+            },
+        );
     })
     .await;
     let caller = harness.connect("/v1/chat/completions", b"{}", "").await;
@@ -3079,7 +3275,7 @@ async fn chat_completions_get_model_listing_relays_json_with_scrubbing() {
     let mut fixture = Fixture::start().await;
     let harness = Harness::start(&fixture, |c| {
         chat_config(c);
-        let route = &mut c.passthrough.as_mut().unwrap().routes[0];
+        let route = &mut c.passthrough.routes[0];
         route.method = PassthroughMethod::Get;
         route.path = "/v1/models".into();
         route.destination = "https://provider.invalid/v1/models".into();
@@ -3103,69 +3299,1242 @@ async fn chat_completions_get_model_listing_relays_json_with_scrubbing() {
         .replace(KEY, "[REDACTED]");
     upstream.reply.send(reply).ok().unwrap();
     assert_eq!(decoded(&read(caller).await).2, expected.as_bytes());
-    assert_eq!(chat_receipts(&harness), vec![]);
+    let records = request_records(&harness).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["usage"], Value::Null);
+}
+
+fn balance_config(config: &mut GatewayConfig) {
+    chat_config(config);
+    let route = &mut config.passthrough.routes[0];
+    route.destination = "https://api.deepseek.com/chat/completions".into();
+    route.balance=Some(serde_json::from_value(json!({"provider":"deepseek","interval_seconds":10,"debounce_seconds":1,"low_balance":{"currency":"USD","amount":"5"}})).unwrap());
+}
+fn balance_reply(amount: &str, available: bool) -> Reply {
+    Reply {status:200,headers:vec![("content-type".into(),"application/json".into())],body:serde_json::to_vec(&json!({"is_available":available,"balance_infos":[{"currency":"CNY","total_balance":"110.00","granted_balance":"10.00","topped_up_balance":"100.00"},{"currency":"USD","total_balance":amount,"granted_balance":"0","topped_up_balance":amount}]})).unwrap()}
+}
+#[tokio::test(flavor = "current_thread")]
+async fn passthrough_money_low_balance_polls_warn_once_and_recovery_rearms() {
+    let (capture, _guard) = LogCapture::install("warn");
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, balance_config).await;
+    fixture
+        .next()
+        .await
+        .reply
+        .send(Reply::status(503))
+        .ok()
+        .unwrap();
+    let initial = harness
+        .health_where(|h| h["routes"][0]["balance"]["last_read_error"] == "upstream_status")
+        .await;
+    assert_eq!(
+        initial["routes"][0]["balance"],
+        json!({
+            "currency":"USD", "total_nano_units":null, "is_available":null,
+            "read_at":null, "error_at":initial["routes"][0]["balance"]["error_at"],
+            "last_read_error":"upstream_status", "low":false
+        })
+    );
+    assert!(initial["routes"][0]["balance"]["error_at"].is_i64());
+    advance_clock(Duration::from_secs(11)).await;
+    let mut warning_count = 0;
+    for (index, amount, available, low, expected_warnings) in [
+        (0, "4.25", true, true, 1),
+        (1, "4.00", true, true, 1),
+        (2, "5.00", true, false, 1),
+        (3, "6.00", false, true, 2),
+        (4, "1.00", false, true, 2),
+    ] {
+        if index > 0 {
+            advance_clock(Duration::from_secs(11)).await;
+        }
+        let request = fixture.next().await;
+        assert!(request.head.starts_with("GET /user/balance "));
+        assert!(
+            request
+                .head
+                .contains(&format!("authorization: Bearer {KEY}"))
+        );
+        request
+            .reply
+            .send(balance_reply(amount, available))
+            .ok()
+            .unwrap();
+        let health = harness
+            .health_where(|h| {
+                h["routes"][0]["balance"]["total_nano_units"]
+                    == DecimalAmount::parse(amount).unwrap().nano_units()
+                    && h["routes"][0]["balance"]["low"] == low
+            })
+            .await;
+        assert_eq!(
+            health["routes"][0]["balance"]["last_read_error"],
+            Value::Null
+        );
+        assert_eq!(health["routes"][0]["balance"]["error_at"], Value::Null);
+        assert!(health["routes"][0]["balance"]["read_at"].is_i64());
+        warning_count = capture
+            .lines()
+            .iter()
+            .filter(|v| v["message"] == "provider balance low")
+            .count();
+        assert_eq!(warning_count, expected_warnings);
+    }
+    assert_eq!(warning_count, 2);
+    // Failure streaks retain the last observation and emit only one safe diagnostic.
+    for index in 0..2 {
+        let previous_health = harness.health_where(|_| true).await;
+        let previous = previous_health["routes"][0]["balance"]["read_at"]
+            .as_i64()
+            .unwrap();
+        let previous_attempt = previous_health["routes"][0]["balance"]["error_at"]
+            .as_i64()
+            .unwrap_or(previous);
+        advance_clock(Duration::from_secs(11)).await;
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply::status(503))
+            .ok()
+            .unwrap();
+        let health = harness
+            .health_where(|h| {
+                h["routes"][0]["balance"]["last_read_error"] == "upstream_status"
+                    && h["routes"][0]["balance"]["error_at"]
+                        .as_i64()
+                        .is_some_and(|at| at > previous_attempt)
+            })
+            .await;
+        assert_eq!(
+            health["routes"][0]["balance"],
+            json!({
+                "currency":"USD", "total_nano_units":1_000_000_000u64,
+                "is_available":false, "read_at":previous,
+                "last_read_error":"upstream_status", "error_at":health["routes"][0]["balance"]["error_at"],
+                "low":true
+            })
+        );
+        if index == 0 {
+            assert_eq!(
+                capture
+                    .lines()
+                    .iter()
+                    .filter(|v| v["message"] == "provider balance read failed")
+                    .count(),
+                2
+            );
+        }
+    }
+    assert_eq!(
+        capture
+            .lines()
+            .iter()
+            .filter(|v| v["message"] == "provider balance read failed")
+            .count(),
+        2
+    );
+    advance_clock(Duration::from_secs(11)).await;
+    fixture
+        .next()
+        .await
+        .reply
+        .send(balance_reply("10", true))
+        .ok()
+        .unwrap();
+    let health = harness
+        .health_where(|h| h["routes"][0]["balance"]["total_nano_units"] == 10_000_000_000u64)
+        .await;
+    assert_eq!(
+        health["routes"][0]["balance"]["last_read_error"],
+        Value::Null
+    );
+    assert_eq!(health["routes"][0]["balance"]["error_at"], Value::Null);
+    assert!(health["routes"][0]["balance"]["read_at"].is_i64());
+}
+#[tokio::test(flavor = "current_thread")]
+async fn passthrough_money_insufficient_balance_is_final_one_attempt_and_single_flight_read() {
+    let (capture, _guard) = LogCapture::install("symbiotic_gateway=info");
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |c| {
+        balance_config(c);
+        c.passthrough.routes[0]
+            .balance
+            .as_mut()
+            .unwrap()
+            .interval_seconds = 3600;
+    })
+    .await;
+    fixture
+        .next()
+        .await
+        .reply
+        .send(balance_reply("10", true))
+        .ok()
+        .unwrap();
+    harness
+        .health_where(|h| h["routes"][0]["balance"]["is_available"] == true)
+        .await;
+    advance_clock(Duration::from_secs(2)).await;
+    let a = harness.connect("/v1/chat/completions", b"{}", "").await;
+    let b = harness.connect("/v1/chat/completions", b"{}", "").await;
+    let first = fixture.next().await;
+    let second = fixture.next().await;
+    for upstream in [first, second] {
+        upstream
+            .reply
+            .send(Reply {
+                status: 402,
+                headers: vec![],
+                body: br#"{"error":{"message":"402 - iNsUfFiCiEnT bAlAnCe: top up your account"}}"#
+                    .to_vec(),
+            })
+            .ok()
+            .unwrap();
+    }
+    let balance = fixture.next().await;
+    assert!(balance.head.starts_with("GET /user/balance "));
+    for caller in [a, b] {
+        let response = decoded(&read(caller).await);
+        assert_eq!(response.0, 402);
+        assert!(
+            String::from_utf8(response.2)
+                .unwrap()
+                .contains("provider_balance_exhausted")
+        );
+    }
+    balance.reply.send(balance_reply("0", false)).ok().unwrap();
+    harness
+        .health_where(|h| h["routes"][0]["balance"]["low"] == true)
+        .await;
+    assert!(fixture.incoming.try_recv().is_err());
+    let completed: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|v| v["message"] == "request completed")
+        .collect();
+    assert_eq!(completed.len(), 2);
+    for event in completed {
+        assert_eq!(
+            (event["outcome"].as_str(), event["attempts"].as_u64()),
+            (Some("provider_balance_exhausted"), Some(1))
+        );
+    }
+    let failures: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|v| v["message"] == "upstream failure")
+        .collect();
+    assert_eq!(failures.len(), 2);
+    for failure in failures {
+        assert_eq!(failure["class"], "Final");
+        assert_eq!(failure["code"], "provider_balance_exhausted");
+    }
+}
+
+#[path = "request_record_tests.rs"]
+mod request_record_tests;
+
+fn quota_config(config: &mut GatewayConfig) {
+    let mut route = serde_json::to_value(&config.passthrough.routes[0]).unwrap();
+    route["error_classes"] = json!({
+        "exceeded_current_quota_error":"final",
+        "provider_quota_exhausted":"final",
+        "provider_risk_control":"final"
+    });
+    route["error_messages"] = json!([
+        {"contains":"usage limit","code":"provider_quota_exhausted"},
+        {"contains":"token plan has been exhausted","code":"provider_quota_exhausted"},
+        {"contains":"concurrent request limit","code":"provider_risk_control"}
+    ]);
+    config.passthrough.routes[0] = serde_json::from_value(route).unwrap();
 }
 
 #[tokio::test]
-async fn chat_completions_receipts_keep_numeric_usage_and_unknown_attempts_after_restart() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut settings = config(directory.path());
-    chat_config(&mut settings);
-    let process = open(settings.clone()).unwrap();
-    let route = &process.inner.passthrough.as_ref().unwrap().routes[0];
-    let unknown = route
-        .account
-        .reserve_passthrough(&route.config.identity())
-        .unwrap();
-    route
-        .account
-        .finish_passthrough(&unknown, &symbiotic_trace::UsageTrace::default())
-        .unwrap();
-    let settled = route
-        .account
-        .reserve_passthrough(&route.config.identity())
-        .unwrap();
-    let usage = symbiotic_trace::UsageTrace {
-        input_tokens: Some(7),
-        output_tokens: Some(3),
-        cache_hit_tokens: Some(2),
-        cache_miss_tokens: Some(5),
-        reasoning_tokens: Some(1),
-        response_id: Some("synthetic-provider-text".into()),
-        served_model: Some("synthetic-model".into()),
-        ..Default::default()
-    };
-    route.account.finish_passthrough(&settled, &usage).unwrap();
-    drop(process);
-    let reopened = open(settings).unwrap();
-    let missing = reopened
-        .inner
-        .runtime
-        .spend_receipt(&unknown)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
+async fn gateway_429_quota_type_and_message_fail_after_one_send() {
+    for (error, code) in [
         (
-            missing.state,
-            serde_json::to_value(missing.usage).unwrap(),
-            missing.output,
-            missing.recovery
+            json!({"type":"exceeded_current_quota_error","message":"Synthetic quota"}),
+            "exceeded_current_quota_error",
         ),
-        (model::SpendState::Unknown, Value::Null, None, None)
-    );
-    let measured = reopened
-        .inner
-        .runtime
-        .spend_receipt(&settled)
-        .unwrap()
+        (
+            json!({"message":"The quota of Token Plan has been exhausted"}),
+            "provider_quota_exhausted",
+        ),
+        (
+            json!({"message":"Synthetic USAGE LIMIT reached"}),
+            "provider_quota_exhausted",
+        ),
+        (
+            json!({"message":"Synthetic concurrent request limit"}),
+            "provider_risk_control",
+        ),
+        // Both entries match; the first configured entry wins.
+        (
+            json!({"code":null,"message":"usage limit and concurrent request limit"}),
+            "provider_quota_exhausted",
+        ),
+        // An explicit code takes precedence over type and message.
+        (
+            json!({"code":"provider_risk_control","type":"exceeded_current_quota_error","message":"usage limit"}),
+            "provider_risk_control",
+        ),
+        // A matching message takes precedence over a type, as Kimi's generic type requires.
+        (
+            json!({"type":"rate_limit_error","message":"usage limit"}),
+            "provider_quota_exhausted",
+        ),
+    ] {
+        let (capture, _subscriber) = LogCapture::install("info");
+        let mut fixture = Fixture::start().await;
+        let harness = Harness::start(&fixture, quota_config).await;
+        let call = harness.call().await;
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply {
+                status: 429,
+                headers: vec![],
+                body: serde_json::to_vec(&json!({"error":error})).unwrap(),
+            })
+            .ok()
+            .unwrap();
+        let (status, _, body) = decoded(&call.await.unwrap());
+        assert_eq!(
+            (status, body),
+            (429, br#"{"error":{"code":"upstream_status"}}"#.to_vec())
+        );
+        assert!(fixture.incoming.try_recv().is_err());
+        let failures: Vec<_> = capture
+            .lines()
+            .into_iter()
+            .filter(|line| line["message"] == "upstream failure")
+            .map(|line| json!([line["code"], line["class"], line["action"], line["attempt"]]))
+            .collect();
+        assert_eq!(failures, vec![json!([code, "Final", "fail", 1])]);
+        assert!(harness.account().cooldown_until().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn gateway_429_stream_messages_use_route_codes_and_preserve_provider_events() {
+    for terminal in ["error", "response.failed", "response.incomplete"] {
+        let (capture, _subscriber) = LogCapture::install("info");
+        let mut fixture = Fixture::start().await;
+        let harness = Harness::start(&fixture, quota_config).await;
+        let call = harness.call().await;
+        let error = json!({"message":"Token Plan has been exhausted"});
+        let value = if terminal == "error" {
+            json!({"type":terminal,"error":error})
+        } else {
+            json!({"type":terminal,"response":{"error":error}})
+        };
+        let wire = format!("data: {value}\n\n").into_bytes();
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: wire.clone(),
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(decoded(&call.await.unwrap()).2, wire);
+        let failures: Vec<_> = capture
+            .lines()
+            .into_iter()
+            .filter(|line| line["message"] == "upstream failure")
+            .map(|line| json!([line["code"], line["class"], line["action"], line["attempt"]]))
+            .collect();
+        assert_eq!(
+            failures,
+            vec![json!(["provider_quota_exhausted", "Final", "fail", 1])]
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_429_burst_retries_after_two_seconds_then_succeeds() {
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |_| {}).await;
+    let caller = harness
+        .connect(
+            "/v1/responses",
+            b"{}",
+            "x-symbiotic-request-id: synthetic-burst\r\n",
+        )
+        .await;
+    let sent = Instant::now();
+    fixture
+        .next()
+        .await
+        .reply
+        .send(Reply::rate(2))
+        .ok()
         .unwrap();
-    let mut expected = usage;
-    expected.response_id = None;
-    expected.served_model = None;
-    assert_eq!(measured.state, model::SpendState::Settled);
+    harness
+        .health_where(|h| {
+            h["routes"][0]["retried_events"]["429"] == 1
+                && h["routes"][0]["waiting"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["reason"] == "cooldown")
+        })
+        .await;
+    advance_clock(Duration::from_secs(1)).await;
+    assert!(fixture.incoming.try_recv().is_err());
+    advance_clock(Duration::from_secs(1)).await;
+    fixture.next().await.reply.send(Reply::json()).ok().unwrap();
+    assert!(sent.elapsed() >= Duration::from_secs(2));
+    assert_eq!(decoded(&read(caller).await).2, Reply::json().body);
+}
+
+#[tokio::test]
+async fn gateway_429_throttle_stops_after_ten_total_attempts() {
+    let (capture, _subscriber) = LogCapture::install("info");
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |_| {}).await;
+    // Do not start the caller read timeout until all simulated waits have elapsed.
+    let caller = harness
+        .connect(
+            "/v1/responses",
+            b"{}",
+            "x-symbiotic-request-id: synthetic-ten\r\n",
+        )
+        .await;
+    for attempt in 1..=10 {
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply::rate(1))
+            .ok()
+            .unwrap();
+        if attempt < 10 {
+            harness
+                .health_where(|h| {
+                    h["routes"][0]["retried_events"]["429"] == attempt
+                        && h["routes"][0]["waiting"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|w| w["reason"] == "cooldown")
+                })
+                .await;
+            advance_clock(Duration::from_secs(1)).await;
+        }
+    }
+    let (status, _, body) = decoded(&read(caller).await);
     assert_eq!(
-        serde_json::to_value(measured.usage).unwrap(),
-        serde_json::to_value(Some(expected)).unwrap()
+        (status, body),
+        (429, br#"{"error":{"code":"upstream_status"}}"#.to_vec())
     );
-    assert_eq!((measured.output, measured.recovery), (None, None));
+    let decisions: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|l| l["message"] == "upstream failure")
+        .map(|l| json!([l["code"], l["action"], l["attempt"]]))
+        .collect();
+    let expected: Vec<_> = (1..=10)
+        .map(|n| json!(["429", if n == 10 { "fail" } else { "retry_same" }, n]))
+        .collect();
+    assert_eq!(decisions, expected);
+    assert!(fixture.incoming.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn gateway_429_explicit_unlimited_throttle_override_retries_past_ten() {
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |c| {
+        c.passthrough.routes[0].retry_policy.insert(
+            ErrorClass::Throttle,
+            RetryRule {
+                action: RetryAction::RetrySame,
+                max_attempts: None,
+                backoff: Default::default(),
+            },
+        );
+    })
+    .await;
+    let caller = harness.connect("/v1/responses", b"{}", "").await;
+    for attempt in 1..=12 {
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply::rate(1))
+            .ok()
+            .unwrap();
+        harness
+            .health_where(|h| h["routes"][0]["retried_events"]["429"] == attempt)
+            .await;
+        advance_clock(Duration::from_secs(1)).await;
+    }
+    fixture.next().await.reply.send(Reply::json()).ok().unwrap();
+    let (status, _, body) = decoded(&read(caller).await);
+    assert_eq!((status, body), (200, Reply::json().body));
+}
+
+#[tokio::test]
+async fn gateway_429_message_rules_validate_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path());
+    quota_config(&mut settings);
+    assert!(settings.validate_routes().is_ok());
+    let route = serde_json::to_value(&settings.passthrough.routes[0]).unwrap();
+    let mut boundary = route.clone();
+    boundary["error_messages"] = json!(vec![
+        json!({"contains":"é".repeat(128),"code":"x".repeat(128)});
+        32
+    ]);
+    settings.passthrough.routes[0] = serde_json::from_value(boundary).unwrap();
+    assert!(settings.validate_routes().is_ok());
+    for entries in [
+        json!([{"contains":"","code":"quota"}]),
+        json!(vec![json!({"contains":"quota","code":"quota"}); 33]),
+        json!([{"contains":"x".repeat(257),"code":"quota"}]),
+        json!([{"contains":"quota","code":"x".repeat(129)}]),
+        json!([{"contains":"quota","code":"bad\ncode"}]),
+        json!([{"contains":"quota","code":""}]),
+    ] {
+        let mut invalid = route.clone();
+        invalid["error_messages"] = entries;
+        settings.passthrough.routes[0] = serde_json::from_value(invalid).unwrap();
+        assert!(matches!(
+            settings.validate_routes(),
+            Err(GatewayError::InvalidRequest)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn gateway_429_adaptive_concurrency_halves_held_accounts_and_recovers_to_ceiling() {
+    let (capture, _subscriber) = LogCapture::install("info");
+    let mut fixture = Fixture::start().await;
+    fixture.idle_timeout = Some(Duration::from_secs(30));
+    let harness = Harness::start(&fixture, |config| {
+        let route = &mut config.passthrough.routes[0];
+        route.max_in_flight = 4;
+        route.retry_policy.insert(
+            ErrorClass::Throttle,
+            RetryRule {
+                action: RetryAction::Fail,
+                max_attempts: None,
+                backoff: Default::default(),
+            },
+        );
+        let mut shared = route.clone();
+        shared.name = "shared".into();
+        shared.path = "/v1/shared".into();
+        config.passthrough.routes.push(shared);
+    })
+    .await;
+    let mut held = std::collections::VecDeque::new();
+    for _ in 0..4 {
+        let caller = harness.connect("/v1/responses", b"{}", "").await;
+        held.push_back((caller, fixture.next().await));
+    }
+    // All four permits are held. Each failure applies to the account immediately.
+    for _ in 0..3 {
+        let (caller, upstream) = held.pop_front().unwrap();
+        upstream.reply.send(Reply::rate(0)).ok().unwrap();
+        assert_eq!(decoded(&read(caller).await).0, 429);
+    }
+    // A sibling route on this account must wait while one original holder remains.
+    let blocked = harness
+        .connect(
+            "/v1/shared",
+            b"{}",
+            "x-symbiotic-request-id: synthetic-adaptive\r\n",
+        )
+        .await;
+    harness
+        .health_where(|h| {
+            h["routes"][1]["waiting"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["request_id"] == "synthetic-adaptive" && w["reason"] == "slot")
+        })
+        .await;
+    assert!(fixture.incoming.try_recv().is_err());
+    let (caller, upstream) = held.pop_front().unwrap();
+    upstream.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(caller).await).0, 200);
+    fixture.next().await.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(blocked).await).0, 200);
+    // The original holder and sibling completion count as the first two successes.
+    for _ in 2..10 {
+        let call = harness.call().await;
+        fixture.next().await.reply.send(Reply::json()).ok().unwrap();
+        assert_eq!(decoded(&call.await.unwrap()).0, 200);
+    }
+    for limit in 2..=4 {
+        for _ in 0..limit {
+            let caller = harness.connect("/v1/responses", b"{}", "").await;
+            held.push_back((caller, fixture.next().await));
+        }
+        let blocked = harness
+            .connect(
+                "/v1/shared",
+                b"{}",
+                "x-symbiotic-request-id: synthetic-adaptive\r\n",
+            )
+            .await;
+        harness
+            .health_where(|h| {
+                h["routes"][1]["waiting"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["request_id"] == "synthetic-adaptive" && w["reason"] == "slot")
+            })
+            .await;
+        assert!(fixture.incoming.try_recv().is_err());
+        // Returning a permit admits a waiter without waiting for all holders to finish.
+        let (caller, upstream) = held.pop_front().unwrap();
+        upstream.reply.send(Reply::json()).ok().unwrap();
+        assert_eq!(decoded(&read(caller).await).0, 200);
+        fixture.next().await.reply.send(Reply::json()).ok().unwrap();
+        assert_eq!(decoded(&read(blocked).await).0, 200);
+        while let Some((caller, upstream)) = held.pop_front() {
+            upstream.reply.send(Reply::json()).ok().unwrap();
+            assert_eq!(decoded(&read(caller).await).0, 200);
+        }
+        for _ in (limit + 1)..10 {
+            let call = harness.call().await;
+            fixture.next().await.reply.send(Reply::json()).ok().unwrap();
+            assert_eq!(decoded(&call.await.unwrap()).0, 200);
+        }
+    }
+    let changes: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["message"] == "account concurrency changed")
+        .map(|line| json!([line["route"], line["account"], line["effective_limit"]]))
+        .collect();
+    assert_eq!(
+        changes,
+        [2, 1, 2, 3, 4].map(|n| json!(["responses", "account", n]))
+    );
+}
+
+#[tokio::test]
+async fn gateway_429_recovery_requires_ten_successes_after_latest_throttle() {
+    let (capture, _subscriber) = LogCapture::install("info");
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |config| {
+        config.passthrough.routes[0].max_in_flight = 4;
+        config.passthrough.routes[0].retry_policy.insert(
+            ErrorClass::Throttle,
+            RetryRule {
+                action: RetryAction::Fail,
+                max_attempts: None,
+                backoff: Default::default(),
+            },
+        );
+    })
+    .await;
+    for successes_before_next_throttle in [9, 10] {
+        let call = harness.call().await;
+        fixture
+            .next()
+            .await
+            .reply
+            .send(Reply::rate(0))
+            .ok()
+            .unwrap();
+        assert_eq!(decoded(&call.await.unwrap()).0, 429);
+        for successes in 1..=successes_before_next_throttle {
+            let call = harness.call().await;
+            fixture.next().await.reply.send(Reply::json()).ok().unwrap();
+            assert_eq!(decoded(&call.await.unwrap()).0, 200);
+            let changes: Vec<_> = capture
+                .lines()
+                .into_iter()
+                .filter(|line| line["message"] == "account concurrency changed")
+                .map(|line| line["effective_limit"].clone())
+                .collect();
+            let expected = if successes_before_next_throttle == 9 {
+                vec![json!(2)]
+            } else if successes < 10 {
+                vec![json!(2), json!(1)]
+            } else {
+                vec![json!(2), json!(1), json!(2)]
+            };
+            assert_eq!(changes, expected);
+        }
+    }
+}
+
+async fn waiting_ids(harness: &Harness, ids: &[&str]) {
+    harness
+        .health_where(|h| {
+            let waiting = h["routes"][0]["waiting"].as_array().unwrap();
+            ids.iter()
+                .all(|id| waiting.iter().any(|w| w["request_id"] == *id))
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn gateway_429_adaptive_waiters_reach_the_provider_in_arrival_order() {
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |_| {}).await;
+    let call = |name: &'static str| {
+        let harness = &harness;
+        async move {
+            harness
+                .connect(
+                    "/v1/responses",
+                    format!("{{\"n\":\"{name}\"}}").as_bytes(),
+                    &format!("x-symbiotic-request-id: synthetic-{name}\r\n"),
+                )
+                .await
+        }
+    };
+    // Two requests hold the two permits of `max_in_flight` 2.
+    let a = call("a").await;
+    let a_sent = fixture.next().await;
+    let b = call("b").await;
+    let b_sent = fixture.next().await;
+    // A throttle halves the limit to 1 while both permits are held.
+    a_sent.reply.send(Reply::rate(1)).ok().unwrap();
+    harness
+        .health_where(|h| h["routes"][0]["retried_events"]["429"] == 1)
+        .await;
+    let mut queued = Vec::new();
+    for name in ["c", "d", "e"] {
+        queued.push((name, call(name).await));
+        waiting_ids(&harness, &[&format!("synthetic-{name}")]).await;
+    }
+    // B's returned permit pays off the decrease, so nothing is freed yet.
+    b_sent.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(b).await).0, 200);
+    advance_clock(Duration::from_secs(1)).await;
+    let retry = fixture.next().await;
+    assert_eq!(retry.body, br#"{"n":"a"}"#);
+    retry.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(a).await).0, 200);
+    for (name, caller) in queued {
+        let sent = fixture.next().await;
+        assert_eq!(sent.body, format!("{{\"n\":\"{name}\"}}").as_bytes());
+        // One permit remains, so the next waiter has not been sent yet.
+        assert!(fixture.incoming.try_recv().is_err());
+        sent.reply.send(Reply::json()).ok().unwrap();
+        assert_eq!(decoded(&read(caller).await).0, 200);
+    }
+}
+
+async fn queued_session_waits_while_new_session_retries(paced: bool) {
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |config| {
+        let route = &mut config.passthrough.routes[0];
+        route.max_in_flight = 1;
+        route.new_session = Some(NewSessionConfig {
+            session_headers: vec!["session-id".into()],
+        });
+        if paced {
+            route.requests_per_minute = Some(1);
+        }
+    })
+    .await;
+    let a = harness
+        .connect(
+            "/v1/responses",
+            b"{}",
+            "session-id: a\r\nx-symbiotic-request-id: synthetic-a\r\n",
+        )
+        .await;
+    let a_sent = fixture.next().await;
+    // B queues for the account while A, a session not yet admitted, is in flight.
+    let b = harness
+        .connect(
+            "/v1/responses",
+            b"{}",
+            "session-id: b\r\nx-symbiotic-request-id: synthetic-b\r\n",
+        )
+        .await;
+    waiting_ids(&harness, &["synthetic-b"]).await;
+    // A server failure retries on the same route after its cooldown.
+    a_sent.reply.send(Reply::status(503)).ok().unwrap();
+    harness
+        .health_where(|h| h["routes"][0]["retried_events"]["503"] == 1)
+        .await;
+    advance_clock(Duration::from_secs(2)).await;
+    if paced {
+        // The one-per-minute allowance is spent, so A's resend waits for pacing while
+        // B stays queued; neither reaches the provider until the allowance refills.
+        harness
+            .health_where(|h| {
+                h["routes"][0]["waiting"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["request_id"] == "synthetic-a" && w["reason"] == "slot")
+            })
+            .await;
+        waiting_ids(&harness, &["synthetic-b"]).await;
+        assert!(fixture.incoming.try_recv().is_err());
+        advance_clock(Duration::from_secs(61)).await;
+    }
+    let retry = fixture.next().await;
+    assert!(retry.head.contains("session-id: a\r\n"));
+    retry.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(a).await).0, 200);
+    if paced {
+        advance_clock(Duration::from_secs(61)).await;
+    }
+    let next = fixture.next().await;
+    assert!(next.head.contains("session-id: b\r\n"));
+    next.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(b).await).0, 200);
+}
+
+#[tokio::test]
+async fn gateway_429_new_session_retry_keeps_its_permits_while_others_queue() {
+    queued_session_waits_while_new_session_retries(false).await;
+}
+
+#[tokio::test]
+async fn gateway_429_new_session_paced_retry_keeps_its_permits_while_others_queue() {
+    queued_session_waits_while_new_session_retries(true).await;
+}
+
+#[tokio::test]
+async fn gateway_429_new_session_hold_keeps_established_sessions_moving() {
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |config| {
+        config.passthrough.routes[0].new_session = Some(NewSessionConfig {
+            session_headers: vec!["session-id".into()],
+        });
+    })
+    .await;
+    // Admit one session, so later requests in it are established.
+    let known = harness
+        .connect("/v1/responses", b"{}", "session-id: known\r\n")
+        .await;
+    fixture.next().await.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(known).await).2, Reply::json().body);
+    // A new session's throttle halves the limit of 2 to 1 and starts a new-session hold.
+    let first = harness
+        .connect(
+            "/v1/responses",
+            b"{}",
+            "session-id: first\r\nx-symbiotic-request-id: synthetic-first\r\n",
+        )
+        .await;
+    fixture
+        .next()
+        .await
+        .reply
+        .send(Reply::rate(1))
+        .ok()
+        .unwrap();
+    harness
+        .health_where(|h| {
+            h["routes"][0]["waiting"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["request_id"] == "synthetic-first" && w["reason"] == "new_session")
+        })
+        .await;
+    // The held request owns no adaptive permit, so the established session still sends.
+    let established = harness
+        .connect("/v1/responses", b"{}", "session-id: known\r\n")
+        .await;
+    let sent = fixture.next().await;
+    assert!(sent.head.contains("session-id: known\r\n"));
+    sent.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(established).await).2, Reply::json().body);
+    advance_clock(Duration::from_secs(1)).await;
+    let retry = fixture.next().await;
+    assert!(retry.head.contains("session-id: first\r\n"));
+    retry.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(first).await).2, Reply::json().body);
+}
+
+async fn forwarder_answer(provider: &mut Fixture, caller: UnixStream) {
+    provider
+        .next()
+        .await
+        .reply
+        .send(Reply::json())
+        .ok()
+        .unwrap();
+    let (status, _, body) = decoded(&read(caller).await);
+    assert_eq!((status, body), (200, Reply::json().body));
+}
+fn forwarder_config(config: &mut GatewayConfig) {
+    config.io_timeout_seconds = 10;
+    let dir = config.state_dir.parent().unwrap().join("forwarder");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o2750)).unwrap();
+    let mut value = serde_json::to_value(&*config).unwrap();
+    value["passthrough"]["forwarder"] =
+        json!({"socket_path":dir.join("pass.sock"),"peer_uid":current_uid(),"tenant":"forwarded"});
+    let mut route = value["passthrough"]["routes"][0].clone();
+    route["name"] = json!("forwarded");
+    route["tenant"] = json!("forwarded");
+    route["path"] = json!("/forwarded");
+    value["passthrough"]["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(route);
+    *config = serde_json::from_value(value).unwrap();
+}
+async fn forwarder_connect(
+    harness: &Harness,
+    line: &[u8],
+    path: Option<&str>,
+    extra: &str,
+) -> UnixStream {
+    let path_socket = harness._dir.path().join("forwarder/pass.sock");
+    let mut caller = UnixStream::connect(path_socket).await.unwrap();
+    let mut bytes = line.to_vec();
+    if let Some(path) = path {
+        bytes.extend_from_slice(
+            format!("POST {path} HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n{extra}\r\n{{}}")
+                .as_bytes(),
+        );
+    }
+    caller.write_all(&bytes).await.unwrap();
+    caller
+}
+async fn closed_without_answer(mut caller: UnixStream) {
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(3), caller.read_to_end(&mut bytes))
+        .await
+        .unwrap();
+    assert!(result.is_ok() || result.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset);
+    assert_eq!(bytes, b"");
+}
+
+#[tokio::test]
+async fn forwarder_socket_serves_the_configured_peer_and_drops_any_other_before_a_read() {
+    use std::os::unix::fs::MetadataExt;
+    for allowed in [true, false] {
+        let mut provider = Fixture::start().await;
+        let harness = Harness::start(&provider, |c| {
+            forwarder_config(c);
+            let mut value = serde_json::to_value(&*c).unwrap();
+            let uid = current_uid().wrapping_add(u32::from(!allowed));
+            value["passthrough"]["forwarder"]["peer_uid"] = json!(uid);
+            *c = serde_json::from_value(value).unwrap();
+        })
+        .await;
+        let dir = harness._dir.path().join("forwarder");
+        let socket = fs::metadata(dir.join("pass.sock")).unwrap();
+        assert_eq!(
+            (socket.permissions().mode() & 0o777, socket.gid()),
+            (0o660, fs::metadata(dir).unwrap().gid())
+        );
+        if allowed {
+            // Maximum identity length, sent together with HTTP, proves no read-ahead.
+            let caller = forwarder_connect(
+                &harness,
+                format!("run {}\n", "r".repeat(64)).as_bytes(),
+                Some("/forwarded"),
+                "",
+            )
+            .await;
+            forwarder_answer(&mut provider, caller).await;
+        } else {
+            closed_without_answer(forwarder_connect(&harness, b"", None, "").await).await;
+            assert!(request_records(&harness).await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_socket_still_refuses_a_foreign_peer_when_a_forwarder_is_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path());
+    forwarder_config(&mut settings);
+    let process = open(settings).unwrap();
+    let listener = bind(&process).unwrap();
+    let path = process.config().passthrough.socket_path.clone();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let task = tokio::spawn(serve_until(
+        process,
+        listener,
+        std::future::pending(),
+        current_uid().wrapping_add(1),
+    ));
+    closed_without_answer(UnixStream::connect(path).await.unwrap()).await;
+    task.abort();
+    let _ = task.await;
+}
+
+async fn rejected_forwarder_line(line: &[u8]) {
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, |c| {
+        forwarder_config(c);
+        c.passthrough.max_connections = 1;
+        c.io_timeout_seconds = if line.is_empty() { 1 } else { 10 };
+    })
+    .await;
+    closed_without_answer(forwarder_connect(&harness, line, None, "").await).await;
+    assert!(request_records(&harness).await.is_empty());
+    // The owner listener must share the released slot, too.
+    let caller = harness.connect("/v1/responses", b"{}", "").await;
+    forwarder_answer(&mut provider, caller).await;
+    let caller = forwarder_connect(&harness, b"run r\n", Some("/forwarded"), "").await;
+    forwarder_answer(&mut provider, caller).await;
+}
+#[tokio::test]
+async fn forwarder_connection_that_sends_nothing_is_closed_without_answer_slot_or_record() {
+    rejected_forwarder_line(b"").await;
+}
+#[tokio::test]
+async fn forwarder_connection_with_an_overlong_first_line_is_closed_without_answer_slot_or_record()
+{
+    rejected_forwarder_line(format!("run {}", "a".repeat(66)).as_bytes()).await;
+    // One character over the limit, with its newline inside the 70 bytes.
+    rejected_forwarder_line(format!("run {}\n", "a".repeat(65)).as_bytes()).await;
+}
+#[tokio::test]
+async fn forwarder_connection_with_a_malformed_first_line_is_closed_without_answer_slot_or_record()
+{
+    for line in [
+        b"other r\n".as_slice(),
+        b"run \n",
+        b"run a/b\n",
+        b"run r\r\n",
+    ] {
+        rejected_forwarder_line(line).await;
+    }
+}
+
+#[tokio::test]
+async fn forwarder_record_job_id_is_the_run_identity_despite_a_caller_request_id() {
+    let (capture, _guard) = LogCapture::install("info");
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, forwarder_config).await;
+    for header in [
+        "caller-1".to_owned(),
+        "".into(),
+        KEY.into(),
+        "x".repeat(100),
+    ] {
+        let caller = forwarder_connect(
+            &harness,
+            b"run a-b.c-1\n",
+            Some("/forwarded"),
+            &format!("x-symbiotic-request-id: {header}\r\n"),
+        )
+        .await;
+        let upstream = provider.next().await;
+        assert!(!upstream.head.contains("x-symbiotic-request-id"));
+        upstream.reply.send(Reply::json()).ok().unwrap();
+        assert_eq!(decoded(&read(caller).await).2, Reply::json().body);
+    }
+    let records = request_records(&harness).await;
+    assert_eq!(records.len(), 4);
+    for record in &records {
+        assert_eq!(record["job_id"], "a-b.c-1");
+        let suffix = record["request_id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("a-b.c-1-")
+            .unwrap();
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(
+            capture
+                .lines()
+                .iter()
+                .any(|line| line["spans"][0]["request_id"] == record["request_id"])
+        );
+    }
+}
+#[tokio::test]
+async fn forwarder_record_of_a_retried_attempt_keeps_the_run_identity_as_job_id() {
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, forwarder_config).await;
+    let caller = forwarder_connect(
+        &harness,
+        b"run a-b.c-1\n",
+        Some("/forwarded"),
+        "x-symbiotic-request-id: caller-1\r\n",
+    )
+    .await;
+    let first = provider.next().await;
+    first.reply.send(Reply::rate(0)).ok().unwrap();
+    forwarder_answer(&mut provider, caller).await;
+    let records = request_records(&harness).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[1]["request_id"],
+        format!("{}.2", records[0]["request_id"].as_str().unwrap())
+    );
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r["job_id"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("a-b.c-1"); 2]
+    );
+}
+#[tokio::test]
+async fn forwarder_record_names_a_route_of_the_forwarder_tenant() {
+    let mut provider = Fixture::start().await;
+    let mut harness = Harness::start(&provider, |c| {
+        forwarder_config(c);
+        c.passthrough.routes[1].path = "/v1/responses".into();
+    })
+    .await;
+    for forwarded in [true, false] {
+        let caller = if forwarded {
+            forwarder_connect(&harness, b"run r\n", Some("/v1/responses"), "").await
+        } else {
+            harness.connect("/v1/responses", b"{}", "").await
+        };
+        forwarder_answer(&mut provider, caller).await;
+    }
+    let records = request_records(&harness).await;
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| json!([r["route"], r["account"]]))
+            .collect::<Vec<_>>(),
+        vec![
+            json!(["forwarded", "forwarded/account"]),
+            json!(["responses", "tenant/account"])
+        ]
+    );
+    assert!(records.iter().all(|r| r.get("tenant").is_none()));
+    harness.stop.take().unwrap().send(()).unwrap();
+    (&mut harness.task).await.unwrap().unwrap();
+    for path in [
+        harness.path().to_owned(),
+        harness._dir.path().join("forwarder/pass.sock"),
+    ] {
+        assert!(UnixStream::connect(path).await.is_err());
+    }
+}
+#[tokio::test]
+async fn each_socket_answers_404_for_a_route_of_the_other_set() {
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, forwarder_config).await;
+    for caller in [
+        harness.connect("/forwarded", b"{}", "").await,
+        forwarder_connect(&harness, b"run r\n", Some("/v1/responses"), "").await,
+    ] {
+        let (status, _, body) = decoded(&read(caller).await);
+        assert_eq!(
+            (status, body),
+            (404, br#"{"error":{"code":"route_not_found"}}"#.to_vec())
+        );
+    }
+    assert!(provider.incoming.try_recv().is_err());
+    assert!(request_records(&harness).await.is_empty());
+}
+#[tokio::test]
+async fn forwarder_directory_open_to_others_or_group_writable_stops_the_start() {
+    for mode in [0o755, 0o770, 0o700, 0o1750] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = config(dir.path());
+        forwarder_config(&mut settings);
+        fs::set_permissions(
+            dir.path().join("forwarder"),
+            fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+        let process = open(settings).unwrap();
+        let listener = bind(&process).unwrap();
+        assert_eq!(
+            serve_until(process, listener, std::future::pending(), current_uid()).await,
+            Err(GatewayError::StateUnavailable)
+        );
+    }
+}
+#[test]
+fn forwarder_block_with_a_missing_field_a_shared_directory_or_no_route_is_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path());
+    forwarder_config(&mut settings);
+    assert_eq!(settings.validate_routes(), Ok(()));
+    let mut crossing = settings.clone();
+    crossing.passthrough.routes[0].fallback_routes = vec!["forwarded".into()];
+    assert_eq!(
+        crossing.validate_routes(),
+        Err(GatewayError::InvalidRequest)
+    );
+    let valid = serde_json::to_value(&settings).unwrap();
+    for field in ["socket_path", "peer_uid", "tenant"] {
+        let mut value = valid.clone();
+        value["passthrough"]["forwarder"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(serde_json::from_value::<GatewayConfig>(value).is_err());
+    }
+    for replacement in [
+        json!({"tenant":" "}),
+        json!({"tenant":"missing"}),
+        json!({"socket_path":"relative.sock"}),
+        json!({"socket_path":dir.path().join("other.sock")}),
+    ] {
+        let mut value = valid.clone();
+        value["passthrough"]["forwarder"]
+            .as_object_mut()
+            .unwrap()
+            .extend(replacement.as_object().unwrap().clone());
+        assert_eq!(
+            serde_json::from_value::<GatewayConfig>(value)
+                .unwrap()
+                .validate_routes(),
+            Err(GatewayError::InvalidRequest)
+        );
+    }
+    for pointer in [
+        "/core_socket_path",
+        "/state_dir",
+        "/passthrough/health_path",
+        "/passthrough/routes/0/secret/path",
+    ] {
+        let mut value = valid.clone();
+        *value.pointer_mut(pointer).unwrap() =
+            valid["passthrough"]["forwarder"]["socket_path"].clone();
+        assert_eq!(
+            serde_json::from_value::<GatewayConfig>(value)
+                .unwrap()
+                .validate_routes(),
+            Err(GatewayError::InvalidRequest)
+        );
+    }
+    let mut value = valid;
+    value["passthrough"]["forwarder"]["unknown"] = json!(true);
+    assert!(serde_json::from_value::<GatewayConfig>(value).is_err());
+}
+#[tokio::test]
+async fn configuration_without_a_forwarder_block_serializes_and_behaves_as_before() {
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, |_| {}).await;
+    let value = serde_json::to_value(harness.process.config()).unwrap();
+    assert!(value["passthrough"].get("forwarder").is_none());
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<GatewayConfig>(value.clone()).unwrap())
+            .unwrap(),
+        value
+    );
+    let caller = harness
+        .connect("/v1/responses", b"{}", "x-symbiotic-request-id: job-1\r\n")
+        .await;
+    forwarder_answer(&mut provider, caller).await;
+    let records = request_records(&harness).await;
+    assert_eq!(
+        (&records[0]["request_id"], &records[0]["job_id"]),
+        (&json!("job-1"), &json!("job"))
+    );
 }

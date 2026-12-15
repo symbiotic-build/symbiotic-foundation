@@ -5,6 +5,10 @@ issue: 156
 
 # 156 — Login accounts and agent passthrough
 
+The passthrough implementation now lives in `symbiotic-gateway` (issue #203).
+Its [README](../../crates/symbiotic-gateway/README.md) defines the separate
+configuration and command line. The shared-process design below records the original design.
+
 This record designs two additions to the credential process for
 [#156](https://github.com/symbiotic-build/symbiotic-foundation/issues/156):
 
@@ -439,6 +443,7 @@ backslash; no duplicate headers; no `Transfer-Encoding` or `Expect`; a
 `Content-Length` within `max_request_bytes` on POST. GET may omit Content-Length
 for an empty body. The caller's `Authorization`,
 cookies, `Host` and forwarding headers are never copied.
+An optional [forwarder socket](215-forwarder-socket.md) adds a separate peer user, tenant route set and trusted run identity.
 
 **Admission.** Each passthrough route registers its account with the runtime exactly
 like a typed route. Typed and passthrough routes on the same `(tenant, account)` or
@@ -642,6 +647,14 @@ without a usable `Retry-After` uses the account's existing retry backoff
 reset hints. The cooldown only moves forward, as today.
 
 Responses POST performs no response-body credential matching (operator decision 2026-10-26; the token is added outside the sandbox and never reaches the model).
+Provider failure events (`error`, `response.failed`, `response.incomplete`) are an
+exception: they are credential-scrubbed before reaching the caller.
+A non-terminal `error` waits for the terminal failure event or stream end within
+the existing limits.
+A fail decision forwards these events as a 200 SSE stream, even before output.
+The `upstream failure` warning includes `provider_message`, the provider's scrubbed
+error message from the failure event or HTTP error body.
+The field is omitted when no message is present.
 
 Responses item events wait until the done event, then leave in arrival order.
 `max_held_event_bytes` bounds the events retained for one unfinished item.
@@ -694,10 +707,11 @@ A Chat Completions POST reserves one attempt in the runtime's existing spend led
 immediately before each send. A successful terminal response settles only reported
 numeric usage. The final SSE `usage` object maps `prompt_tokens`, `completion_tokens`,
 `prompt_tokens_details.cached_tokens` and `completion_tokens_details.reasoning_tokens`
-to the existing usage fields. Non-streaming JSON uses the same mapping. Missing usage,
-provider errors, disconnects and cancellation retain `Unknown`. Provider text and answer
-bytes are never stored. Each send has an independent generated invocation, so an unknown
-attempt does not prevent the next send. Settlement precedes the final HTTP chunk;
+to the existing usage fields. Non-streaming JSON uses the same mapping.
+Failed sends, incomplete bodies, transport failures, cancellation and missing
+successful usage retain `Unknown` because provider work may have been charged.
+Provider text and answer bytes are never stored. Each send has an independent
+generated invocation, so an unknown attempt does not prevent the next send. Settlement precedes the final HTTP chunk;
 a ledger failure leaves the response visibly incomplete. No new table, index or queue
 is added.
 
@@ -713,8 +727,12 @@ Verification: `chat_completions_and_get_model_listing_routes_validate_without_io
 `chat_completions_scrubs_credentials_split_across_provider_chunks`,
 `chat_completions_failure_after_first_byte_is_visible_even_with_retry_override`,
 `chat_completions_disconnect_before_first_byte_retries_original_request` and
-`chat_completions_get_model_listing_relays_json_with_scrubbing` and
-`chat_completions_receipts_keep_numeric_usage_and_unknown_attempts_after_restart`.
+`chat_completions_get_model_listing_relays_json_with_scrubbing`.
+
+The receipt-restart check `chat_completions_receipts_keep_numeric_usage_and_unknown_attempts_after_restart`
+was superseded by the removal of USD accounting in [#203](https://github.com/symbiotic-build/symbiotic-foundation/issues/203).
+The current restart check is
+`request_records_core_outage_survives_restart_and_drains_in_order`.
 
 ### Continue and join
 
@@ -902,7 +920,7 @@ Removed while designing:
 ## Acceptance tests
 
 All use loopback provider fixtures with synthetic tokens, in
-`crates/symbiotic-credential-process/tests/passthrough.rs` and `login.rs`.
+`crates/symbiotic-gateway/tests/passthrough.rs` and `login.rs`.
 
 - **Renewal:** ten concurrent requests on a token expiring in 60 s cause one token
   exchange; all ten carry the new token.
