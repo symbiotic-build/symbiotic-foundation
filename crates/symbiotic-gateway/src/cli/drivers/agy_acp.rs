@@ -1,9 +1,10 @@
 //! `agy acp --stdio` driver.
 
 use super::{
-    DriverContext, DriverOutcome, accumulate_usage, apply_isolated_env, drain_stderr,
-    prepare_empty_cwd, prompt_with_optional_schema, try_extract_structured_output, wait_cancelled,
+    DriverContext, DriverOutcome, LatestUsage, accumulate_cli_usage, accumulate_usage,
+    apply_isolated_env, drain_stderr, prepare_empty_cwd, record_latest_usage, wait_cancelled,
 };
+use crate::records::CliUsage;
 use serde_json::{Value, json};
 use std::{
     path::{Component, Path, PathBuf},
@@ -26,45 +27,34 @@ const APP_DATA_DIR_NAME: &str = "antigravity-cli";
 pub fn evaluate_permission(tool_name: &str, args: &Value, app_data_dir: &Path) -> bool {
     match tool_name {
         "call_mcp_tool" => args.get("ServerName").and_then(Value::as_str) == Some("worker"),
-        "read_file" => {
-            let Some(raw_path) = args.get("Path").and_then(Value::as_str) else {
-                return false;
-            };
-            let path = Path::new(raw_path);
-            if !path.is_absolute() {
-                return false;
-            }
-            if path.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::CurDir | Component::Prefix(_)
-                )
-            }) {
-                return false;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                return false;
-            }
-            let allowed_root = app_data_dir.join("mcp").join("worker");
-            let allowed_root = std::fs::canonicalize(&allowed_root).unwrap_or(allowed_root);
-            let candidate = if let Some(parent) = path.parent() {
-                if let (Ok(canon_parent), Some(file_name)) =
-                    (std::fs::canonicalize(parent), path.file_name())
-                {
-                    canon_parent.join(file_name)
-                } else {
-                    path.to_path_buf()
-                }
-            } else {
-                return false;
-            };
-            let Ok(rel) = candidate.strip_prefix(&allowed_root) else {
-                return false;
-            };
-            rel.components().count() == 1
-        }
+        "read_file" => read_permission_root_check(args, app_data_dir).is_some(),
         _ => false,
     }
+}
+
+fn read_permission_root_check(args: &Value, app_data_dir: &Path) -> Option<()> {
+    let raw_path = args.get("Path").and_then(Value::as_str)?;
+    let path = Path::new(raw_path);
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+            )
+        })
+        || path.extension().and_then(|e| e.to_str()) != Some("json")
+    {
+        return None;
+    }
+    let allowed_root = std::fs::canonicalize(app_data_dir.join("mcp").join("worker")).ok()?;
+    let canon_target = std::fs::canonicalize(path).ok()?;
+    if !canon_target.is_file() {
+        return None;
+    }
+    let rel = canon_target.strip_prefix(&allowed_root).ok()?;
+    (rel.components().count() == 1
+        && canon_target.extension().and_then(|e| e.to_str()) == Some("json"))
+    .then_some(())
 }
 
 pub(crate) fn build_command(ctx: &DriverContext, empty_cwd: &Path) -> Command {
@@ -97,7 +87,14 @@ pub async fn run(
     req: &InvokeRequest,
     tx: mpsc::Sender<ServerFrame>,
     mut cancel: watch::Receiver<bool>,
+    latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
+    if req.json_schema.is_some() {
+        return Err(
+            "agy-acp does not enforce json_schema; use agy-print, claude-print, or codex-exec"
+                .into(),
+        );
+    }
     let started = Instant::now();
     let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
     let effective_home = ctx
@@ -134,6 +131,7 @@ pub async fn run(
         num_turns: 1,
         ..Default::default()
     };
+    let mut cli_usage = CliUsage::default();
     let mut full_response = String::new();
 
     let init_id = alloc_id(&mut next_id);
@@ -151,6 +149,8 @@ pub async fn run(
         &app_data_dir,
         &tx,
         &mut usage,
+        &mut cli_usage,
+        &latest_usage,
         &mut full_response,
         &mut cancel,
     )
@@ -195,6 +195,8 @@ pub async fn run(
         &app_data_dir,
         &tx,
         &mut usage,
+        &mut cli_usage,
+        &latest_usage,
         &mut full_response,
         &mut cancel,
     )
@@ -221,13 +223,14 @@ pub async fn run(
             &app_data_dir,
             &tx,
             &mut usage,
+            &mut cli_usage,
+            &latest_usage,
             &mut full_response,
             &mut cancel,
         )
         .await?;
     }
 
-    let prompt_text = prompt_with_optional_schema(&req.prompt, req.json_schema.as_ref());
     let prompt_id = alloc_id(&mut next_id);
     send_rpc_request(
         &mut stdin,
@@ -235,7 +238,7 @@ pub async fn run(
         "session/prompt",
         json!({
             "sessionId": session_id,
-            "prompt": [{ "type": "text", "text": prompt_text }]
+            "prompt": [{ "type": "text", "text": req.prompt }]
         }),
     )
     .await?;
@@ -246,13 +249,17 @@ pub async fn run(
         &app_data_dir,
         &tx,
         &mut usage,
+        &mut cli_usage,
+        &latest_usage,
         &mut full_response,
         &mut cancel,
     )
     .await?;
 
-    if let Some(u) = prompt_res.get("usage").and_then(parse_acp_usage) {
+    if let Some((u, raw_u)) = prompt_res.get("usage").and_then(parse_acp_usage) {
         accumulate_usage(&mut usage, &u);
+        accumulate_cli_usage(&mut cli_usage, &raw_u);
+        record_latest_usage(&latest_usage, &usage, &cli_usage);
     }
     if full_response.is_empty()
         && let Some(text) = prompt_res.get("response").and_then(Value::as_str)
@@ -266,7 +273,6 @@ pub async fn run(
     let _ = child.kill().await;
     let _ = stderr_task.await;
 
-    let structured_output = try_extract_structured_output(req.json_schema.as_ref(), &full_response);
     let stop_reason = prompt_res
         .get("stopReason")
         .and_then(Value::as_str)
@@ -280,8 +286,9 @@ pub async fn run(
     Ok(DriverOutcome {
         status,
         response: full_response,
-        structured_output,
+        structured_output: None,
         usage,
+        cli_usage,
     })
 }
 
@@ -341,6 +348,8 @@ async fn wait_for_response(
     app_data_dir: &Path,
     tx: &mpsc::Sender<ServerFrame>,
     usage: &mut UsageReport,
+    cli_usage: &mut CliUsage,
+    latest_usage: &LatestUsage,
     full_response: &mut String,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Value, String> {
@@ -382,7 +391,8 @@ async fn wait_for_response(
         let params = msg.get("params").unwrap_or(&Value::Null);
         match method {
             "session/update" => {
-                handle_session_update(params, tx, usage, full_response).await;
+                handle_session_update(params, tx, usage, cli_usage, latest_usage, full_response)
+                    .await;
             }
             "session/request_permission" => {
                 let Some(req_id) = msg.get("id") else {
@@ -424,6 +434,8 @@ async fn handle_session_update(
     params: &Value,
     tx: &mpsc::Sender<ServerFrame>,
     usage: &mut UsageReport,
+    cli_usage: &mut CliUsage,
+    latest_usage: &LatestUsage,
     full_response: &mut String,
 ) {
     let update = params.get("update").unwrap_or(&Value::Null);
@@ -466,11 +478,13 @@ async fn handle_session_update(
                 .await;
         }
         "usage_update" => {
-            if let Some(turn_usage) = update
+            if let Some((turn_usage, turn_cli)) = update
                 .pointer("/_meta/antigravity/turnUsage")
                 .and_then(parse_acp_usage)
             {
                 accumulate_usage(usage, &turn_usage);
+                accumulate_cli_usage(cli_usage, &turn_cli);
+                record_latest_usage(latest_usage, usage, cli_usage);
                 let _ = tx.send(ServerFrame::Usage(usage.clone())).await;
             }
         }
@@ -514,47 +528,57 @@ fn pick_permission_option(params: &Value, allowed: bool) -> String {
     target_kind.to_string()
 }
 
-/// Parse ACP `turnUsage` or `result.usage` camelCase token metrics.
-pub fn parse_acp_usage(val: &Value) -> Option<UsageReport> {
+/// Parse ACP `turnUsage` or `result.usage` camelCase token metrics while preserving raw presence.
+pub fn parse_acp_usage(val: &Value) -> Option<(UsageReport, CliUsage)> {
     if !val.is_object() {
         return None;
     }
-    let input = val.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-    let output = val.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
-    let cache_read = val
-        .get("cachedReadTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = val
-        .get("cachedWriteTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let thought = val
-        .get("thoughtTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let input_opt = val.get("inputTokens").and_then(Value::as_u64);
+    let output_opt = val.get("outputTokens").and_then(Value::as_u64);
+    let cache_read_opt = val.get("cachedReadTokens").and_then(Value::as_u64);
+    let cache_write_opt = val.get("cachedWriteTokens").and_then(Value::as_u64);
+    let thought_opt = val.get("thoughtTokens").and_then(Value::as_u64);
+
+    let input = input_opt.unwrap_or(0);
+    let output = output_opt.unwrap_or(0);
+    let cache_read = cache_read_opt.unwrap_or(0);
+    let cache_write = cache_write_opt.unwrap_or(0);
+    let thought = thought_opt.unwrap_or(0);
     let total = val
         .get("totalTokens")
         .and_then(Value::as_u64)
         .unwrap_or(input + output + cache_read + cache_write + thought);
-    Some(UsageReport {
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_creation_tokens: cache_write,
-        thinking_tokens: thought,
-        total_tokens: total,
-        reported_cost_usd: None,
-        cost_basis: "token_only_oauth".into(),
-        duration_ms: 0,
-        num_turns: 1,
-    })
+    Some((
+        UsageReport {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_creation_tokens: cache_write,
+            thinking_tokens: thought,
+            total_tokens: total,
+            reported_cost_usd: None,
+            cost_basis: "token_only_oauth".into(),
+            duration_ms: 0,
+            num_turns: 1,
+        },
+        CliUsage {
+            raw_provider: val.clone(),
+            input_tokens: input_opt,
+            cached_input_tokens: cache_read_opt,
+            cache_write_tokens: cache_write_opt,
+            output_tokens: output_opt,
+            reasoning_tokens: thought_opt,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
 
     #[test]
     fn evaluate_permission_only_allows_worker_mcp_and_local_worker_schemas() {
@@ -605,6 +629,16 @@ mod tests {
             &json!({ "Path": "/etc/passwd" }),
             &app_data
         ));
+
+        let secret = dir.path().join("secret.json");
+        std::fs::write(&secret, b"{\"secret\":true}").unwrap();
+        let sym = app_data.join("mcp").join("worker").join("evil.json");
+        std::os::unix::fs::symlink(&secret, &sym).unwrap();
+        assert!(!evaluate_permission(
+            "read_file",
+            &json!({ "Path": sym }),
+            &app_data
+        ));
     }
 
     #[tokio::test]
@@ -652,8 +686,6 @@ done
         std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let ctx = DriverContext {
-            run_id: "run-1".into(),
-            account_id: "acct-google".into(),
             binary: fake_agy,
             runtime_dir,
             home_dir: None,
@@ -678,7 +710,8 @@ done
         };
         let (tx, mut rx) = mpsc::channel(32);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let outcome = run(&ctx, &req, tx, cancel_rx).await.unwrap();
+        let latest = Arc::new(Mutex::new(None));
+        let outcome = run(&ctx, &req, tx, cancel_rx, latest).await.unwrap();
 
         assert_eq!(outcome.status, "success");
         assert_eq!(outcome.response, "hello worker");

@@ -120,8 +120,9 @@ Gemini and OpenAI/Ollama compatible embeddings, Cohere-compatible rerank,
 TypeSafe System One classification (`JevClassifierProvider`),
 chat-backed classification (`ChatClassifierProvider`), a static test
 classifier, exact response cache, queue-bound chat/embedding/rerank/classifier
-wrappers, and retry classification. Codex CLI/session and optional `genai` adapters are still
-migration targets. The public contract remains ours.
+wrappers, and retry classification. Native interactive/session CLIs run in
+`symbiotic-gateway` (`cli`), while `symbiotic-model`'s queued `genai` adapter
+remains a migration target; the public contract remains ours.
 
 `ModelRegistry` validates one JSON configuration of model entries, tenant/provider
 bindings and account policies. Provider classes confer no data authority;

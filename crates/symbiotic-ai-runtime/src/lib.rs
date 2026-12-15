@@ -1045,6 +1045,27 @@ impl AccountAdmission {
             .await
     }
 
+    /// Try to claim an account slot immediately without entering the FIFO wait queue.
+    pub fn try_acquire(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ModelError> {
+        self.runtime
+            .inner
+            .admission
+            .try_acquire(&self.queue_id, self.policy.max_in_flight)
+    }
+
+    /// Current unallocated account slot count.
+    pub fn available(&self) -> Result<usize, ModelError> {
+        self.runtime
+            .inner
+            .admission
+            .available(&self.queue_id, self.policy.max_in_flight)
+    }
+
+    /// Configured maximum concurrent slots for this account gate.
+    pub fn max_in_flight(&self) -> usize {
+        self.policy.max_in_flight.max(1)
+    }
+
     /// Check cooldown and pacing under the runtime's existing account rate gate.
     pub async fn request_admission(&self) -> Result<model::ModelRequestAdmission, ModelError> {
         self.runtime

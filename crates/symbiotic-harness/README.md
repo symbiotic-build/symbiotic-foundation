@@ -2,17 +2,32 @@
 
 `symbiotic-harness` is the thin, credential-free worker harness run inside isolated sandboxes.
 
-- **Workspace confinement (`WorkspaceJail`):** Canonicalizes `--workspace`, forbids `..`, NUL bytes, outside absolute paths, and symlink/dangling-symlink escapes, caps file reads and writes at 2 MiB and searches at 200 matches / 2000 files, and scrubs provider/vault environment variables from child commands.
-- **Reverse tool bridge (`WorkerMcpServer` + `HarnessClient`):** Connects over HTTP/2 (`h2c`) to `POST /agent/streams/harness` (either through Spaceport's `harness.sock` or directly to `symbiotic-gateway`'s CLI listener) and serves `read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, and `run_command` inside the sandbox.
-- **Shared wire contract (`protocol`, `ndjson`):** Defines `InvokeRequest`, `ClientFrame`, `ServerFrame`, and `UsageReport`, keeping worker binaries minimal with zero provider credentials, HTTP client, or SQLite state.
+- **Workspace confinement (`WorkspaceJail`):** Canonicalizes `--workspace`, forbids `..`, NUL bytes, outside absolute paths, and symlink/dangling-symlink escapes while preserving exact filenames (including whitespace), caps file reads and writes at 2 MiB, reports search truncation (`MAX_SEARCH_MATCHES = 200`, `MAX_SEARCH_FILES = 2000`) or skipped files explicitly, and keeps `run_command` disabled unless `--allow-shell` is passed. When enabled, `run_command` scrubs provider/vault environment variables, bounds stdout/stderr retention to 64 KiB each without buffering unbounded child output, runs in an isolated process group, and kills the entire group on timeout or cancellation. (Because OS-level shell isolation depends on the outer Spaceport VM/container sandbox, leave `--allow-shell` off outside isolated sandboxes.)
+- **Reverse tool bridge (`WorkerMcpServer` + `HarnessClient`):** Connects over a local Unix socket HTTP/2 (`h2c`) transport via Hyper (`POST /agent/streams/harness`, through Spaceport's `/run/spaceport/harness/harness.sock` or directly to `symbiotic-gateway`'s CLI socket) and answers JSON-RPC 2.0 tool calls (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, optional `run_command`) over the active stream while gateway's `McpRelay` owns the loopback HTTP listener.
+- **Dependency boundary & frame limits (`protocol`, `ndjson`):** Uses Hyper's HTTP/2 client only for local Unix socket framing with zero outbound provider clients, TLS stacks, credentials, or SQLite state. Both encoded client invocations and individual NDJSON lines (excluding newline) are capped at 8 MiB.
 
 ## CLI
 
 ```sh
+# Direct against symbiotic-gateway's CLI socket (prerequisites: running gateway with
+# cli.socket_path, configured family/account login on control, and workspace dir):
+symbiotic-harness run \
+  --socket /var/lib/symbiotic-gateway/run/harness.sock \
+  --workspace /path/to/workspace \
+  --family agy \
+  --mode mcp-bridge \
+  --prompt "Read hello.txt and summarize"
+
+# Over Spaceport's worker socket inside an isolated sandbox:
 symbiotic-harness run \
   --socket /run/spaceport/harness/harness.sock \
   --workspace /workspace \
   --family agy \
   --mode mcp-bridge \
-  --prompt "Read hello.txt and summarize"
+  --allow-shell \
+  --timeout-secs 300 \
+  --json \
+  --prompt "Run tests and fix failures"
 ```
+
+- **Exit codes & failures:** Exits `0` only when the remote driver status is `success` or `end_turn` (after printing response or `--json` output); exits non-zero on non-success status (`error`, `cancelled`), stream errors (`account_unavailable`, `unsupported_mode`, `unsupported_json_schema`, `quota_exhausted`, `driver_failed`, `invocation_timed_out`), or local validation/IO failures.

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use symbiotic_core::{QueueId, QueueItemId};
 use symbiotic_queue::QueueBackend;
 use symbiotic_trace::{CacheTrace, TraceSink, UsageTrace};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// In-process admission: one FIFO semaphore per `queue_id`, shared by every
 /// queued provider built with the same `ModelAdmission`.
@@ -67,6 +67,26 @@ impl ModelAdmission {
             .acquire_owned()
             .await
             .map_err(|_err| ModelError::Queue(symbiotic_core::DiagnosticCode::QueueFailure))
+    }
+
+    /// Try to acquire a shared account slot immediately without waiting.
+    pub fn try_acquire(
+        &self,
+        queue_id: &QueueId,
+        max_in_flight: usize,
+    ) -> Result<Option<OwnedSemaphorePermit>, ModelError> {
+        match self.gate(queue_id, max_in_flight)?.try_acquire_owned() {
+            Ok(permit) => Ok(Some(permit)),
+            Err(TryAcquireError::NoPermits) => Ok(None),
+            Err(TryAcquireError::Closed) => Err(ModelError::Queue(
+                symbiotic_core::DiagnosticCode::QueueFailure,
+            )),
+        }
+    }
+
+    /// Current available permits in this account gate.
+    pub fn available(&self, queue_id: &QueueId, max_in_flight: usize) -> Result<usize, ModelError> {
+        Ok(self.gate(queue_id, max_in_flight)?.available_permits())
     }
 
     fn gate(&self, queue_id: &QueueId, max_in_flight: usize) -> Result<Arc<Semaphore>, ModelError> {

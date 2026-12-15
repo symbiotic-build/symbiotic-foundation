@@ -255,17 +255,88 @@ frames from `symbiotic-harness` over a dedicated Unix domain socket
 (`cli.socket_path`) alongside (or instead of, when `passthrough.routes` is empty)
 HTTP passthrough:
 
-- **Drivers:** `agy-acp` (`agy acp`), `agy-print` (`agy -p`), `claude-print`
-  (`claude -p --output-format stream-json`), and `codex-exec` (`codex exec --json`).
-- **Credential custody:** accounts authenticate under per-account `home_dir` or
-  `api_key_file` (owner-only file) on the control side behind optional
-  `egress_proxy` (`HTTP_PROXY`/`HTTPS_PROXY`); credentials never cross into
-  isolated workers.
+- **Drivers (`cli.accounts[].driver`):** `agy-acp` (`agy acp`), `agy-print`
+  (`agy -p`), `claude-print` (`claude -p --output-format stream-json`), and
+  `codex-exec` (`codex exec --json`). Only `agy-acp`, `claude-print`, and
+  `codex-exec` support `mcp_bridge`; only `agy-print`, `claude-print`, and
+  `codex-exec` support `json_schema`. `api_key_file` is rejected for Antigravity
+  drivers (which require signed-in `home_dir` state).
+- **Credential custody & threat model:** accounts authenticate under per-account
+  `home_dir` or owner-only `api_key_file` (`SecretSource::OwnerOnlyFile`) on the
+  control side behind optional `egress_proxy` (`HTTP_PROXY`/`HTTPS_PROXY`);
+  credentials never enter isolated workers.
+  - Direct ingress (`group_readable: false`, `0700` dir / `0600` socket) trusts
+    same-UID callers; `x-symbiotic-machine` / `x-symbiotic-run` are treated as
+    caller labels validated to `[A-Za-z0-9._-]`.
+  - Spaceport-forwarded ingress (`group_readable: true`, `0750`/`02750` group dir
+    / `0660` socket) relies on OS group membership + Spaceport's control proxy to
+    strip client headers and inject verified `x-symbiotic-machine` and `x-symbiotic-run`.
+- **Single admission & quota gate:** account concurrency slots and durable
+  cooldowns are owned by `symbiotic-ai-runtime::AccountAdmission`. Codex accounts
+  additionally enforce `Records::closed` (recording `status: 402`,
+  `refused: "quota_exhausted"`). Completed, cancelled, failed, and interrupted
+  runs record field-preserving provider usage (`provider`) plus normalized core
+  counters (`normalized`, using Anthropic additive `input_tokens` and
+  `cache_write_tokens` for Claude) under restart-unique UUID `request_id`s in
+  `outbox.sqlite`.
 - **Reverse MCP relay:** in `mcp-bridge` mode, `cli::mcp_relay` exposes an
   ephemeral HTTP MCP endpoint multiplexed over the active `/agent/streams/harness`
-  session so native CLIs execute file/shell tools inside the worker's
-  `WorkspaceJail`.
-- **Records and quota:** completed and failed CLI runs record usage into the
-  gateway's shared `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord`),
-  and `symbiotic-gateway quota [--binary <path>]` queries local `agy usage --json`
-  quota buckets.
+  session so native CLIs execute workspace tools inside `symbiotic-harness`.
+
+### Complete Direct Setup Example
+
+1. Sign into `agy` under an isolated control-side `home_dir` (e.g.
+   `/var/lib/symbiotic-gateway/homes/agy-1` owned `0700`), create `state_dir`
+   and `runtime_root` (`0700`), and write a `0600` gateway config:
+
+```json
+{
+  "state_dir": "/var/lib/symbiotic-gateway/state",
+  "core_socket_path": "/run/symbiotic-core/core.sock",
+  "max_secret_bytes": 65536,
+  "max_header_bytes": 65536,
+  "io_timeout_seconds": 5,
+  "passthrough": {
+    "socket_path": "/var/lib/symbiotic-gateway/run/passthrough.sock",
+    "max_connections": 16,
+    "routes": []
+  },
+  "cli": {
+    "socket_path": "/var/lib/symbiotic-gateway/run/harness.sock",
+    "group_readable": false,
+    "max_connections": 64,
+    "runtime_root": "/var/lib/symbiotic-gateway/runtime",
+    "accounts": [
+      {
+        "tenant": "default",
+        "id": "agy-1",
+        "family": "agy",
+        "driver": "agy-acp",
+        "home_dir": "/var/lib/symbiotic-gateway/homes/agy-1",
+        "default_model": "gemini-4-carbon-low"
+      }
+    ]
+  }
+}
+```
+
+For Spaceport hops, provision `cli.socket_path` in a `0750`/`02750` group-shared
+directory with `group_readable: true`, point `spaceport-control`'s
+`harness_upstream` at that socket, and point workers at
+`/run/spaceport/harness/harness.sock` (`spaceport-agent` `harness_socket`).
+
+### Naming Conventions, Failure Modes, and Acceptance Evidence
+
+- **Conventions:** frame `type` tags and error codes use `snake_case`
+  (`unsupported_mode`, `unsupported_json_schema`, `quota_exhausted`,
+  `account_unavailable`, `invalid_input`, `driver_failed`, `invocation_timed_out`);
+  CLI config `driver` names and CLI flags use `kebab-case` (`agy-acp`,
+  `agy-print`, `claude-print`, `codex-exec`, `--allow-shell`, `--mode mcp-bridge`).
+- **Recovery actions:** callers may immediately retry `account_unavailable` or fix
+  configuration for `unsupported_mode` / `unsupported_json_schema` /
+  `quota_exhausted`; do **not** blindly resubmit after `driver_failed` or
+  `invocation_timed_out` because provider work may have incurred usage without
+  same-attempt replay recovery.
+- **Verification:** checked by `cli::tests::*` in `crates/symbiotic-gateway/src/cli/mod.rs`,
+  `crates/symbiotic-gateway/src/cli/drivers/*.rs`, `crates/symbiotic-gateway/src/cli/mcp_relay.rs`,
+  and `crates/symbiotic-harness/src/lib.rs` (plus `symbiotic-gateway quota [--binary <path>]`).

@@ -46,9 +46,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(GatewayError::InvalidRequest.into());
     }
     let bytes = SecretSource::OwnerOnlyFile { path: path.into() }.load(1024 * 1024)?;
-    let config: GatewayConfig = serde_json::from_slice(&bytes).map_err(
-        |_| "invalid configuration: supported secret backends are `owner_only_file` and `login_file`",
-    )?;
+    let config: GatewayConfig =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid gateway configuration")?;
     symbiotic_core::logging::init(config.log.as_deref())?;
     let process = Gateway::open(config)?;
     let pass_routes = !process.config().passthrough.routes.is_empty();
@@ -59,13 +58,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cli_listener = cli::bind(&process)?;
     match (pass_listener, cli_listener) {
-        (Some(p), Some(c)) => {
-            let p_proc = process.clone();
-            tokio::select! {
-                res = passthrough::serve(p_proc, p) => Ok(res?),
-                res = cli::serve(process, c) => Ok(res?),
-            }
-        }
+        (Some(p), Some(c)) => Ok(symbiotic_gateway::serve_both(process, p, c).await?),
         (Some(p), None) => Ok(passthrough::serve(process, p).await?),
         (None, Some(c)) => Ok(cli::serve(process, c).await?),
         (None, None) => Err(GatewayError::InvalidRequest.into()),

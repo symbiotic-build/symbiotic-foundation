@@ -6,34 +6,42 @@ pub mod claude;
 pub mod codex;
 
 use super::mcp_relay::McpEndpoint;
+use crate::records::CliUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use symbiotic_harness::protocol::{InvokeRequest, ServerFrame, UsageReport};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::AsyncReadExt,
     process::{ChildStderr, Command},
     sync::{mpsc, watch},
     task::JoinHandle,
 };
 use zeroize::Zeroizing;
 
+/// Safe process argv element limit (64 KiB) to stay well below Linux `MAX_ARG_STRLEN` (128 KiB).
+pub(crate) const MAX_ARGV_ELEMENT_BYTES: usize = 64 * 1024;
+
 /// Driver selection for a CLI account route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum DriverKind {
+    #[serde(rename = "agy-acp")]
     AgyAcp,
+    #[serde(rename = "agy-print")]
     AgyPrint,
+    #[serde(rename = "claude-print")]
     Claude,
+    #[serde(rename = "codex-exec")]
     Codex,
 }
 
 impl DriverKind {
-    /// Canonical driver identifier reported in `ServerFrame::Started` and records.
+    /// Canonical driver identifier reported in `ServerFrame::Started` and configuration.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::AgyAcp => "agy-acp",
@@ -48,8 +56,6 @@ impl DriverKind {
 /// Custom `Debug` redacts `api_key` and `mcp_endpoint`.
 #[derive(Clone)]
 pub struct DriverContext {
-    pub run_id: String,
-    pub account_id: String,
     pub binary: PathBuf,
     pub runtime_dir: PathBuf,
     pub home_dir: Option<PathBuf>,
@@ -63,8 +69,6 @@ pub struct DriverContext {
 impl fmt::Debug for DriverContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DriverContext")
-            .field("run_id", &self.run_id)
-            .field("account_id", &self.account_id)
             .field("binary", &self.binary)
             .field("runtime_dir", &self.runtime_dir)
             .field("home_dir", &self.home_dir)
@@ -83,6 +87,20 @@ pub struct DriverOutcome {
     pub response: String,
     pub structured_output: Option<Value>,
     pub usage: UsageReport,
+    pub cli_usage: CliUsage,
+}
+
+/// Shared partial-usage tracker updated as streaming usage events arrive, so cancelled or
+/// timed-out invocations retain observed token consumption.
+pub type LatestUsage = Arc<Mutex<Option<(UsageReport, CliUsage)>>>;
+
+pub(crate) fn record_latest_usage(
+    tracker: &LatestUsage,
+    usage: &UsageReport,
+    cli_usage: &CliUsage,
+) {
+    let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((usage.clone(), cli_usage.clone()));
 }
 
 /// Dispatch an invocation to the selected native CLI driver.
@@ -92,12 +110,13 @@ pub async fn run_driver(
     req: &InvokeRequest,
     tx: mpsc::Sender<ServerFrame>,
     cancel: watch::Receiver<bool>,
+    latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
     match kind {
-        DriverKind::AgyAcp => agy_acp::run(ctx, req, tx, cancel).await,
-        DriverKind::AgyPrint => agy_print::run(ctx, req, tx, cancel).await,
-        DriverKind::Claude => claude::run(ctx, req, tx, cancel).await,
-        DriverKind::Codex => codex::run(ctx, req, tx, cancel).await,
+        DriverKind::AgyAcp => agy_acp::run(ctx, req, tx, cancel, latest_usage).await,
+        DriverKind::AgyPrint => agy_print::run(ctx, req, tx, cancel, latest_usage).await,
+        DriverKind::Claude => claude::run(ctx, req, tx, cancel, latest_usage).await,
+        DriverKind::Codex => codex::run(ctx, req, tx, cancel, latest_usage).await,
     }
 }
 
@@ -136,22 +155,13 @@ pub(crate) fn apply_isolated_env(
     }
 }
 
-/// Drain child stderr asynchronously so pipe buffers cannot deadlock long CLI runs.
-pub(crate) fn drain_stderr(stderr: Option<ChildStderr>) -> JoinHandle<String> {
+/// Drain child stderr asynchronously without unbounded allocation so pipe buffers cannot deadlock.
+pub(crate) fn drain_stderr(stderr: Option<ChildStderr>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut collected = String::new();
-        if let Some(err) = stderr {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if collected.len() < 4096 {
-                    if !collected.is_empty() {
-                        collected.push('\n');
-                    }
-                    collected.push_str(&line);
-                }
-            }
+        if let Some(mut err) = stderr {
+            let mut scratch = [0u8; 4096];
+            while matches!(err.read(&mut scratch).await, Ok(n) if n > 0) {}
         }
-        collected
     })
 }
 
@@ -165,16 +175,13 @@ pub(crate) fn prepare_empty_cwd(runtime_dir: &Path) -> Result<PathBuf, String> {
     Ok(cwd)
 }
 
-/// Write a `0600` file inside `runtime_dir`.
+/// Write a `0600` private file using the shared `symbiotic-model` atomic private-file writer.
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    std::fs::write(path, bytes).map_err(|e| format!("write private file: {e}"))?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod private file: {e}"))?;
-    Ok(())
+    symbiotic_ai_runtime::model::private_fs::write_private_file(path, bytes)
+        .map_err(|e| format!("write private file: {e}"))
 }
 
 /// Parse structured JSON out of a text response when a schema was requested.
@@ -193,16 +200,6 @@ pub(crate) fn try_extract_structured_output(
         .and_then(|s| s.strip_suffix("```"))
         .map(str::trim)?;
     serde_json::from_str::<Value>(stripped).ok()
-}
-
-/// Append schema guidance to the prompt for CLIs that lack a native `--json-schema` flag.
-pub(crate) fn prompt_with_optional_schema(prompt: &str, schema: Option<&Value>) -> String {
-    match schema {
-        Some(s) => {
-            format!("{prompt}\n\nRespond ONLY with valid JSON conforming to this JSON Schema:\n{s}")
-        }
-        None => prompt.to_string(),
-    }
 }
 
 /// Merge nonzero token counts from a parsed `UsageReport` update into an accumulator.
@@ -236,6 +233,28 @@ pub(crate) fn accumulate_usage(target: &mut UsageReport, update: &UsageReport) {
     }
     if update.num_turns > 0 {
         target.num_turns = update.num_turns;
+    }
+}
+
+/// Merge an optional field-preserving `CliUsage` update into an accumulator.
+pub(crate) fn accumulate_cli_usage(target: &mut CliUsage, update: &CliUsage) {
+    if !update.raw_provider.is_null() {
+        target.raw_provider = update.raw_provider.clone();
+    }
+    if let Some(v) = update.input_tokens {
+        target.input_tokens = Some(v);
+    }
+    if let Some(v) = update.cached_input_tokens {
+        target.cached_input_tokens = Some(v);
+    }
+    if let Some(v) = update.cache_write_tokens {
+        target.cache_write_tokens = Some(v);
+    }
+    if let Some(v) = update.output_tokens {
+        target.output_tokens = Some(v);
+    }
+    if let Some(v) = update.reasoning_tokens {
+        target.reasoning_tokens = Some(v);
     }
 }
 
