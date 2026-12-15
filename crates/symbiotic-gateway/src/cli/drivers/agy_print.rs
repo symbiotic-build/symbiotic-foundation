@@ -3,21 +3,17 @@
 
 use super::{
     DriverContext, DriverOutcome, accumulate_usage, apply_isolated_env, drain_stderr,
-    prepare_empty_cwd, prompt_with_optional_schema, spawn_error, try_extract_structured_output,
-};
-use crate::{
-    AiError, Result,
-    protocol::{InvokeRequest, Mode, ServerFrame, UsageReport},
+    prepare_empty_cwd, prompt_with_optional_schema, try_extract_structured_output, wait_cancelled,
 };
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Instant};
+use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::{mpsc, watch},
 };
 
-/// Build `agy` headless print command. Note flags MUST precede `-p <prompt>`.
 pub(crate) fn build_command(ctx: &DriverContext, req: &InvokeRequest, empty_cwd: &Path) -> Command {
     let binary = if ctx.binary.as_os_str().is_empty() {
         Path::new("agy")
@@ -47,7 +43,6 @@ pub(crate) fn build_command(ctx: &DriverContext, req: &InvokeRequest, empty_cwd:
     cmd
 }
 
-/// Parsed event from `agy -p --output-format stream-json`.
 #[derive(Debug)]
 pub enum AgyPrintEvent {
     TextDelta(String),
@@ -59,7 +54,6 @@ pub enum AgyPrintEvent {
     },
 }
 
-/// Parse one NDJSON line produced by `agy -p --output-format stream-json`.
 pub fn parse_stream_line(line: &str) -> Option<AgyPrintEvent> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let event = v.get("event").and_then(Value::as_str)?;
@@ -148,11 +142,11 @@ pub async fn run(
     req: &InvokeRequest,
     tx: mpsc::Sender<ServerFrame>,
     mut cancel: watch::Receiver<bool>,
-) -> Result<DriverOutcome> {
+) -> Result<DriverOutcome, String> {
     if req.mode != Mode::Stateless {
-        return Err(AiError::Config(
+        return Err(
             "agy-print driver only supports stateless mode; use agy-acp for mcp_bridge".into(),
-        ));
+        );
     }
     let started = Instant::now();
     let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
@@ -162,11 +156,13 @@ pub async fn run(
         ctx.binary.clone()
     };
     let mut cmd = build_command(ctx, req, &empty_cwd);
-    let mut child = cmd.spawn().map_err(|e| spawn_error(&binary, e))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| AiError::Driver("missing child stdout".into()))?;
+        .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr_task = drain_stderr(child.stderr.take());
     let mut lines = BufReader::new(stdout).lines();
 
@@ -181,14 +177,14 @@ pub async fn run(
     loop {
         if *cancel.borrow() {
             let _ = child.kill().await;
-            return Err(AiError::Driver("cancelled".into()));
+            return Err("cancelled".into());
         }
         let next = tokio::select! {
-            _ = super::wait_cancelled(&mut cancel) => {
+            _ = wait_cancelled(&mut cancel) => {
                 let _ = child.kill().await;
-                return Err(AiError::Driver("cancelled".into()));
+                return Err("cancelled".into());
             }
-            res = lines.next_line() => res?,
+            res = lines.next_line() => res.map_err(|e| e.to_string())?,
         };
         let Some(line) = next else {
             break;
@@ -219,10 +215,10 @@ pub async fn run(
         }
     }
 
-    let status = child.wait().await?;
+    let status = child.wait().await.map_err(|e| e.to_string())?;
     let _ = stderr_task.await;
     if !status.success() && final_status == "success" {
-        return Err(AiError::Driver(format!("agy -p exited with {status}")));
+        return Err(format!("agy -p exited with {status}"));
     }
     if usage.duration_ms == 0 {
         usage.duration_ms = started.elapsed().as_millis() as u64;

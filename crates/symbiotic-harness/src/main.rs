@@ -1,11 +1,15 @@
-//! Worker-side sandboxed harness serving local workspace MCP tools over the
-//! Spaceport `/agent/streams/ai-connect` duplex stream (`ai.sock` or direct service socket).
+//! Thin worker-side sandboxed harness serving local workspace tools over
+//! `/agent/streams/harness` (`harness.sock` or `symbiotic-gateway` CLI socket).
 
 #[cfg(unix)]
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match execute().await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(Some(output)) => {
+            println!("{output}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(None) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
             std::process::ExitCode::FAILURE
@@ -15,30 +19,37 @@ async fn main() -> std::process::ExitCode {
 
 #[cfg(not(unix))]
 fn main() -> std::process::ExitCode {
-    eprintln!("error: symbiotic-agent-harness requires Unix domain sockets");
+    eprintln!("error: symbiotic-harness requires Unix domain sockets");
     std::process::ExitCode::FAILURE
 }
 
 #[cfg(unix)]
-async fn execute() -> symbiotic_ai_connect::Result<()> {
+async fn execute() -> symbiotic_harness::Result<Option<String>> {
     use std::{env, fs, path::PathBuf};
-    use symbiotic_ai_connect::{
-        AiError,
-        harness::HarnessClient,
+    use symbiotic_harness::{
+        HarnessClient, HarnessError,
         protocol::{InvokeRequest, Mode},
     };
 
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         print_usage();
-        return Err(AiError::Config("missing subcommand".into()));
+        return Err(HarnessError::InvalidInput("missing subcommand".into()));
     };
     if matches!(cmd.as_str(), "-h" | "--help" | "help") {
         print_usage();
-        return Ok(());
+        return Ok(None);
+    }
+    if cmd == "--version" {
+        return Ok(Some(format!(
+            "symbiotic-harness {}",
+            env!("CARGO_PKG_VERSION")
+        )));
     }
     if cmd != "run" {
-        return Err(AiError::Config(format!("unknown subcommand '{cmd}'")));
+        return Err(HarnessError::InvalidInput(format!(
+            "unknown subcommand '{cmd}'"
+        )));
     }
 
     let mut socket: Option<PathBuf> = None;
@@ -57,7 +68,7 @@ async fn execute() -> symbiotic_ai_connect::Result<()> {
     while let Some(flag) = args.next() {
         let next_val = |flag: &str, it: &mut dyn Iterator<Item = String>| {
             it.next()
-                .ok_or_else(|| AiError::Config(format!("{flag} requires a value")))
+                .ok_or_else(|| HarnessError::InvalidInput(format!("{flag} requires a value")))
         };
         match flag.as_str() {
             "--socket" => socket = Some(PathBuf::from(next_val(&flag, &mut args)?)),
@@ -69,7 +80,9 @@ async fn execute() -> symbiotic_ai_connect::Result<()> {
                     "mcp-bridge" | "mcp_bridge" => Mode::McpBridge,
                     "stateless" => Mode::Stateless,
                     other => {
-                        return Err(AiError::Config(format!("invalid mode '{other}'")));
+                        return Err(HarnessError::InvalidInput(format!(
+                            "invalid mode '{other}'"
+                        )));
                     }
                 };
             }
@@ -82,33 +95,33 @@ async fn execute() -> symbiotic_ai_connect::Result<()> {
             "--run-id" => run_id = Some(next_val(&flag, &mut args)?),
             "--timeout-secs" => {
                 let raw = next_val(&flag, &mut args)?;
-                timeout_secs = Some(
-                    raw.parse::<u64>()
-                        .map_err(|e| AiError::Config(format!("invalid --timeout-secs: {e}")))?,
-                );
+                timeout_secs = Some(raw.parse::<u64>().map_err(|e| {
+                    HarnessError::InvalidInput(format!("invalid --timeout-secs: {e}"))
+                })?);
             }
             "--json" => json_out = true,
             "-h" | "--help" => {
                 print_usage();
-                return Ok(());
+                return Ok(None);
             }
-            other => return Err(AiError::Config(format!("unknown flag {other}"))),
+            other => return Err(HarnessError::InvalidInput(format!("unknown flag {other}"))),
         }
     }
 
-    let socket = socket.ok_or_else(|| AiError::Config("--socket is required".into()))?;
-    let workspace = workspace.ok_or_else(|| AiError::Config("--workspace is required".into()))?;
-    let family = family.ok_or_else(|| AiError::Config("--family is required".into()))?;
+    let socket = socket.ok_or_else(|| HarnessError::InvalidInput("--socket is required".into()))?;
+    let workspace =
+        workspace.ok_or_else(|| HarnessError::InvalidInput("--workspace is required".into()))?;
+    let family = family.ok_or_else(|| HarnessError::InvalidInput("--family is required".into()))?;
     let prompt_text = match (prompt, prompt_file) {
         (Some(p), None) => p,
         (None, Some(path)) => fs::read_to_string(path)?,
         (None, None) => {
-            return Err(AiError::Config(
+            return Err(HarnessError::InvalidInput(
                 "either --prompt or --prompt-file is required".into(),
             ));
         }
         (Some(_), Some(_)) => {
-            return Err(AiError::Config(
+            return Err(HarnessError::InvalidInput(
                 "--prompt and --prompt-file are mutually exclusive".into(),
             ));
         }
@@ -139,16 +152,15 @@ async fn execute() -> symbiotic_ai_connect::Result<()> {
     .await?;
 
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        Ok(Some(serde_json::to_string_pretty(&result)?))
     } else {
-        println!("{}", result.response);
+        Ok(Some(result.response))
     }
-    Ok(())
 }
 
 #[cfg(unix)]
 fn print_usage() {
     eprintln!(
-        "Usage: symbiotic-agent-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--json]"
+        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--json]\n  symbiotic-harness --version"
     );
 }

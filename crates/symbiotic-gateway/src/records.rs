@@ -147,6 +147,23 @@ impl Usage {
             provider: provider.clone(),
         })
     }
+
+    pub fn from_cli(usage: &symbiotic_harness::protocol::UsageReport) -> Self {
+        let mut normalized = HashMap::new();
+        normalized.insert("input_tokens", usage.input_tokens);
+        if usage.cache_read_tokens > 0 {
+            normalized.insert("cached_input_tokens", usage.cache_read_tokens);
+        }
+        normalized.insert("output_tokens", usage.output_tokens);
+        if usage.thinking_tokens > 0 {
+            normalized.insert("reasoning_tokens", usage.thinking_tokens);
+        }
+        let provider = serde_json::to_value(usage).unwrap_or(Value::Null);
+        Self {
+            normalized,
+            provider,
+        }
+    }
 }
 #[derive(Serialize)]
 pub(crate) struct RequestRecord {

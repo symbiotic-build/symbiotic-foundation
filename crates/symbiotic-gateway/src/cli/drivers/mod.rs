@@ -1,21 +1,11 @@
-//! AI backend drivers for `symbiotic-ai-connection-service`.
-//!
-//! Each driver isolates host credentials and filesystem state from worker sandboxes,
-//! emits normalized `ServerFrame` progress/usage events, and (for MCP-capable drivers)
-//! routes all file/shell tools through the per-run loopback `McpEndpoint` back to
-//! `symbiotic-agent-harness`.
+//! Native CLI drivers hosted by `symbiotic-gateway::cli`.
 
 pub mod agy_acp;
 pub mod agy_print;
 pub mod claude;
 pub mod codex;
-pub mod openai_compat;
 
-use crate::{
-    AiError, Result,
-    mcp_bridge::McpEndpoint,
-    protocol::{InvokeRequest, ServerFrame, UsageReport},
-};
+use super::mcp_relay::McpEndpoint;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -23,6 +13,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
 };
+use symbiotic_harness::protocol::{InvokeRequest, ServerFrame, UsageReport};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{ChildStderr, Command},
@@ -31,7 +22,7 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-/// Driver selection for an account pool or family route.
+/// Driver selection for a CLI account route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DriverKind {
@@ -39,23 +30,21 @@ pub enum DriverKind {
     AgyPrint,
     Claude,
     Codex,
-    OpenaiCompat,
 }
 
 impl DriverKind {
-    /// Canonical driver identifier reported in `ServerFrame::Started` and the ledger.
+    /// Canonical driver identifier reported in `ServerFrame::Started` and records.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::AgyAcp => "agy-acp",
             Self::AgyPrint => "agy-print",
             Self::Claude => "claude-print",
             Self::Codex => "codex-exec",
-            Self::OpenaiCompat => "openai-compat",
         }
     }
 }
 
-/// Runtime inputs supplied by `service` for a single isolated driver invocation.
+/// Runtime inputs supplied by `cli` for a single isolated CLI invocation.
 /// Custom `Debug` redacts `api_key` and `mcp_endpoint`.
 #[derive(Clone)]
 pub struct DriverContext {
@@ -65,7 +54,6 @@ pub struct DriverContext {
     pub runtime_dir: PathBuf,
     pub home_dir: Option<PathBuf>,
     pub api_key: Option<Zeroizing<String>>,
-    pub api_base: Option<String>,
     pub env: BTreeMap<String, String>,
     pub egress_proxy: Option<String>,
     pub mcp_endpoint: Option<McpEndpoint>,
@@ -81,7 +69,6 @@ impl fmt::Debug for DriverContext {
             .field("runtime_dir", &self.runtime_dir)
             .field("home_dir", &self.home_dir)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("api_base", &self.api_base)
             .field("egress_proxy", &self.egress_proxy)
             .field("mcp_endpoint", &self.mcp_endpoint)
             .field("default_model", &self.default_model)
@@ -89,7 +76,7 @@ impl fmt::Debug for DriverContext {
     }
 }
 
-/// Normalized completion summary returned by every driver.
+/// Normalized completion summary returned by every CLI driver.
 #[derive(Clone, Debug)]
 pub struct DriverOutcome {
     pub status: String,
@@ -98,20 +85,19 @@ pub struct DriverOutcome {
     pub usage: UsageReport,
 }
 
-/// Dispatch an invocation to the selected driver implementation.
+/// Dispatch an invocation to the selected native CLI driver.
 pub async fn run_driver(
     kind: DriverKind,
     ctx: &DriverContext,
     req: &InvokeRequest,
     tx: mpsc::Sender<ServerFrame>,
     cancel: watch::Receiver<bool>,
-) -> Result<DriverOutcome> {
+) -> Result<DriverOutcome, String> {
     match kind {
         DriverKind::AgyAcp => agy_acp::run(ctx, req, tx, cancel).await,
         DriverKind::AgyPrint => agy_print::run(ctx, req, tx, cancel).await,
         DriverKind::Claude => claude::run(ctx, req, tx, cancel).await,
         DriverKind::Codex => codex::run(ctx, req, tx, cancel).await,
-        DriverKind::OpenaiCompat => openai_compat::run(ctx, req, tx, cancel).await,
     }
 }
 
@@ -170,28 +156,24 @@ pub(crate) fn drain_stderr(stderr: Option<ChildStderr>) -> JoinHandle<String> {
 }
 
 /// Create an empty read-only directory under `runtime_dir` used as the child CLI `cwd`.
-pub(crate) fn prepare_empty_cwd(runtime_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn prepare_empty_cwd(runtime_dir: &Path) -> Result<PathBuf, String> {
     let cwd = runtime_dir.join("empty-cwd");
-    std::fs::create_dir_all(&cwd)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o500))?;
-    }
+    std::fs::create_dir_all(&cwd).map_err(|e| format!("create empty cwd: {e}"))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o500))
+        .map_err(|e| format!("chmod empty cwd: {e}"))?;
     Ok(cwd)
 }
 
 /// Write a `0600` file inside `runtime_dir`.
-pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    std::fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    std::fs::write(path, bytes).map_err(|e| format!("write private file: {e}"))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod private file: {e}"))?;
     Ok(())
 }
 
@@ -255,11 +237,6 @@ pub(crate) fn accumulate_usage(target: &mut UsageReport, update: &UsageReport) {
     if update.num_turns > 0 {
         target.num_turns = update.num_turns;
     }
-}
-
-/// Format an `AiError` for subprocess launch failure.
-pub(crate) fn spawn_error(binary: &Path, err: std::io::Error) -> AiError {
-    AiError::Driver(format!("spawn {}: {err}", binary.display()))
 }
 
 /// Resolves only once the cancellation flag transitions to `true`.

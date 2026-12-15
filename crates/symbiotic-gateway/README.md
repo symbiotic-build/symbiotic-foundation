@@ -247,3 +247,25 @@ waiting request after observation: a reading below the limit opens it with
 time. This lets the gateway learn when the provider resets a window before its
 stored reset time. Stored observations survive reopening the records store.
 The core owns budgets and credit decisions. The health file adds no record or quota fields and omits the retired `cost` field.
+
+## Native CLI and MCP Bridge Sessions (`cli`)
+
+An optional `cli` section on `GatewayConfig` serves `/agent/streams/harness`
+frames from `symbiotic-harness` over a dedicated Unix domain socket
+(`cli.socket_path`) alongside (or instead of, when `passthrough.routes` is empty)
+HTTP passthrough:
+
+- **Drivers:** `agy-acp` (`agy acp`), `agy-print` (`agy -p`), `claude-print`
+  (`claude -p --output-format stream-json`), and `codex-exec` (`codex exec --json`).
+- **Credential custody:** accounts authenticate under per-account `home_dir` or
+  `api_key_file` (owner-only file) on the control side behind optional
+  `egress_proxy` (`HTTP_PROXY`/`HTTPS_PROXY`); credentials never cross into
+  isolated workers.
+- **Reverse MCP relay:** in `mcp-bridge` mode, `cli::mcp_relay` exposes an
+  ephemeral HTTP MCP endpoint multiplexed over the active `/agent/streams/harness`
+  session so native CLIs execute file/shell tools inside the worker's
+  `WorkspaceJail`.
+- **Records and quota:** completed and failed CLI runs record usage into the
+  gateway's shared `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord`),
+  and `symbiotic-gateway quota [--binary <path>]` queries local `agy usage --json`
+  quota buckets.

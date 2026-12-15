@@ -1,18 +1,8 @@
 //! `agy acp --stdio` driver.
-//!
-//! Connects to `agy` over Agent Client Protocol JSON-RPC stdio, registers the per-run
-//! HTTP `McpEndpoint` named `"worker"`, isolates `cwd` + `app_data_dir`, omits
-//! `--dangerously-skip-permissions`, and strictly filters `session/request_permission`
-//! so ONLY `call_mcp_tool` (`ServerName == "worker"`) and MCP schema reads under
-//! `<home>/.gemini/antigravity-cli/mcp/worker/*.json` are permitted.
 
 use super::{
     DriverContext, DriverOutcome, accumulate_usage, apply_isolated_env, drain_stderr,
-    prepare_empty_cwd, prompt_with_optional_schema, spawn_error, try_extract_structured_output,
-};
-use crate::{
-    AiError, Result,
-    protocol::{InvokeRequest, Mode, ServerFrame, UsageReport},
+    prepare_empty_cwd, prompt_with_optional_schema, try_extract_structured_output, wait_cancelled,
 };
 use serde_json::{Value, json};
 use std::{
@@ -20,20 +10,19 @@ use std::{
     process::Stdio,
     time::Instant,
 };
+use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
     sync::{mpsc, watch},
 };
 
-/// Relative directory name under `$HOME/.gemini/` passed to `--app-data-dir` (must not be absolute).
 const APP_DATA_DIR_NAME: &str = "antigravity-cli";
 
 /// Evaluate whether an ACP `session/request_permission` tool request is safe to allow.
 ///
-/// Only two operations are ever permitted:
-/// 1. `call_mcp_tool` targeting `ServerName == "worker"`.
-/// 2. `read_file` reading `.json` lazy-MCP tool schemas inside `<app_data_dir>/mcp/worker/`.
+/// Only `call_mcp_tool` (`ServerName == "worker"`) and depth-1 `.json` reads inside
+/// `<app_data_dir>/mcp/worker/` are permitted.
 pub fn evaluate_permission(tool_name: &str, args: &Value, app_data_dir: &Path) -> bool {
     match tool_name {
         "call_mcp_tool" => args.get("ServerName").and_then(Value::as_str) == Some("worker"),
@@ -78,7 +67,6 @@ pub fn evaluate_permission(tool_name: &str, args: &Value, app_data_dir: &Path) -
     }
 }
 
-/// Build the `agy acp --stdio` command with isolated `cwd`, relative `--app-data-dir`, and logs.
 pub(crate) fn build_command(ctx: &DriverContext, empty_cwd: &Path) -> Command {
     let binary = if ctx.binary.as_os_str().is_empty() {
         Path::new("agy")
@@ -109,7 +97,7 @@ pub async fn run(
     req: &InvokeRequest,
     tx: mpsc::Sender<ServerFrame>,
     mut cancel: watch::Receiver<bool>,
-) -> Result<DriverOutcome> {
+) -> Result<DriverOutcome, String> {
     let started = Instant::now();
     let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
     let effective_home = ctx
@@ -118,8 +106,7 @@ pub async fn run(
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_else(|| ctx.runtime_dir.clone());
     let app_data_dir = effective_home.join(".gemini").join(APP_DATA_DIR_NAME);
-    let log_file = ctx.runtime_dir.join("agy-acp.log");
-    let _ = std::fs::File::create(&log_file);
+    let _ = std::fs::File::create(ctx.runtime_dir.join("agy-acp.log"));
 
     let binary = if ctx.binary.as_os_str().is_empty() {
         PathBuf::from("agy")
@@ -127,15 +114,17 @@ pub async fn run(
         ctx.binary.clone()
     };
     let mut cmd = build_command(ctx, &empty_cwd);
-    let mut child = cmd.spawn().map_err(|e| spawn_error(&binary, e))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
     let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| AiError::Driver("missing child stdin".into()))?;
+        .ok_or_else(|| "missing child stdin".to_string())?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| AiError::Driver("missing child stdout".into()))?;
+        .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr_task = drain_stderr(child.stderr.take());
 
     let mut lines = BufReader::new(stdout).lines();
@@ -147,7 +136,6 @@ pub async fn run(
     };
     let mut full_response = String::new();
 
-    // 1. initialize
     let init_id = alloc_id(&mut next_id);
     send_rpc_request(
         &mut stdin,
@@ -156,7 +144,7 @@ pub async fn run(
         json!({ "protocolVersion": 1 }),
     )
     .await?;
-    let _init_res = wait_for_response(
+    let _ = wait_for_response(
         &mut lines,
         &mut stdin,
         init_id,
@@ -168,7 +156,6 @@ pub async fn run(
     )
     .await?;
 
-    // 2. session/new
     let mcp_servers = match (req.mode, &ctx.mcp_endpoint) {
         (Mode::McpBridge, Some(ep)) => json!([{
             "type": "http",
@@ -180,9 +167,7 @@ pub async fn run(
             }]
         }]),
         (Mode::McpBridge, None) => {
-            return Err(AiError::Driver(
-                "mcp_bridge mode requires an active McpEndpoint".into(),
-            ));
+            return Err("mcp_bridge mode requires an active McpEndpoint".into());
         }
         (Mode::Stateless, _) => json!([]),
     };
@@ -217,10 +202,9 @@ pub async fn run(
     let session_id = new_res
         .get("sessionId")
         .and_then(Value::as_str)
-        .ok_or_else(|| AiError::Driver(format!("acp session/new missing sessionId: {new_res}")))?
+        .ok_or_else(|| format!("acp session/new missing sessionId: {new_res}"))?
         .to_string();
 
-    // 3. session/set_model (optional)
     if let Some(model) = req.model.as_deref().or(ctx.default_model.as_deref()) {
         let model_id = alloc_id(&mut next_id);
         send_rpc_request(
@@ -243,7 +227,6 @@ pub async fn run(
         .await?;
     }
 
-    // 4. session/prompt
     let prompt_text = prompt_with_optional_schema(&req.prompt, req.json_schema.as_ref());
     let prompt_id = alloc_id(&mut next_id);
     send_rpc_request(
@@ -313,30 +296,40 @@ async fn send_rpc_request(
     id: u64,
     method: &str,
     params: Value,
-) -> Result<()> {
+) -> Result<(), String> {
     let msg = json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": method,
         "params": params,
     });
-    let mut line = serde_json::to_string(&msg)?;
+    let mut line = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
     line.push('\n');
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.flush().await?;
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
-async fn send_rpc_response(stdin: &mut ChildStdin, id: &Value, result: Value) -> Result<()> {
+async fn send_rpc_response(
+    stdin: &mut ChildStdin,
+    id: &Value,
+    result: Value,
+) -> Result<(), String> {
     let msg = json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": result,
     });
-    let mut line = serde_json::to_string(&msg)?;
+    let mut line = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
     line.push('\n');
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.flush().await?;
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -350,21 +343,21 @@ async fn wait_for_response(
     usage: &mut UsageReport,
     full_response: &mut String,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<Value> {
+) -> Result<Value, String> {
     loop {
         if *cancel.borrow() {
-            return Err(AiError::Driver("cancelled".into()));
+            return Err("cancelled".into());
         }
         let next = tokio::select! {
-            _ = super::wait_cancelled(cancel) => {
-                return Err(AiError::Driver("cancelled".into()));
+            _ = wait_cancelled(cancel) => {
+                return Err("cancelled".into());
             }
-            res = lines.next_line() => res?,
+            res = lines.next_line() => res.map_err(|e| e.to_string())?,
         };
         let Some(raw_line) = next else {
-            return Err(AiError::Driver(format!(
+            return Err(format!(
                 "agy acp stdout closed before response id={expected_id}"
-            )));
+            ));
         };
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
@@ -378,7 +371,7 @@ async fn wait_for_response(
         if msg.get("id").and_then(Value::as_u64) == Some(expected_id) && msg.get("method").is_none()
         {
             if let Some(err) = msg.get("error") {
-                return Err(AiError::Driver(format!("acp rpc error: {err}")));
+                return Err(format!("acp rpc error: {err}"));
             }
             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -561,7 +554,6 @@ pub fn parse_acp_usage(val: &Value) -> Option<UsageReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp_bridge::McpEndpoint;
     use std::collections::BTreeMap;
 
     #[test]
@@ -615,7 +607,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn acp_stdio_session_gates_permissions_and_collects_usage() {
         use std::os::unix::fs::PermissionsExt;
@@ -667,10 +658,9 @@ done
             runtime_dir,
             home_dir: None,
             api_key: None,
-            api_base: None,
             env: BTreeMap::new(),
             egress_proxy: None,
-            mcp_endpoint: Some(McpEndpoint {
+            mcp_endpoint: Some(crate::cli::mcp_relay::McpEndpoint {
                 url: "http://127.0.0.1:9999/mcp".into(),
                 bearer_token: "tok".into(),
             }),
