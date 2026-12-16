@@ -52,11 +52,12 @@ pub struct InvokeRequest {
     pub system_prompt_append: Option<String>,
     /// Optional JSON Schema forwarded to supporting drivers (`agy-print`, `claude-print`,
     /// and `codex-exec`). When a child exits `0` without driver-supplied structured output
-    /// or fallback-extractable JSON, `agy-print` fails with `driver_failed` (`status: 502`),
-    /// whereas `claude-print` and `codex-exec` complete with `status: "success"` and
-    /// `structured_output: None`. Gateway does not validate returned or fallback-extracted
-    /// JSON against `json_schema`; strict callers must validate both presence and schema
-    /// conformance.
+    /// or fallback-extractable non-null JSON, `agy-print` fails with `driver_failed`
+    /// (`status: 502`), whereas `claude-print` and `codex-exec` complete with
+    /// `status: "success"` and `structured_output: None` (JSON `null` emitted by a driver,
+    /// extracted from text, or decoded from wire `"structured_output": null` is treated as
+    /// absent `None`). Gateway does not validate returned or fallback-extracted JSON against
+    /// `json_schema`; strict callers must validate both presence and schema conformance.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -255,6 +256,7 @@ pub enum ServerFrame {
     Completed {
         status: String,
         response: String,
+        /// Parsed non-null structured JSON payload; JSON `null` and absent fields both decode as `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         structured_output: Option<serde_json::Value>,
         usage: UsageReport,
