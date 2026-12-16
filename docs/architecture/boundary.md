@@ -307,35 +307,45 @@ commit records are not alternative canonical accounting stores.
     [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4906-L5075),
     and
     [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2494-L2757).
-  - `GW-ACC-2` (**Active** · *Unit, gate, and Core fixture integration*):
+  - `GW-ACC-2` (**Active** · *Unit, shared-gate passthrough, and native Core fixture integration*):
     Codex native accounts check Core weekly quota-window gating and enforce
     `402 quota_exhausted` refusals until the applicable window reopens via
     `window_reset` (when `resets_at` passes), a newer `below_limit` reading, or
     a Core `allow_over_limit` decision; completed native attempts emit usage-bearing
     receipts to pass daily `reconcile`, while completed turns reporting no
     provider usage emit `usage: null` so Core `reconcile` surfaces them in
-    `requests.without_usage` — verified for Core `allow_over_limit` allowance and
-    daily `reconcile` by
-    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L453),
-    for `window_reset` reopening without Core by
-    [`request_records_passed_weekly_reset_opens_the_gate_without_core`](../../crates/symbiotic-gateway/src/request_record_tests.rs#L346-L374),
-    for newer `below_limit` reopening by
-    [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](../../crates/symbiotic-gateway/src/quota_usage_tests.rs#L83-L138),
+    `requests.without_usage` — verified directly at the native CLI + real Core
+    boundary for Core `allow_over_limit` allowance and daily `reconcile` by
+    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L453)
     and for empty CLI usage -> `usage: null` -> `requests.without_usage` by
     [`records::tests::request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744)
     and
-    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L630-L817).
-  - `GW-ACC-3` (**Active** · *Integration recovery tests*): Manual `job_id`
-    receipt lookup collects pending rows from `outbox.sqlite` first, paginates
-    Core `events.since` from `"after": 0` through `"events": []`, and
-    deduplicates by `request_id` across both stores; exact `request_id` receipt
-    lookup checks pending `outbox.sqlite` by `request_id` first (stopping
-    without calling Core if matched), otherwise pages Core `events.since` from
-    `"after": 0` until the matching request or an empty `"events": []` page —
-    verified for `job_id` recovery by
+    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L630-L817),
+    while `window_reset` and newer `below_limit` reopening have indirect
+    evidence on the shared `ModelRateState` quota gate via HTTP passthrough
+    fixtures
+    [`request_records_passed_weekly_reset_opens_the_gate_without_core`](../../crates/symbiotic-gateway/src/request_record_tests.rs#L346-L374)
+    and
+    [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](../../crates/symbiotic-gateway/src/quota_usage_tests.rs#L83-L138)
+    (native-boundary admission after `window_reset` or newer `below_limit`
+    remains unverified at the native CLI socket boundary, and Core
+    reconciliation after legitimate reopening is tracked separately).
+  - `GW-ACC-3` (**Active** · *Rust storage-interface integration fixtures*):
+    On the underlying real `outbox.sqlite` and real Core `events.since`
+    storage interfaces, manual `job_id` receipt lookup collects pending rows
+    from `outbox.sqlite` first, paginates Core `events.since` from `"after": 0`
+    through `"events": []`, and deduplicates by `request_id` across both
+    stores; exact `request_id` receipt lookup checks pending `outbox.sqlite` by
+    `request_id` first (stopping without calling Core if matched), otherwise
+    pages Core `events.since` from `"after": 0` until the matching request or an
+    empty `"events": []` page — verified against those SQLite and Core RPC
+    interfaces by
     [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L455-L628)
-    and for exact `request_id` recovery by
-    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L819-L993).
+    and
+    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L819-L993)
+    (the shell/Python commands in `crates/symbiotic-gateway/README.md` Steps
+    15–17 are operator command templates over these same interfaces and are not
+    executed directly by the Rust test suite).
 
 On the covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
 before accepting an attempt, Foundation durably reserves its enforceable charge
