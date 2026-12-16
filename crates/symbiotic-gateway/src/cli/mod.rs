@@ -5104,4 +5104,137 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         let _ = stop_tx.send(true);
         srv_task.await.unwrap().unwrap();
     }
+
+    #[tokio::test]
+    async fn full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blocking_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let cli_sock = dir.path().join("worker-admission.sock");
+        let listener = UnixListener::bind(&cli_sock).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| async move {
+                let (tx, rx) = frame_channel(STREAM_CHANNEL_CAPACITY);
+                let mut reader = NdjsonReader::new(req.into_body(), MAX_NDJSON_FRAME_BYTES);
+                tokio::spawn(async move {
+                    let invoke_line = reader.next_line().await.unwrap().unwrap();
+                    let invoke_frame: ClientFrame = serde_json::from_str(&invoke_line).unwrap();
+                    assert!(matches!(invoke_frame, ClientFrame::Invoke(_)));
+
+                    tx.send(ServerFrame::Started {
+                        run_id: "run-worker-cap".into(),
+                        family: "agy".into(),
+                        account_id: "default/agy-1".into(),
+                        driver: "agy-acp".into(),
+                    })
+                    .await
+                    .unwrap();
+
+                    for idx in 1..=16usize {
+                        tx.send(ServerFrame::McpRequest {
+                            id: format!("mcp-{idx}"),
+                            body: serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": idx,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "run_command",
+                                    "arguments": {
+                                        "command": "sleep 5",
+                                        "timeout_secs": 5
+                                    }
+                                }
+                            }),
+                        })
+                        .await
+                        .unwrap();
+                    }
+
+                    tx.send(ServerFrame::McpRequest {
+                        id: "mcp-17".into(),
+                        body: serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 17,
+                            "method": "tools/list"
+                        }),
+                    })
+                    .await
+                    .unwrap();
+
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let line = tokio::time::timeout_at(deadline, reader.next_line())
+                            .await
+                            .expect("17th concurrent worker MCP request must be rejected with 429 before queued commands finish")
+                            .unwrap()
+                            .expect("worker stream must stay open");
+                        let frame: ClientFrame = serde_json::from_str(&line).unwrap();
+                        if let ClientFrame::McpResponse { id, status, body } = frame
+                            && id == "mcp-17"
+                        {
+                            assert_eq!(status, 429, "expected HTTP 429 overload response: {body}");
+                            assert_eq!(body["id"], 17);
+                            assert_eq!(body["error"]["code"], -32000);
+                            assert_eq!(
+                                body["error"]["message"],
+                                "worker_too_many_pending_mcp_calls"
+                            );
+                            break;
+                        }
+                    }
+
+                    tx.send(ServerFrame::Completed {
+                        status: "end_turn".into(),
+                        response: "done".into(),
+                        structured_output: None,
+                        usage: protocol::UsageReport::default(),
+                    })
+                    .await
+                    .unwrap();
+                });
+
+                let body_stream: NdjsonBoxStream = Box::pin(encode_server_frames(rx));
+                let mut response = Response::new(StreamBody::new(body_stream));
+                *response.status_mut() = StatusCode::OK;
+                response.headers_mut().insert(
+                    hyper::header::CONTENT_TYPE,
+                    hyper::header::HeaderValue::from_static("application/x-ndjson"),
+                );
+                Ok::<_, hyper::Error>(response)
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            HarnessClient::invoke_with_shell(
+                &cli_sock,
+                &ws,
+                Some("run-worker-cap"),
+                true,
+                InvokeRequest {
+                    family: "agy".into(),
+                    model: None,
+                    mode: Mode::McpBridge,
+                    prompt: "test overload".into(),
+                    system_prompt_append: None,
+                    json_schema: None,
+                    timeout_secs: Some(10),
+                    mcp_tools: vec![],
+                },
+            ),
+        )
+        .await
+        .expect("stream reader must stay unblocked while 16 worker tasks are busy")
+        .expect("invocation must complete cleanly on ServerFrame::Completed");
+        assert_eq!(result.status, "end_turn");
+        assert_eq!(result.response, "done");
+
+        let _ = server_task.await;
+    }
 }
