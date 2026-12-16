@@ -97,3 +97,193 @@ fn harness_binary_rejects_oversized_files_and_null_schema_before_socket_connect(
         "expected null-schema rejection before socket connect, got: {stderr_null}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_binary_sigint_kills_running_shell_process_group_before_exit() {
+    use bytes::Bytes;
+    use futures_util::stream::poll_fn;
+    use http_body_util::StreamBody;
+    use hyper::{
+        Request, Response, StatusCode,
+        body::{Frame, Incoming},
+        service::service_fn,
+    };
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::time::{Duration, Instant};
+    use symbiotic_harness::{
+        encode_ndjson_line,
+        ndjson::NdjsonReader,
+        protocol::{ClientFrame, MAX_NDJSON_FRAME_BYTES, ServerFrame},
+    };
+    use tokio::{net::UnixListener, sync::mpsc};
+
+    struct CleanupGuard {
+        harness_pid: Option<i32>,
+        child_pid: Option<i32>,
+    }
+
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.child_pid {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            if let Some(pid) = self.harness_pid {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("sigint.sock");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let pid_file = ws.join("child.pid");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let io = TokioIo::new(stream);
+        let svc = service_fn(move |req: Request<Incoming>| async move {
+            let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+            let mut reader = NdjsonReader::new(req.into_body(), MAX_NDJSON_FRAME_BYTES);
+            tokio::spawn(async move {
+                let Some(line) = reader.next_line().await.ok().flatten() else {
+                    return;
+                };
+                let frame: ClientFrame = serde_json::from_str(&line).unwrap();
+                assert!(matches!(frame, ClientFrame::Invoke(_)));
+
+                let started = encode_ndjson_line(&ServerFrame::Started {
+                    run_id: "run-sigint".into(),
+                    family: "agy".into(),
+                    account_id: "default/agy-1".into(),
+                    driver: "agy-acp".into(),
+                })
+                .unwrap();
+                let _ = tx.send(started).await;
+
+                let mcp = encode_ndjson_line(&ServerFrame::McpRequest {
+                    id: "mcp-1".into(),
+                    body: serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_command",
+                            "arguments": {
+                                "command": "sh -c 'sleep 30 & echo $! > child.pid; wait'",
+                                "timeout_secs": 30
+                            }
+                        }
+                    }),
+                })
+                .unwrap();
+                let _ = tx.send(mcp).await;
+
+                // Keep stream open until client disconnects or server task aborts.
+                while let Ok(Some(_)) = reader.next_line().await {}
+            });
+
+            let body = poll_fn(move |cx| match rx.poll_recv(cx) {
+                std::task::Poll::Ready(Some(b)) => {
+                    std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(b))))
+                }
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            });
+            let mut resp = Response::new(StreamBody::new(body));
+            *resp.status_mut() = StatusCode::OK;
+            Ok::<_, hyper::Error>(resp)
+        });
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(io, svc)
+            .await;
+    });
+
+    let bin = env!("CARGO_BIN_EXE_symbiotic-harness");
+    let mut harness = std::process::Command::new(bin)
+        .args([
+            "run",
+            "--allow-shell",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--family",
+            "agy",
+            "--mode",
+            "mcp-bridge",
+            "--prompt",
+            "sigint test",
+        ])
+        .spawn()
+        .unwrap();
+    let harness_pid = i32::try_from(harness.id()).unwrap();
+    let mut guard = CleanupGuard {
+        harness_pid: Some(harness_pid),
+        child_pid: None,
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let child_pid = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Some(tok) = raw.lines().next()
+            && !tok.trim().is_empty()
+            && let Ok(pid) = tok.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        if let Ok(Some(status)) = harness.try_wait() {
+            panic!("symbiotic-harness exited prematurely before writing child.pid: {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for child.pid from worker run_command"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    guard.child_pid = Some(child_pid);
+
+    assert_eq!(
+        unsafe { libc::kill(harness_pid, libc::SIGINT) },
+        0,
+        "failed to send SIGINT to symbiotic-harness"
+    );
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = harness.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "symbiotic-harness did not exit within 5s after SIGINT"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    guard.harness_pid = None;
+    assert!(!status.success(), "SIGINT exit status must be non-zero");
+
+    let kill_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let rc = unsafe { libc::kill(child_pid, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            break;
+        }
+        assert!(
+            Instant::now() < kill_deadline,
+            "background shell child pid {child_pid} stayed alive after symbiotic-harness exited on SIGINT"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    server_task.abort();
+}

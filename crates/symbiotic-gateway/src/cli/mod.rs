@@ -1700,6 +1700,7 @@ mod tests {
         );
     }
 
+    /// Verifies `GW-ACC-6` (docs/architecture/boundary.md): `passthrough.health_path` requires non-empty `passthrough.routes`.
     #[test]
     fn cli_config_rejects_passthrough_health_path_without_routes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1828,7 +1829,7 @@ mod tests {
         );
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): sibling healthy account selection when another account fails cooldown persistence.
+    /// Verifies `GW-ACC-5` (docs/architecture/boundary.md): sibling healthy account selection when another account fails cooldown persistence.
     #[tokio::test]
     async fn cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling() {
         let dir = tempfile::tempdir().unwrap();
@@ -2522,7 +2523,7 @@ esac
         srv_task.await.unwrap().unwrap();
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): clean shutdown drain and outbox flush barrier.
+    /// Verifies `GW-ACC-7` (docs/architecture/boundary.md): clean shutdown drain and outbox flush barrier.
     #[tokio::test]
     async fn gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -4118,7 +4119,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         );
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): account slot stays held until durable cooldown persistence finishes.
+    /// Verifies `GW-ACC-5` (docs/architecture/boundary.md): account slot stays held until durable cooldown persistence finishes.
     #[tokio::test]
     async fn gateway_cli_slot_remains_held_while_cooldown_persists() {
         let dir = tempfile::tempdir().unwrap();
@@ -4262,7 +4263,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         srv_task.await.unwrap().unwrap();
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): per-account `cooldown_persist_failed` isolation, HTTP `503` `refused` receipt & `health_path` resilience across both listeners.
+    /// Verifies `GW-ACC-5` and `GW-ACC-6` (docs/architecture/boundary.md): per-account `cooldown_persist_failed` isolation, HTTP `503` `refused` receipt & `health_path` resilience across both listeners.
     #[tokio::test]
     async fn gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4760,7 +4761,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         );
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): non-ASCII `x-symbiotic-machine` rejection and `local-worker` default `job_id` when absent.
+    /// Verifies `GW-ACC-4` (docs/architecture/boundary.md): non-ASCII `x-symbiotic-machine` rejection and `local-worker` default `job_id` when absent.
     #[tokio::test]
     async fn gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent() {
         use bytes::Bytes;
@@ -4934,7 +4935,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         assert_eq!(job_id, "local-worker");
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): stalled initial native upload times out at `io_timeout_seconds` and releases listener capacity.
+    /// Verifies `GW-ACC-4` (docs/architecture/boundary.md): stalled initial native upload times out at `io_timeout_seconds` and releases listener capacity.
     #[tokio::test]
     async fn gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit() {
         use bytes::Bytes;
@@ -5110,100 +5111,128 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("workspace");
         fs::create_dir_all(&ws).unwrap();
+        let fifo = ws.join("release.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let ready_marker = ws.join("first_started");
+
         let cli_sock = dir.path().join("worker-admission.sock");
         let listener = UnixListener::bind(&cli_sock).unwrap();
+        let ws_server = ws.clone();
+        let ready_server = ready_marker.clone();
 
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let io = TokioIo::new(stream);
-            let svc = service_fn(move |req: Request<Incoming>| async move {
-                let (tx, rx) = frame_channel(STREAM_CHANNEL_CAPACITY);
-                let mut reader = NdjsonReader::new(req.into_body(), MAX_NDJSON_FRAME_BYTES);
-                tokio::spawn(async move {
-                    let invoke_line = reader.next_line().await.unwrap().unwrap();
-                    let invoke_frame: ClientFrame = serde_json::from_str(&invoke_line).unwrap();
-                    assert!(matches!(invoke_frame, ClientFrame::Invoke(_)));
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let ws_req = ws_server.clone();
+                let ready_req = ready_server.clone();
+                async move {
+                    let (tx, rx) = frame_channel(STREAM_CHANNEL_CAPACITY);
+                    let mut reader = NdjsonReader::new(req.into_body(), MAX_NDJSON_FRAME_BYTES);
+                    tokio::spawn(async move {
+                        let invoke_line = reader.next_line().await.unwrap().unwrap();
+                        let invoke_frame: ClientFrame = serde_json::from_str(&invoke_line).unwrap();
+                        assert!(matches!(invoke_frame, ClientFrame::Invoke(_)));
 
-                    tx.send(ServerFrame::Started {
-                        run_id: "run-worker-cap".into(),
-                        family: "agy".into(),
-                        account_id: "default/agy-1".into(),
-                        driver: "agy-acp".into(),
-                    })
-                    .await
-                    .unwrap();
+                        tx.send(ServerFrame::Started {
+                            run_id: "run-worker-cap".into(),
+                            family: "agy".into(),
+                            account_id: "default/agy-1".into(),
+                            driver: "agy-acp".into(),
+                        })
+                        .await
+                        .unwrap();
 
-                    for idx in 1..=16usize {
+                        let first_cmd = "touch first_started && read line < release.fifo";
+                        let wait_cmd = "read line < release.fifo";
+                        for idx in 1..=16usize {
+                            tx.send(ServerFrame::McpRequest {
+                                id: format!("mcp-{idx}"),
+                                body: serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": idx,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "run_command",
+                                        "arguments": {
+                                            "command": if idx == 1 { first_cmd } else { wait_cmd },
+                                            "timeout_secs": 30
+                                        }
+                                    }
+                                }),
+                            })
+                            .await
+                            .unwrap();
+                        }
+
+                        // Wait deterministically until the first worker command holds the FIFO gate.
+                        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                        while !ready_req.exists() {
+                            assert!(
+                                tokio::time::Instant::now() < ready_deadline,
+                                "timed out waiting for first worker command to signal {} in {}",
+                                ready_req.display(),
+                                ws_req.display()
+                            );
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+
                         tx.send(ServerFrame::McpRequest {
-                            id: format!("mcp-{idx}"),
+                            id: "mcp-17".into(),
                             body: serde_json::json!({
                                 "jsonrpc": "2.0",
-                                "id": idx,
-                                "method": "tools/call",
-                                "params": {
-                                    "name": "run_command",
-                                    "arguments": {
-                                        "command": "sleep 5",
-                                        "timeout_secs": 5
-                                    }
-                                }
+                                "id": 17,
+                                "method": "tools/list"
                             }),
                         })
                         .await
                         .unwrap();
-                    }
 
-                    tx.send(ServerFrame::McpRequest {
-                        id: "mcp-17".into(),
-                        body: serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": 17,
-                            "method": "tools/list"
-                        }),
-                    })
-                    .await
-                    .unwrap();
-
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                    loop {
-                        let line = tokio::time::timeout_at(deadline, reader.next_line())
-                            .await
-                            .expect("17th concurrent worker MCP request must be rejected with 429 before queued commands finish")
-                            .unwrap()
-                            .expect("worker stream must stay open");
-                        let frame: ClientFrame = serde_json::from_str(&line).unwrap();
-                        if let ClientFrame::McpResponse { id, status, body } = frame
-                            && id == "mcp-17"
-                        {
-                            assert_eq!(status, 429, "expected HTTP 429 overload response: {body}");
-                            assert_eq!(body["id"], 17);
-                            assert_eq!(body["error"]["code"], -32000);
-                            assert_eq!(
-                                body["error"]["message"],
-                                "worker_too_many_pending_mcp_calls"
-                            );
-                            break;
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                        loop {
+                            let line = tokio::time::timeout_at(deadline, reader.next_line())
+                                .await
+                                .expect("17th concurrent worker MCP request must be rejected with 429 while permits are held")
+                                .unwrap()
+                                .expect("worker stream must stay open");
+                            let frame: ClientFrame = serde_json::from_str(&line).unwrap();
+                            if let ClientFrame::McpResponse { id, status, body } = frame
+                                && id == "mcp-17"
+                            {
+                                assert_eq!(
+                                    status, 429,
+                                    "expected HTTP 429 overload response: {body}"
+                                );
+                                assert_eq!(body["id"], 17);
+                                assert_eq!(body["error"]["code"], -32000);
+                                assert_eq!(
+                                    body["error"]["message"],
+                                    "worker_too_many_pending_mcp_calls"
+                                );
+                                break;
+                            }
                         }
-                    }
 
-                    tx.send(ServerFrame::Completed {
-                        status: "end_turn".into(),
-                        response: "done".into(),
-                        structured_output: None,
-                        usage: protocol::UsageReport::default(),
-                    })
-                    .await
-                    .unwrap();
-                });
+                        tx.send(ServerFrame::Completed {
+                            status: "end_turn".into(),
+                            response: "done".into(),
+                            structured_output: None,
+                            usage: protocol::UsageReport::default(),
+                        })
+                        .await
+                        .unwrap();
+                    });
 
-                let body_stream: NdjsonBoxStream = Box::pin(encode_server_frames(rx));
-                let mut response = Response::new(StreamBody::new(body_stream));
-                *response.status_mut() = StatusCode::OK;
-                response.headers_mut().insert(
-                    hyper::header::CONTENT_TYPE,
-                    hyper::header::HeaderValue::from_static("application/x-ndjson"),
-                );
-                Ok::<_, hyper::Error>(response)
+                    let body_stream: NdjsonBoxStream = Box::pin(encode_server_frames(rx));
+                    let mut response = Response::new(StreamBody::new(body_stream));
+                    *response.status_mut() = StatusCode::OK;
+                    response.headers_mut().insert(
+                        hyper::header::CONTENT_TYPE,
+                        hyper::header::HeaderValue::from_static("application/x-ndjson"),
+                    );
+                    Ok::<_, hyper::Error>(response)
+                }
             });
             let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                 .serve_connection(io, svc)
@@ -5211,7 +5240,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         });
 
         let result = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(5),
             HarnessClient::invoke_with_shell(
                 &cli_sock,
                 &ws,

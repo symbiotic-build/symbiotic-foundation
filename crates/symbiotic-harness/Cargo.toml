@@ -17,8 +17,9 @@ libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "process", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["net", "io-util", "process", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]
+hyper = { version = "1", features = ["http2", "server"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

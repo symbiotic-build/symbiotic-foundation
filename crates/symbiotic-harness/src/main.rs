@@ -154,7 +154,16 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
         None => None,
     };
 
-    let result = HarnessClient::invoke_with_shell(
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let cancel = async {
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+    };
+
+    let result = HarnessClient::invoke_with_shell_until(
         &socket,
         &workspace,
         run_id.as_deref(),
@@ -169,6 +178,7 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
             timeout_secs,
             mcp_tools: vec![],
         },
+        cancel,
     )
     .await?;
 

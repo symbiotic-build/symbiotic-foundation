@@ -50,19 +50,23 @@
   separates body collection from its reply timeout: first it reads and decodes
   up to **16 MiB** (`MAX_MCP_BODY_BYTES` / `MAX_NDJSON_FRAME_BYTES`) for the
   request body and outgoing frame without a per-upload or enqueue deadline (the
-  outer invocation deadline applies **only** when the caller sets
-  `--timeout-secs`; omitting `--timeout-secs` awaits the driver without an outer
-  invocation timeout); only **after** the encoded JSON-RPC request is accepted
-  onto the worker outbound channel does `McpRelay` start its independent
-  **120 s** reply timer (`HTTP 504 worker_mcp_timeout`). On the worker side,
-  `HarnessClient` acquires a bounded tool-task permit (up to **16** concurrent
-  active tasks per invocation, `MAX_CONCURRENT_MCP_TASKS`) via
+  outer `--timeout-secs` deadline, when set, bounds **driver execution and
+  relay/tool activity during that execution**, with admission before it and
+  terminal accounting afterward; omitting `--timeout-secs` awaits the driver
+  without an outer invocation timeout); only **after** the encoded JSON-RPC
+  request is accepted onto the worker outbound channel does `McpRelay` start its
+  independent **120 s** reply timer (`HTTP 504 worker_mcp_timeout`). On the
+  worker side, `HarnessClient` acquires a bounded tool-task permit (up to
+  **16** concurrent active tasks per invocation, `MAX_CONCURRENT_MCP_TASKS`) via
   `try_acquire_owned()` **before** spawning a task or retaining the request
   body: when all 16 permits are busy, it drops the body immediately (keeping
   only a bounded scalar `rpc_id`) and returns compact `ClientFrame::McpResponse
   { status: 429 }` JSON-RPC `-32000` `worker_too_many_pending_mcp_calls` via
   non-blocking `try_send`, keeping the stream reader free for terminal frames
   (`Completed`/`Error`) rather than buffering waiting requests in spawned tasks.
+  On local `SIGINT` or `SIGTERM`, the CLI routes the signal through invocation
+  cancellation and awaits worker task cleanup (killing active shell child
+  process groups) before exiting non-zero.
   For admitted `run_command` tasks, the `1..=120 s` timer (recommended
   `<= 110 s` or lower when running concurrent shell calls for headroom) starts
   upon entering `run_command` and bounds **both** waiting for the worker shell
@@ -81,21 +85,20 @@
 
 ## CLI
 
+### Direct against `symbiotic-gateway`'s CLI socket
+
+Prerequisites: a running gateway with `cli.socket_path`, configured family/account login on control, and workspace directory. When Core daily reconciliation is enabled, register `"$RUN_ID"` in the receiving `"$CORE_STATE_DIR"` instance as the `symbiotic` service user **before** dispatch so Core does not flag receipts under `requests.unknown_job` (`passed: false`); captured provider usage satisfies `requests.without_usage`. (`--timeout-secs` is optional and bounds driver/relay execution between admission and terminal accounting.)
+
 ```sh
-# Direct against symbiotic-gateway's CLI socket (prerequisites: running gateway with
-# cli.socket_path, configured family/account login on control, and workspace dir).
-# Capture a unique --run-id before dispatch so dropped runs stay reconcilable, and
-# register it in the receiving Core instance when daily reconciliation is enabled
-# so Core does not flag receipts under requests.unknown_job (passed: false);
-# captured provider usage satisfies requests.without_usage.
-# (--timeout-secs is optional and enables the outer invocation_timed_out deadline.)
 set -eu
 RUN_ID=$(python3 -c 'import uuid; print(f"run-{uuid.uuid4()}")')
 printf 'RUN_ID=%s\n' "$RUN_ID"
-# Optional/conditional when Core daily reconciliation runs against CORE_STATE_DIR:
-# CORE_STATE_DIR='/path/to/matching-core-state'
-# symbiotic-core --state "$CORE_STATE_DIR" job.create \
-#   "{\"id\":\"$RUN_ID\",\"kind\":\"harness_run\",\"product\":\"cli\",\"model_route\":\"cli:agy\"}"
+
+# Conditional (when Core daily reconciliation runs on CORE_STATE_DIR, run as symbiotic user):
+CORE_STATE_DIR='/path/to/matching-core-state'   # e.g. /var/lib/symbiotic-core
+symbiotic-core --state "$CORE_STATE_DIR" job.create \
+  "{\"id\":\"$RUN_ID\",\"kind\":\"harness_run\",\"product\":\"cli\",\"model_route\":\"cli:agy\"}"
+
 symbiotic-harness run \
   --socket /var/lib/symbiotic-gateway/run/harness.sock \
   --workspace /path/to/workspace \
@@ -104,9 +107,14 @@ symbiotic-harness run \
   --run-id "$RUN_ID" \
   --timeout-secs 300 \
   --prompt "Read hello.txt and summarize"
+```
 
-# Over Spaceport's worker socket inside an isolated sandbox (spaceport-control
-# replaces x-symbiotic-run with its verified control run identity for Core/outbox):
+### Over Spaceport's worker socket inside an isolated sandbox
+
+Prerequisites: run only inside an isolated Spaceport worker sandbox; `spaceport-control` replaces worker-supplied `x-symbiotic-run` with its verified control run identity for Core/outbox (and registers the control run). (`--timeout-secs` is optional and bounds driver/relay execution.)
+
+```sh
+set -eu
 symbiotic-harness run \
   --socket /run/spaceport/harness/harness.sock \
   --workspace /workspace \
