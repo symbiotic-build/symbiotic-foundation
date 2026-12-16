@@ -252,7 +252,9 @@ commit records are not alternative canonical accounting stores.
   durable `RequestRecord.usage` in `outbox.sqlite` / Core stores only the
   nested provider `usage` object and normalized token counters (so after a
   lost reply, operators recover token usage from `outbox.sqlite` / Core and
-  dollar spend from provider billing or Core pricing).
+  dollar spend from provider billing when it can attribute spend to the
+  attempt; otherwise the dollar amount remains unknown because Core sums token
+  and request counts rather than USD pricing).
 
   Transport lookup keys (`job_id` groups all attempts of an operation via
   **Procedure A**; `request_id` identifies individual provider attempts via
@@ -299,9 +301,16 @@ commit records are not alternative canonical accounting stores.
     [Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation);
     for direct calls, capture a unique `--run-id` before dispatch and match it
     as `job_id` (**Procedure A**, or match `cli-<uuid>` via **Procedure B**
-    when a gateway diagnostic reports `request_id=cli-<uuid>`; omitting
-    `--run-id` falls back to `x-symbiotic-machine` / `local-worker`, which
-    filters candidate records only). For Spaceport-forwarded calls,
+    when a gateway diagnostic reports `request_id=cli-<uuid>`). When
+    `--run-id` / `x-symbiotic-run` is omitted, Gateway assigns its generated
+    `request_id` (`cli-<uuid>`) to `ServerFrame::Started.run_id`; direct
+    protocol clients that capture `Started.run_id` before a timeout, driver
+    failure, or disconnect must use that exact `request_id` for **Procedure B**
+    lookup (rather than ambiguous machine-label **Procedure A**), whereas the
+    bundled `symbiotic-harness` CLI returns terminal errors without surfacing
+    `Started.run_id` and falls back to `x-symbiotic-machine` / `local-worker`
+    candidate filtering via **Procedure A** unless a diagnostic emits
+    `request_id=cli-<uuid>`. For Spaceport-forwarded calls,
     `spaceport-control` replaces any worker-supplied `x-symbiotic-run` /
     `--run-id`: when a diagnostic supplies `request_id=cli-<uuid>` (such as
     `receipt_persist_failed` or `cooldown_persist_failed`), query that
@@ -442,21 +451,43 @@ commit records are not alternative canonical accounting stores.
     drains active invocations, and awaits `outbox.flush()` before exiting —
     verified by
     [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2526-L2789).
-  - <a id="req-gw-acc-8"></a>`GW-ACC-8` (**Active** · *Stand-in socket fixture; live Claude CLI unverified* · [Evidence](#test-gw-acc-8)): **Driver `json_schema` delivery & `structured_output` non-validation contract:**
-    `agy-print`, `claude-print`, and `codex-exec` accept `json_schema` (validated
-    up to `64 KiB` / `16 MiB` request limits; `claude` receives compact
-    `--json-schema` JSON at child launch). When a child exits `0` without
-    driver-supplied structured output or fallback-extractable JSON (via
-    [`cli/drivers/mod.rs`](../../crates/symbiotic-gateway/src/cli/drivers/mod.rs#L214-L230)),
-    `agy-print` fails with `driver_failed` (`status: 502`), whereas
-    `claude-print` and `codex-exec` emit `ServerFrame::Completed` with
-    `status: "success"`, `response`, and `structured_output: None`. None of the
-    three schema-validates fallback-extracted JSON against `json_schema`, so
-    strict callers must validate both `HarnessResult.structured_output.is_some()`
-    and schema conformance. Claude's `--json-schema` launch delivery and
-    missing-output completion behavior are verified with a stand-in script by
-    [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3902-L4020);
-    live `claude` CLI behavior remains unverified.
+  - <a id="req-gw-acc-8"></a>`GW-ACC-8` (**Active** · *Claude stand-in fixture & extractor unit test; live CLIs & `agy-print`/`codex-exec` socket boundaries unverified* · [Evidence](#test-gw-acc-8)): **Driver `json_schema` admission bounds, `null` handling, & `structured_output` non-validation contract:**
+    `agy-print`, `claude-print`, and `codex-exec` accept `json_schema`. Admission
+    limits apply at three distinct layers before any child spawn (and write no
+    `RequestRecord`): `(1)` `symbiotic-harness` CLI `--json-schema` file read
+    ([`main.rs`](../../crates/symbiotic-harness/src/main.rs#L139-L155)) rejects
+    files exceeding `16 MiB` (`MAX_NDJSON_FRAME_BYTES`) or explicit JSON `null`
+    before dialing (`HarnessError::InvalidInput`, non-zero exit); `(2)`
+    `symbiotic-harness` `Invoke` encoding
+    ([`lib.rs`](../../crates/symbiotic-harness/src/lib.rs#L1333-L1337)) rejects
+    any full serialized `ClientFrame::Invoke` NDJSON line exceeding `16 MiB`
+    before dialing (`HarnessError::InvalidInput`, non-zero exit); `(3)` Gateway
+    `claude-print` admission
+    ([`cli/mod.rs`](../../crates/symbiotic-gateway/src/cli/mod.rs#L544-L553),
+    [`cli/mod.rs`](../../crates/symbiotic-gateway/src/cli/mod.rs#L593-L609))
+    enforces a `64 KiB` (`MAX_ARGV_ELEMENT_BYTES`) compact-JSON argv limit for
+    `claude-print` only (`agy-print` and `codex-exec` pass schemas via temp
+    files), refusing with `ServerFrame::Error { code: "invalid_input", ... }`.
+    JSON `null` is treated as absent (`None`) across driver event parsers
+    (`claude.rs`, `agy_print.rs`), fallback text extraction in
+    [`try_extract_structured_output`](../../crates/symbiotic-gateway/src/cli/drivers/mod.rs#L214-L233),
+    and wire `ServerFrame::Completed.structured_output` decoding. By stand-in
+    fixture
+    ([`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3902-L4020)),
+    Claude receives `--json-schema`, refuses `>64 KiB` schemas with
+    `invalid_input`, and emits `status: "success"`, `structured_output: None` when
+    structured output is absent (live `claude` CLI remains unverified). By unit
+    test
+    ([`cli::drivers::tests::try_extract_structured_output_ignores_json_null_and_extracts_non_null_json`](../../crates/symbiotic-gateway/src/cli/drivers/mod.rs#L309-L328)),
+    fallback extraction treats raw/fenced JSON `null` as `None` and parses
+    non-null JSON without validating against `json_schema` (strict callers must
+    validate both `HarnessResult.structured_output.is_some()` and schema
+    conformance). By code reading (socket boundary untested), `agy-print` fails
+    with `driver_failed` (`status: 502`,
+    [`agy_print.rs`](../../crates/symbiotic-gateway/src/cli/drivers/agy_print.rs#L283-L301))
+    and `codex-exec` emits `status: "success"`, `structured_output: None`
+    ([`codex.rs`](../../crates/symbiotic-gateway/src/cli/drivers/codex.rs#L244-L258))
+    when structured output is absent.
 
   #### Acceptance Evidence Index
 
@@ -479,7 +510,7 @@ commit records are not alternative canonical accounting stores.
   | <a id="test-gw-acc-6a"></a>`TEST-GW-ACC-6A` | [`GW-ACC-6A`](#req-gw-acc-6a) | [`cli_config_rejects_passthrough_health_path_without_routes`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1703-L1726) |
   | <a id="test-gw-acc-6b"></a>`TEST-GW-ACC-6B` | [`GW-ACC-6B`](#req-gw-acc-6b) | [`gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4270-L4766) |
   | <a id="test-gw-acc-7"></a>`TEST-GW-ACC-7` | [`GW-ACC-7`](#req-gw-acc-7) | [`gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2526-L2789) |
-  | <a id="test-gw-acc-8"></a>`TEST-GW-ACC-8` | [`GW-ACC-8`](#req-gw-acc-8) | [`gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3902-L4020) |
+  | <a id="test-gw-acc-8"></a>`TEST-GW-ACC-8` | [`GW-ACC-8`](#req-gw-acc-8) | [`gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3902-L4020), [`try_extract_structured_output_ignores_json_null_and_extracts_non_null_json`](../../crates/symbiotic-gateway/src/cli/drivers/mod.rs#L309-L328) |
 
 On the covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
 before accepting an attempt, Foundation durably reserves its enforceable charge

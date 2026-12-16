@@ -211,7 +211,8 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String
         .map_err(|e| format!("write private file: {e}"))
 }
 
-/// Parse structured JSON out of a text response when a schema was requested.
+/// Parse non-null structured JSON out of a text response when a schema was requested.
+/// JSON `null` is treated as absent (`None`), matching driver event parsers and wire decoding.
 pub(crate) fn try_extract_structured_output(
     schema: Option<&Value>,
     response: &str,
@@ -219,14 +220,16 @@ pub(crate) fn try_extract_structured_output(
     schema?;
     let trimmed = response.trim();
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        return Some(val);
+        return (!val.is_null()).then_some(val);
     }
     let stripped = trimmed
         .strip_prefix("```json")
         .or_else(|| trimmed.strip_prefix("```"))
         .and_then(|s| s.strip_suffix("```"))
         .map(str::trim)?;
-    serde_json::from_str::<Value>(stripped).ok()
+    serde_json::from_str::<Value>(stripped)
+        .ok()
+        .filter(|v| !v.is_null())
 }
 
 /// Merge nonzero token counts from a parsed `UsageReport` update into an accumulator.
@@ -295,5 +298,32 @@ pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
         if cancel.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Verifies [`GW-ACC-8`](../../../../../docs/architecture/boundary.md#req-gw-acc-8): fallback structured-output extraction treats JSON `null` (raw or fenced) as absent (`None`) while extracting non-null JSON values.
+    #[test]
+    fn try_extract_structured_output_ignores_json_null_and_extracts_non_null_json() {
+        let schema = json!({"type": "object"});
+        assert_eq!(
+            try_extract_structured_output(Some(&schema), "null"),
+            None,
+            "raw JSON null must be treated as absent structured_output"
+        );
+        assert_eq!(
+            try_extract_structured_output(Some(&schema), "```json\nnull\n```"),
+            None,
+            "fenced JSON null must be treated as absent structured_output"
+        );
+        assert_eq!(
+            try_extract_structured_output(Some(&schema), "```json\n{\"ok\":true}\n```"),
+            Some(json!({"ok": true}))
+        );
+        assert_eq!(try_extract_structured_output(None, "{\"ok\":true}"), None);
     }
 }
