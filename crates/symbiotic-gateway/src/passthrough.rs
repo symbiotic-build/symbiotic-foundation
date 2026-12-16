@@ -297,6 +297,7 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
         || pass.max_connections == 0
         || pass.max_connections > Semaphore::MAX_PERMITS
         || (pass.routes.is_empty() && config.cli.is_none())
+        || (pass.routes.is_empty() && pass.health_path.is_some())
         || pass
             .retry_policies
             .iter()
