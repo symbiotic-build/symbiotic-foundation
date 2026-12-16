@@ -34,7 +34,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -521,6 +521,7 @@ pub(crate) struct CliState {
     records: Arc<Records>,
     shutdown_tx: watch::Sender<bool>,
     invocations: Mutex<Option<JoinSet<bool>>>,
+    persist_failed: AtomicBool,
 }
 
 impl CliState {
@@ -554,7 +555,19 @@ impl CliState {
             records,
             shutdown_tx,
             invocations: Mutex::new(Some(JoinSet::new())),
+            persist_failed: AtomicBool::new(false),
         }))
+    }
+
+    fn note_invocation_result(&self, res: Result<bool, tokio::task::JoinError>) {
+        match res {
+            Ok(true) => self.persist_failed.store(true, Ordering::Release),
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "cli invocation task panicked");
+                self.persist_failed.store(true, Ordering::Release);
+            }
+        }
     }
 
     fn is_stopping(&self) -> bool {
@@ -636,17 +649,9 @@ pub(crate) async fn serve_until_with_flush_hook(
                     state.shutdown_tx.send_replace(true);
                     guard.take().unwrap_or_default()
                 };
-                let mut persist_failed = false;
                 let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_GRACE, async {
                     while let Some(res) = active_invocations.join_next().await {
-                        match res {
-                            Ok(true) => persist_failed = true,
-                            Ok(false) => {}
-                            Err(err) => {
-                                tracing::warn!(error = %err, "cli invocation task failed during shutdown");
-                                persist_failed = true;
-                            }
-                        }
+                        state.note_invocation_result(res);
                     }
                 })
                 .await;
@@ -675,7 +680,7 @@ pub(crate) async fn serve_until_with_flush_hook(
                     let _ = tx.send(());
                 }
                 state.records.outbox.flush().await?;
-                if timed_out || persist_failed {
+                if timed_out || state.persist_failed.load(Ordering::Acquire) {
                     return Err(GatewayError::StateUnavailable);
                 }
                 return shutdown_result;
@@ -792,7 +797,9 @@ async fn handle_request(
                 "gateway_stopping",
             ));
         };
-        while set.try_join_next().is_some() {}
+        while let Some(res) = set.try_join_next() {
+            state.note_invocation_result(res);
+        }
         let inv_state = state.clone();
         set.spawn(async move {
             match run_invocation_stream(
@@ -3321,22 +3328,32 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         .unwrap();
         fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
 
+        let fake_agy = dir.path().join("fake-agy-ok.sh");
+        fs::write(
+            &fake_agy,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"event\":\"complete\",\"status\":\"success\",\"response\":\"ok\"}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
         let cli_sock = dir.path().join("harness.sock");
         let mut acc = test_account("c1", DriverKind::Claude);
         acc.family = "claude".into();
         acc.binary = Some(fake_claude);
+        let mut agy_acc = test_account("a2", DriverKind::AgyPrint);
+        agy_acc.binary = Some(fake_agy);
         let cli_cfg = CliConfig {
             socket_path: cli_sock.clone(),
             group_readable: false,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
-            accounts: vec![acc],
+            accounts: vec![acc, agy_acc],
         };
         let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
         let gateway = Gateway::open(gw_cfg).unwrap();
-        let outbox_conn =
-            rusqlite::Connection::open(gateway.config().state_dir.join("outbox.sqlite")).unwrap();
+        let outbox_path = gateway.config().state_dir.join("outbox.sqlite");
+        let outbox_conn = rusqlite::Connection::open(&outbox_path).unwrap();
         outbox_conn
             .execute_batch(
                 "CREATE TRIGGER fail_outbox_insert BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;",
@@ -3379,10 +3396,37 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
             "expected receipt_persist_failed with request_id, got: {msg}"
         );
 
+        // Accept and complete a subsequent request after task reaping via try_join_next, then
+        // verify clean shutdown still surfaces the lost receipt as StateUnavailable.
+        let outbox_conn = rusqlite::Connection::open(&outbox_path).unwrap();
+        outbox_conn
+            .execute_batch("DROP TRIGGER fail_outbox_insert;")
+            .unwrap();
+        drop(outbox_conn);
+
+        let ok_after = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-after-outbox-fail"),
+            InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "hello-after".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_after.status, "success");
+
         let _ = stop_tx.send(());
         assert!(
             matches!(srv_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
-            "gateway shutdown must propagate receipt_persist_failed as StateUnavailable"
+            "gateway shutdown must propagate receipt_persist_failed even after reaping finished tasks"
         );
     }
 
@@ -3416,8 +3460,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         };
         let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
         let gateway = Gateway::open(gw_cfg).unwrap();
-        let outbox_conn =
-            rusqlite::Connection::open(gateway.config().state_dir.join("outbox.sqlite")).unwrap();
+        let outbox_path = gateway.config().state_dir.join("outbox.sqlite");
+        let outbox_conn = rusqlite::Connection::open(&outbox_path).unwrap();
         outbox_conn
             .execute_batch(
                 "CREATE TRIGGER fail_outbox_insert BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;",

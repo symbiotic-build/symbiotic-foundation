@@ -13,9 +13,11 @@
   reads and writes at 2 MiB, validates `read_file` `start_line`/`end_line`
   strictly as positive integers (`>= 1`, `start_line <= end_line`), validates
   optional `path` in `list_dir` / `search_files` strictly as a string (defaulting
-  to `.` only when omitted), replaces existing files in `write_file` /
-  `edit_file` via same-directory temp file + `sync_all` + permission preservation +
-  atomic rename, refuses overlapping or multiple ambiguous `edit_file` matches
+  to `.` only when omitted), serializes `write_file` / `edit_file` mutations
+  under a shared worker file lock, rejects non-regular files in `edit_file`
+  (`not_a_file`), replaces existing files in `write_file` / `edit_file` via
+  same-directory temp file + `sync_all` + permission preservation + atomic
+  rename, refuses overlapping or multiple ambiguous `edit_file` matches
   (`target_ambiguous`),
   bounds `list_dir` listings incrementally against `MAX_SEARCH_ENCODED_BYTES`
   (`16 MiB - 4096`, returning JSON-RPC `-32000` `tool_response_too_large` before

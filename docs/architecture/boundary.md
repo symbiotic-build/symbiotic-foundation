@@ -272,10 +272,10 @@ commit records are not alternative canonical accounting stores.
     driver/timeout/shutdown failures, returning `receipt_persist_failed` with
     the generated `request_id` (and propagating `StateUnavailable` from clean
     shutdown drain) if persistence fails — verified by
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3312-L3387),
-    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3390-L3512),
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3319-L3431),
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3434-L3556),
     and
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2180-L2441).
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2187-L2448).
   - `GW-ACC-2` (**Active** · *Fixture integration against `symbiotic-core-service`*):
     Codex native accounts check Core weekly quota-window gating, enforce
     `402 quota_exhausted` refusals until `allow_over_limit` is answered in Core,
