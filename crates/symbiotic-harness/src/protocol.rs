@@ -135,12 +135,8 @@ pub fn valid_identity(value: &str) -> bool {
 }
 
 /// NDJSON frame sent from worker (`symbiotic-harness`) to control (`symbiotic-gateway`).
-///
-/// Uses an explicit `Deserialize` implementation instead of `#[serde(tag = "type")]` derive so
-/// `serde_json`'s `arbitrary_precision` feature (enabled by sibling workspace crates) never fails
-/// on buffered `f64` fields while still enforcing `deny_unknown_fields` per variant.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientFrame {
     /// Start an invocation (must be the first frame).
     Invoke(InvokeRequest),
@@ -157,53 +153,16 @@ pub enum ClientFrame {
     Cancel,
 }
 
-impl<'de> Deserialize<'de> for ClientFrame {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-        let Some(tag_val) = map.remove("type") else {
-            return Err(serde::de::Error::missing_field("type"));
-        };
-        let Some(tag) = tag_val.as_str() else {
-            return Err(serde::de::Error::custom("frame `type` must be a string"));
-        };
-        let rest = serde_json::Value::Object(map);
-        match tag {
-            "invoke" => serde_json::from_value::<InvokeRequest>(rest)
-                .map(Self::Invoke)
-                .map_err(serde::de::Error::custom),
-            "mcp_response" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct McpResponsePayload {
-                    id: String,
-                    status: u16,
-                    body: serde_json::Value,
-                }
-                serde_json::from_value::<McpResponsePayload>(rest)
-                    .map(|p| Self::McpResponse {
-                        id: p.id,
-                        status: p.status,
-                        body: p.body,
-                    })
-                    .map_err(serde::de::Error::custom)
-            }
-            "cancel" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Empty {}
-                serde_json::from_value::<Empty>(rest)
-                    .map(|_| Self::Cancel)
-                    .map_err(serde::de::Error::custom)
-            }
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &["invoke", "mcp_response", "cancel"],
-            )),
-        }
-    }
+fn deserialize_opt_f64<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let num = Option::<serde_json::Number>::deserialize(deserializer)?;
+    num.map(|n| {
+        n.as_f64()
+            .ok_or_else(|| serde::de::Error::custom("invalid f64 value"))
+    })
+    .transpose()
 }
 
 /// Canonical token, cost, and timing accounting captured by the control-side CLI driver.
@@ -222,7 +181,11 @@ pub struct UsageReport {
     pub thinking_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_f64"
+    )]
     pub reported_cost_usd: Option<f64>,
     #[serde(default)]
     pub cost_basis: String,
@@ -233,11 +196,8 @@ pub struct UsageReport {
 }
 
 /// NDJSON frame sent from control (`symbiotic-gateway`) to worker (`symbiotic-harness`).
-///
-/// Uses an explicit `Deserialize` implementation for `serde_json/arbitrary_precision` workspace
-/// compatibility while enforcing `deny_unknown_fields` on every variant.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServerFrame {
     Started {
         run_id: String,
@@ -270,131 +230,6 @@ pub enum ServerFrame {
         code: String,
         message: String,
     },
-}
-
-impl<'de> Deserialize<'de> for ServerFrame {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-        let Some(tag_val) = map.remove("type") else {
-            return Err(serde::de::Error::missing_field("type"));
-        };
-        let Some(tag) = tag_val.as_str() else {
-            return Err(serde::de::Error::custom("frame `type` must be a string"));
-        };
-        let rest = serde_json::Value::Object(map);
-        match tag {
-            "started" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct StartedPayload {
-                    run_id: String,
-                    family: String,
-                    account_id: String,
-                    driver: String,
-                }
-                serde_json::from_value::<StartedPayload>(rest)
-                    .map(|p| Self::Started {
-                        run_id: p.run_id,
-                        family: p.family,
-                        account_id: p.account_id,
-                        driver: p.driver,
-                    })
-                    .map_err(serde::de::Error::custom)
-            }
-            "text_delta" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct TextDeltaPayload {
-                    text: String,
-                }
-                serde_json::from_value::<TextDeltaPayload>(rest)
-                    .map(|p| Self::TextDelta { text: p.text })
-                    .map_err(serde::de::Error::custom)
-            }
-            "tool_event" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct ToolEventPayload {
-                    name: String,
-                    status: String,
-                    #[serde(default)]
-                    summary: Option<String>,
-                }
-                serde_json::from_value::<ToolEventPayload>(rest)
-                    .map(|p| Self::ToolEvent {
-                        name: p.name,
-                        status: p.status,
-                        summary: p.summary,
-                    })
-                    .map_err(serde::de::Error::custom)
-            }
-            "mcp_request" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct McpRequestPayload {
-                    id: String,
-                    body: serde_json::Value,
-                }
-                serde_json::from_value::<McpRequestPayload>(rest)
-                    .map(|p| Self::McpRequest {
-                        id: p.id,
-                        body: p.body,
-                    })
-                    .map_err(serde::de::Error::custom)
-            }
-            "usage" => serde_json::from_value::<UsageReport>(rest)
-                .map(Self::Usage)
-                .map_err(serde::de::Error::custom),
-            "completed" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct CompletedPayload {
-                    status: String,
-                    response: String,
-                    #[serde(default)]
-                    structured_output: Option<serde_json::Value>,
-                    usage: UsageReport,
-                }
-                serde_json::from_value::<CompletedPayload>(rest)
-                    .map(|p| Self::Completed {
-                        status: p.status,
-                        response: p.response,
-                        structured_output: p.structured_output,
-                        usage: p.usage,
-                    })
-                    .map_err(serde::de::Error::custom)
-            }
-            "error" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct ErrorPayload {
-                    code: String,
-                    message: String,
-                }
-                serde_json::from_value::<ErrorPayload>(rest)
-                    .map(|p| Self::Error {
-                        code: p.code,
-                        message: p.message,
-                    })
-                    .map_err(serde::de::Error::custom)
-            }
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &[
-                    "started",
-                    "text_delta",
-                    "tool_event",
-                    "mcp_request",
-                    "usage",
-                    "completed",
-                    "error",
-                ],
-            )),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -525,9 +360,46 @@ mod tests {
                 message: "boom".into(),
             },
         );
-        assert!(serde_json::from_str::<ClientFrame>(r#"{"type":"cancel","extra":1}"#).is_err());
+        // `#[serde(tag = "type", deny_unknown_fields)]` rejects unknown fields on all payload variants.
+        // (`ClientFrame::Cancel` is a unit variant whose Serde derive matches `spaceport-core`.)
+        assert!(
+            serde_json::from_str::<ClientFrame>(
+                r#"{"type":"mcp_response","id":"1","status":200,"body":null,"extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ClientFrame>(
+                r#"{"type":"invoke","family":"agy","mode":"stateless","prompt":"hi","extra":1}"#
+            )
+            .is_err()
+        );
         assert!(
             serde_json::from_str::<ServerFrame>(r#"{"type":"usage","input_tokens":1,"extra":2}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerFrame>(
+                r#"{"type":"error","code":"e","message":"m","extra":1}"#
+            )
+            .is_err()
+        );
+
+        let zero_cost: ServerFrame =
+            serde_json::from_str(r#"{"type":"usage","reported_cost_usd":0}"#).unwrap();
+        assert_eq!(
+            zero_cost,
+            ServerFrame::Usage(UsageReport {
+                reported_cost_usd: Some(0.0),
+                ..Default::default()
+            })
+        );
+        assert!(
+            serde_json::from_str::<ServerFrame>(r#"{"type":"usage","reported_cost_usd":"bad"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerFrame>(r#"{"type":"usage","reported_cost_usd":1e500}"#)
                 .is_err()
         );
     }

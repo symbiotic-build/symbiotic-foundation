@@ -221,12 +221,13 @@ Dispatch requires an explicit runtime `state_dir`; `Runtime::in_memory()` and
 `state_dir: None` refuse with the typed `SpendLedgerUnavailable` error. Foundation
 does not invent a default persistence path.
 
-This rule applies to every Foundation execution path, including runtime calls
-outside the credential process. Automatic retry requires evidence that the failed
-attempt was pre-transport or otherwise known zero-charge. An attempt whose transport
-may have started is never blindly resent: an uncertain timeout or other unknown
-outcome enters Foundation's same-attempt recovery and reconciliation path. An error
-class or unused attempt allowance alone does not establish that retry is safe.
+All queued Foundation runtime execution paths (`symbiotic-ai-runtime` and
+`symbiotic-credential-process`) follow this pre-dispatch reservation and recovery rule,
+including runtime calls outside the credential process. Automatic retry requires evidence that
+the failed attempt was pre-transport or otherwise known zero-charge. An attempt whose transport
+may have started is never blindly resent: an uncertain timeout or other unknown outcome enters
+Foundation's same-attempt recovery and reconciliation path. An error class or unused attempt
+allowance alone does not establish that retry is safe.
 The current retry-class inventory is in [AI runtime](ai-runtime.md#policy-knobs).
 The shared queued chat, embedding, rerank and classification paths retain unknown
 charge after uncertain raw-provider failures and stop retries regardless of error class
@@ -244,15 +245,16 @@ reservation as unknown and returns recovery status; Memory stores the receipt
 reference without committing an absent result. The unused second request does
 not justify automatically retrying an uncertain first attempt.
 
-> **DECISION (operator, 2026-12-16, PR `#232`):** The durable pre-dispatch reservation and
-> authenticated same-attempt recovery obligation above remains binding on all queued
-> Foundation runtime paths (`symbiotic-ai-runtime` and `symbiotic-credential-process`).
-> Direct gateway transports — legacy HTTP passthrough (tracked in `#187`) and native CLI/MCP
-> sessions (`symbiotic-gateway` `cli`) — are approved as direct-session transports outside
-> the queued reservation engine: they enforce `AccountAdmission` capacity and cooldowns,
-> Core quota-window gating (Codex), and post-attempt durable `outbox.sqlite` ->
-> `symbiotic-core-service` (`RequestRecord`) accounting, with no automatic same-attempt replay
-> after uncertain timeouts, disconnects, or interruptions.
+Direct gateway transports — legacy HTTP passthrough (tracked in
+[`#187`](https://github.com/symbiotic-build/symbiotic-foundation/issues/187)) and native
+CLI/MCP sessions (`symbiotic-gateway` `cli`, approved per operator decision on 2026-12-16 in
+PR `#232`) — operate as a separate direct-session plane outside the queued reservation engine:
+they enforce `AccountAdmission` capacity and cooldowns, Core quota-window gating (Codex), and
+durable post-attempt `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord`) accounting,
+with no automatic same-attempt replay after uncertain timeouts, disconnects, or interruptions.
+Adding a durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss recovery in
+`symbiotic-gateway` is tracked in
+[`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
 
 Enforceable provider-request and attempt bounds are advertised separately from
 measured or estimated money. Token counts, catalogue tariffs and provider-reported
@@ -289,11 +291,11 @@ recovery deadline is defined by
 
 Passthrough routes and native CLI sessions (`symbiotic-gateway` `cli`) serve
 trusted same-UID hosts or authenticated Spaceport worker streams outside
-Memory's data authorization. Under the recorded direct-gateway decision above
-(operator, 2026-12-16, PR `#232`), both share `AccountAdmission` capacity/cooldown
-gates and `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord`)
-delivery without pre-dispatch spend reservations or same-attempt replay
-recovery; callers must not blindly resubmit interrupted or timed-out runs.
+Memory's data authorization. Under the two-plane spend contract above, both share
+`AccountAdmission` capacity/cooldown gates and `outbox.sqlite` ->
+`symbiotic-core-service` (`RequestRecord`) delivery without pre-dispatch spend
+reservations or same-attempt replay recovery; callers must not blindly resubmit
+interrupted or timed-out runs.
 
 Foundation supports embedded and service use, local and remote provider bindings,
 and keyless providers. Model execution does not require end-user login. Provider

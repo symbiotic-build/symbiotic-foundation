@@ -50,7 +50,7 @@ use symbiotic_harness::{
 use tokio::{
     net::{UnixListener, UnixStream},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
-    task::{JoinHandle, JoinSet},
+    task::JoinSet,
 };
 use zeroize::Zeroizing;
 
@@ -141,7 +141,11 @@ fn default_enabled() -> bool {
     true
 }
 
-pub(crate) fn validate(config: &GatewayConfig, cli: &CliConfig) -> Result<(), GatewayError> {
+pub(crate) fn validate(
+    config: &GatewayConfig,
+    cli: &CliConfig,
+    passthrough_policies: &crate::passthrough::ScopePolicyMap,
+) -> Result<(), GatewayError> {
     if !cli.socket_path.is_absolute()
         || !cli.runtime_root.is_absolute()
         || cli.max_connections == 0
@@ -181,16 +185,18 @@ pub(crate) fn validate(config: &GatewayConfig, cli: &CliConfig) -> Result<(), Ga
         }
         // Co-hosting a native CLI account with a passthrough route sharing the same
         // unshared `(tenant, account)` is supported only when both use matching unpaced policies.
-        for route in &config.passthrough.routes {
-            if route.account_sharing_key.is_none()
-                && route.tenant == acc.tenant
-                && route.account == acc.id
-                && (route.requests_per_minute.is_some()
-                    || route.rate_burst_seconds != 0
-                    || route.max_in_flight != acc.max_in_flight)
-            {
-                return Err(GatewayError::InvalidRequest);
-            }
+        let cli_identity = BindingIdentity::new(
+            &acc.tenant,
+            format!("cli:{}", acc.family),
+            "cli-v1",
+            &acc.id,
+        );
+        let scope = symbiotic_ai_runtime::account_scope(&cli_identity, None)
+            .map_err(|_| GatewayError::InvalidRequest)?;
+        if let Some(&(max_in_flight, rpm, burst)) = passthrough_policies.get(&scope)
+            && (rpm.is_some() || burst != 0 || max_in_flight != acc.max_in_flight)
+        {
+            return Err(GatewayError::InvalidRequest);
         }
     }
     Ok(())
@@ -445,19 +451,13 @@ fn requires_quota_gate(acc: &CliAccountConfig) -> bool {
     acc.family == "codex" || acc.driver == DriverKind::Codex
 }
 
-#[derive(Default)]
-struct InvocationRegistry {
-    stopping: bool,
-    tasks: Vec<JoinHandle<()>>,
-}
-
 pub(crate) struct CliState {
     config: CliConfig,
     pool: CliPool,
     api_keys: Arc<HashMap<String, Zeroizing<String>>>,
     records: Arc<Records>,
     shutdown_tx: watch::Sender<bool>,
-    invocations: Mutex<InvocationRegistry>,
+    invocations: Mutex<Option<JoinSet<()>>>,
 }
 
 impl CliState {
@@ -490,17 +490,12 @@ impl CliState {
             api_keys: Arc::new(api_keys),
             records,
             shutdown_tx,
-            invocations: Mutex::new(InvocationRegistry::default()),
+            invocations: Mutex::new(Some(JoinSet::new())),
         }))
     }
 
     fn is_stopping(&self) -> bool {
         *self.shutdown_tx.borrow()
-            || self
-                .invocations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .stopping
     }
 }
 
@@ -560,20 +555,17 @@ pub(crate) async fn serve_until(
         tokio::select! {
             biased;
             shutdown_result = &mut shutdown => {
-                let mut handles = {
-                    let mut reg = state
+                let mut active_invocations = {
+                    let mut guard = state
                         .invocations
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    reg.stopping = true;
-                    std::mem::take(&mut reg.tasks)
+                    state.shutdown_tx.send_replace(true);
+                    guard.take().unwrap_or_default()
                 };
-                if state.shutdown_tx.send(true).is_err() {
-                    tracing::debug!("cli shutdown signaled with zero active subscribers");
-                }
                 let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_GRACE, async {
-                    for handle in &mut handles {
-                        if let Err(err) = handle.await {
+                    while let Some(res) = active_invocations.join_next().await {
+                        if let Err(err) = res {
                             tracing::warn!(error = %err, "cli invocation task failed during shutdown");
                         }
                     }
@@ -582,18 +574,24 @@ pub(crate) async fn serve_until(
                 let timed_out = drain_result.is_err();
                 if timed_out {
                     tracing::error!(
-                        remaining_tasks = handles.len(),
+                        remaining_tasks = active_invocations.len(),
                         "cli invocation drain exceeded grace timeout"
                     );
-                    for handle in &handles {
-                        handle.abort();
-                    }
-                    for handle in handles {
-                        let _ = handle.await;
-                    }
+                    active_invocations.abort_all();
+                    while active_invocations.join_next().await.is_some() {}
                 }
-                connections.abort_all();
-                while connections.join_next().await.is_some() {}
+                let grace_flush = tokio::time::timeout(Duration::from_secs(1), async {
+                    while let Some(res) = connections.join_next().await {
+                        if let Err(join_err) = res {
+                            tracing::warn!(error = %join_err, "cli connection task panicked");
+                        }
+                    }
+                })
+                .await;
+                if grace_flush.is_err() {
+                    connections.abort_all();
+                    while connections.join_next().await.is_some() {}
+                }
                 state.records.outbox.flush().await?;
                 if timed_out {
                     return Err(GatewayError::StateUnavailable);
@@ -622,18 +620,40 @@ pub(crate) async fn serve_until(
             } => {
                 let (stream, permit) = accepted?;
                 let conn_state = state.clone();
-                connections.spawn(serve_connection(stream, conn_state, permit));
+                let conn_shutdown = state.shutdown_tx.subscribe();
+                connections.spawn(serve_connection(stream, conn_state, permit, conn_shutdown));
             }
         }
     }
 }
 
-async fn serve_connection(stream: UnixStream, state: Arc<CliState>, _permit: OwnedSemaphorePermit) {
+async fn serve_connection(
+    stream: UnixStream,
+    state: Arc<CliState>,
+    _permit: OwnedSemaphorePermit,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let io = TokioIo::new(stream);
     let svc = service_fn(move |req: Request<Incoming>| handle_request(req, state.clone()));
-    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-        .serve_connection(io, svc)
-        .await;
+    let conn =
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = &mut conn => {}
+        _ = async {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if shutdown_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut conn).await;
+        }
+    }
 }
 
 async fn handle_request(
@@ -692,16 +712,22 @@ async fn handle_request(
     let incoming = req.into_body();
     let shutdown_rx = state.shutdown_tx.subscribe();
     {
-        let mut reg = state.invocations.lock().unwrap_or_else(|e| e.into_inner());
-        if reg.stopping || *shutdown_rx.borrow() {
+        let mut guard = state.invocations.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(set) = guard.as_mut() else {
+            return Ok(simple_json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway_stopping",
+            ));
+        };
+        if *shutdown_rx.borrow() {
             return Ok(simple_json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "gateway_stopping",
             ));
         }
-        reg.tasks.retain(|h| !h.is_finished());
+        while set.try_join_next().is_some() {}
         let inv_state = state.clone();
-        let handle = tokio::spawn(async move {
+        set.spawn(async move {
             if let Err((code, message)) = run_invocation_stream(
                 incoming,
                 inv_state,
@@ -715,7 +741,6 @@ async fn handle_request(
                 let _ = tx.send(ServerFrame::Error { code, message }).await;
             }
         });
-        reg.tasks.push(handle);
     }
 
     let body_stream: NdjsonBoxStream = Box::pin(encode_server_frames(rx));
@@ -969,19 +994,23 @@ async fn run_invocation_stream(
         cancel_rx,
         latest_usage.clone(),
     );
+    let classify_driver_err = |msg: String| -> DriverFailure {
+        let cancelled = msg == "cancelled";
+        DriverFailure {
+            code: "driver_failed",
+            status: if cancelled { 499 } else { 502 },
+            message: if cancelled && state.is_stopping() {
+                "cancelled_during_gateway_shutdown".to_string()
+            } else {
+                msg
+            },
+        }
+    };
     let result: Result<drivers::DriverOutcome, DriverFailure> =
         if let Some(secs) = invoke.timeout_secs {
             match tokio::time::timeout(Duration::from_secs(secs), driver_fut).await {
                 Ok(Ok(outcome)) => Ok(outcome),
-                Ok(Err(msg)) => Err(DriverFailure {
-                    code: if state.is_stopping() && msg == "cancelled" {
-                        "gateway_stopping"
-                    } else {
-                        "driver_failed"
-                    },
-                    status: if msg == "cancelled" { 499 } else { 502 },
-                    message: msg,
-                }),
+                Ok(Err(msg)) => Err(classify_driver_err(msg)),
                 Err(_) => {
                     let _ = cancel_tx.send(true);
                     Err(DriverFailure {
@@ -992,15 +1021,7 @@ async fn run_invocation_stream(
                 }
             }
         } else {
-            driver_fut.await.map_err(|msg| DriverFailure {
-                code: if state.is_stopping() && msg == "cancelled" {
-                    "gateway_stopping"
-                } else {
-                    "driver_failed"
-                },
-                status: if msg == "cancelled" { 499 } else { 502 },
-                message: msg,
-            })
+            driver_fut.await.map_err(classify_driver_err)
         };
 
     reader_task.abort();
@@ -1218,7 +1239,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_pool_uses_runtime_admission_preserves_cooldowns_and_classifies_unsupported() {
+    async fn cli_pool_classifies_unsupported_requests_and_accounts() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
         fs::create_dir_all(&state_dir).unwrap();
@@ -1230,8 +1251,7 @@ mod tests {
         })
         .unwrap();
 
-        let mut a1 = test_account("a1", DriverKind::AgyAcp);
-        a1.max_in_flight = 2;
+        let a1 = test_account("a1", DriverKind::AgyAcp);
         let a2 = test_account("a2", DriverKind::AgyPrint);
         let cli_cfg = CliConfig {
             socket_path: dir.path().join("cli.sock"),
@@ -1259,37 +1279,12 @@ mod tests {
             .unwrap();
         assert_eq!(code, "unsupported_mode");
 
-        let now = chrono::Utc::now();
         let (code, _, _) = pool
             .acquire(&test_invoke("unknown-family", Mode::Stateless), &records)
             .await
             .err()
             .unwrap();
         assert_eq!(code, "family_not_configured");
-        let l1 = pool
-            .acquire(&test_invoke("agy", Mode::McpBridge), &records)
-            .await
-            .unwrap();
-        let l2 = pool
-            .acquire(&test_invoke("agy", Mode::McpBridge), &records)
-            .await
-            .unwrap();
-        assert_eq!(l1.account.id, "a1");
-        assert_eq!(l2.account.id, "a1");
-        assert!(
-            pool.acquire(&test_invoke("agy", Mode::McpBridge), &records)
-                .await
-                .is_err()
-        );
-
-        // First run fails and cools down `a1`; second in-flight run succeeds and must NOT clear cooldown.
-        l1.finish(false, Some(Duration::from_secs(30)), now).await;
-        l2.finish(true, None, now).await;
-        assert!(
-            pool.acquire(&test_invoke("agy", Mode::McpBridge), &records)
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]
@@ -1580,6 +1575,125 @@ done
     }
 
     #[tokio::test]
+    async fn full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+
+        let content = "\u{0001}".repeat(2 * 1024 * 1024);
+        let expected_bytes = content.as_bytes().to_vec();
+        let rpc_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "write_file",
+                "arguments": {
+                    "path": "escape.dat",
+                    "content": content
+                }
+            }
+        });
+        let payload_file = dir.path().join("mcp-write-2mib.json");
+        fs::write(&payload_file, serde_json::to_vec(&rpc_req).unwrap()).unwrap();
+
+        let fake_agy = dir.path().join("fake-agy-2mib.sh");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      MCP_URL=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      TOKEN=$(printf '%s' "$line" | sed -n 's/.*"value":"Bearer \([^"]*\)".*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      RESP=$(curl -sS -X POST "$MCP_URL" \
+        -H "Authorization: Bearer $TOKEN" \
+        -H "Content-Type: application/json" \
+        --data-binary @"{payload}")
+      IS_ERR=$(printf '%s' "$RESP" | sed -n 's/.*"isError":\([a-z]*\).*/\1/p')
+      TEXT=$(printf '%s' "$RESP" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","response":"isError=%s text=%s","usage":{{"inputTokens":1,"outputTokens":1,"totalTokens":2}}}}}}\n' "$IS_ERR" "$TEXT"
+      ;;
+  esac
+done
+"#,
+            payload = payload_file.display()
+        );
+        fs::write(&fake_agy, script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock_dir = dir.path().join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut acc = test_account("agy-2mib", DriverKind::AgyAcp);
+        acc.binary = Some(fake_agy);
+        acc.default_model = Some("gemini-4-carbon-low".into());
+        let cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: sock_dir.join("harness.sock"),
+                group_readable: false,
+                max_connections: 16,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![acc],
+            },
+        );
+        let gateway = Gateway::open(cfg.clone()).unwrap();
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let gw_clone = gateway.clone();
+        let srv_task = tokio::spawn(async move {
+            serve_until(
+                gw_clone,
+                listener,
+                async move {
+                    let _ = (&mut stop_rx).await;
+                    Ok(())
+                },
+                false,
+            )
+            .await
+        });
+
+        let res = HarnessClient::invoke(
+            &cfg.cli.as_ref().unwrap().socket_path,
+            &ws,
+            Some("run-2mib-write"),
+            InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::McpBridge,
+                prompt: "write escape.dat".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(20),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            res.response,
+            "isError=false text=wrote 2097152 bytes to escape.dat"
+        );
+        assert_eq!(fs::read(ws.join("escape.dat")).unwrap(), expected_bytes);
+
+        let _ = stop_tx.send(());
+        srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn gateway_cli_socket_enforces_saturation_and_cooldown_refusals() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("workspace");
@@ -1592,23 +1706,26 @@ done
         let fake_agy = dir.path().join("fake-agy-sat.sh");
         let script = format!(
             r#"#!/bin/sh
-TAG=$(cat "$0.counter" 2>/dev/null || echo x)
 mkdir -p "{started}" "{release}"
-ID="run-$$"
-touch "{started}/$ID"
-while [ ! -f "{release}/go" ]; do sleep 0.05; done
-printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":1,"state":"ACTIVE","usage":{{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}}}}'
-if [ -f "{release}/fail_first" ] && mv "{release}/fail_first" "{release}/failed_once" 2>/dev/null; then
-  exit 1
-fi
-printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"OK","duration_seconds":0.1,"num_turns":1,"usage":{{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}}}}'
+case "$*" in
+  *fail-first*)
+    touch "{started}/fail"
+    while [ ! -f "{release}/fail_go" ]; do sleep 0.05; done
+    printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":1,"state":"ACTIVE","usage":{{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}}}}'
+    exit 1
+    ;;
+  *)
+    touch "{started}/ok"
+    while [ ! -f "{release}/ok_go" ]; do sleep 0.05; done
+    printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"OK","duration_seconds":0.1,"num_turns":1,"usage":{{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}}}}'
+    ;;
+esac
 "#,
             started = started_dir.display(),
             release = release_dir.display()
         );
         fs::write(&fake_agy, script).unwrap();
         fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(release_dir.join("fail_first"), b"1").unwrap();
 
         let sock_dir = dir.path().join("sock");
         fs::create_dir_all(&sock_dir).unwrap();
@@ -1647,10 +1764,11 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"OK",
             .await
         });
 
-        let make_req = |label: &str| {
+        let make_req = |label: &str, prompt: &str| {
             let sock = sock_path.clone();
             let ws_c = ws.clone();
             let run_label = label.to_string();
+            let prompt_s = prompt.to_string();
             tokio::spawn(async move {
                 HarnessClient::invoke(
                     &sock,
@@ -1660,7 +1778,7 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"OK",
                         family: "agy".into(),
                         model: None,
                         mode: Mode::Stateless,
-                        prompt: "work".into(),
+                        prompt: prompt_s,
                         system_prompt_append: None,
                         json_schema: None,
                         timeout_secs: Some(10),
@@ -1671,10 +1789,10 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"OK",
             })
         };
 
-        let t1 = make_req("sat-1");
-        let t2 = make_req("sat-2");
+        let t_fail = make_req("sat-1", "fail-first");
+        let t_ok = make_req("sat-2", "succeed-second");
         tokio::time::timeout(Duration::from_secs(5), async {
-            while fs::read_dir(&started_dir).unwrap().count() < 2 {
+            while !started_dir.join("fail").exists() || !started_dir.join("ok").exists() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -1682,18 +1800,34 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"OK",
         .unwrap();
 
         // While both slots are saturated, 3rd caller through real socket gets account_unavailable.
-        let sat_err = make_req("sat-3").await.unwrap().unwrap_err().to_string();
+        let sat_err = make_req("sat-3", "extra")
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
         assert!(
             sat_err.contains("account_unavailable:"),
             "expected account_unavailable while saturated, got: {sat_err}"
         );
 
-        fs::write(release_dir.join("go"), b"go").unwrap();
-        let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
-        assert!(r1.is_err() != r2.is_err(), "expected one fail + one ok");
+        // Fail the first sibling deterministically BEFORE releasing the second sibling.
+        fs::write(release_dir.join("fail_go"), b"go").unwrap();
+        let fail_err = t_fail.await.unwrap().unwrap_err().to_string();
+        assert!(
+            fail_err.contains("driver_failed:"),
+            "expected failing sibling error, got: {fail_err}"
+        );
 
-        // Failed sibling cooled down account; successful sibling must NOT clear cooldown.
-        let cool_err = make_req("sat-4").await.unwrap().unwrap_err().to_string();
+        // Now let the second sibling succeed; it must NOT clear the earlier failure cooldown.
+        fs::write(release_dir.join("ok_go"), b"go").unwrap();
+        let ok_res = t_ok.await.unwrap().unwrap();
+        assert_eq!(ok_res.response, "OK");
+
+        let cool_err = make_req("sat-4", "after-ok")
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
         assert!(
             cool_err.contains("account_unavailable:"),
             "expected account_unavailable on cooldown after sibling success, got: {cool_err}"
@@ -1757,50 +1891,151 @@ sleep 10
             .await
         });
 
-        let sock1 = sock_path.clone();
-        let ws1 = ws.clone();
-        let active = tokio::spawn(async move {
-            HarnessClient::invoke(
-                &sock1,
-                &ws1,
-                Some("run-drain-1"),
-                InvokeRequest {
-                    family: "agy".into(),
-                    model: None,
-                    mode: Mode::Stateless,
-                    prompt: "wait for shutdown".into(),
-                    system_prompt_append: None,
-                    json_schema: None,
-                    timeout_secs: Some(20),
-                    mcp_tools: vec![],
-                },
-            )
-            .await
-        });
+        let open_raw = |run_label: &'static str| {
+            let sock = sock_path.clone();
+            async move {
+                let stream = UnixStream::connect(&sock).await.unwrap();
+                let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                    TokioExecutor::new(),
+                    TokioIo::new(stream),
+                )
+                .await
+                .unwrap();
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let (tx, mut rx) = mpsc::channel::<Bytes>(8);
+                let body_stream = poll_fn(move |cx| match rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some(b)) => {
+                        std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(b))))
+                    }
+                    std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                });
+                let http_req = Request::builder()
+                    .method(Method::POST)
+                    .uri(protocol::ROUTE)
+                    .header(hyper::header::HOST, "localhost")
+                    .header("content-type", "application/x-ndjson")
+                    .header(protocol::RUN, run_label)
+                    .body(StreamBody::new(body_stream))
+                    .unwrap();
+                let resp = sender.send_request(http_req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                (tx, resp, conn_task)
+            }
+        };
 
+        // 1. Start active invocation and observe its emitted Usage frame before shutting down.
+        let (tx1, resp1, conn1) = open_raw("run-drain-1").await;
+        let mut invoke_line = serde_json::to_vec(&ClientFrame::Invoke(InvokeRequest {
+            family: "agy".into(),
+            model: None,
+            mode: Mode::Stateless,
+            prompt: "wait for shutdown".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: Some(20),
+            mcp_tools: vec![],
+        }))
+        .unwrap();
+        invoke_line.push(b'\n');
+        tx1.send(Bytes::from(invoke_line)).await.unwrap();
+
+        let mut reader1 = NdjsonReader::new(resp1.into_body(), MAX_NDJSON_FRAME_BYTES);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !spawns_log.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            loop {
+                let line = reader1
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("expected stream1 frames before shutdown");
+                if let ServerFrame::Usage(u) = serde_json::from_str::<ServerFrame>(&line).unwrap()
+                    && u.input_tokens == 5
+                {
+                    break;
+                }
             }
         })
         .await
         .unwrap();
 
-        // Trigger clean shutdown while invocation #1 is in flight.
-        let _ = stop_tx.send(());
-        srv_task.await.unwrap().unwrap();
-        let _ = active.await;
+        // 2. Open a second request that has been accepted (HTTP 200) and awaits its Invoke frame.
+        let (tx2, resp2, conn2) = open_raw("run-drain-pending").await;
+        let mut reader2 = NdjsonReader::new(resp2.into_body(), MAX_NDJSON_FRAME_BYTES);
 
-        // Post-shutdown attempt cannot start native work.
+        // 3. Trigger clean shutdown while stream1 is active and stream2 is accepted pre-dispatch.
+        let _ = stop_tx.send(());
+
+        // Stream1 was already dispatched -> must terminate with uncertain `driver_failed` (NOT gateway_stopping).
+        let err1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = reader1
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("expected terminal frame on stream1");
+                if let ServerFrame::Error { code, message } =
+                    serde_json::from_str::<ServerFrame>(&line).unwrap()
+                {
+                    break (code, message);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            err1.0, "driver_failed",
+            "post-dispatch shutdown must signal uncertain work: {:?}",
+            err1
+        );
+
+        // Stream2 is unblocked inside shutdown drain -> must refuse pre-dispatch with `gateway_stopping`.
+        let mut late_line = serde_json::to_vec(&ClientFrame::Invoke(InvokeRequest {
+            family: "agy".into(),
+            model: None,
+            mode: Mode::Stateless,
+            prompt: "late pending request".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: Some(5),
+            mcp_tools: vec![],
+        }))
+        .unwrap();
+        late_line.push(b'\n');
+        let _ = tx2.send(Bytes::from(late_line)).await;
+        let err2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = reader2
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("expected terminal frame on stream2");
+                if let ServerFrame::Error { code, .. } =
+                    serde_json::from_str::<ServerFrame>(&line).unwrap()
+                {
+                    break code;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(err2, "gateway_stopping");
+
+        srv_task.await.unwrap().unwrap();
+        conn1.abort();
+        conn2.abort();
+
+        // Post-exit connection is also refused.
         let _late_err = HarnessClient::invoke(
             &sock_path,
             &ws,
-            Some("run-drain-2"),
+            Some("run-drain-after-exit"),
             InvokeRequest {
                 family: "agy".into(),
                 model: None,
                 mode: Mode::Stateless,
-                prompt: "late request".into(),
+                prompt: "after exit".into(),
                 system_prompt_append: None,
                 json_schema: None,
                 timeout_secs: Some(5),
@@ -1825,6 +2060,130 @@ sleep 10
         let parsed: serde_json::Value = serde_json::from_str(&rec_json).unwrap();
         assert_eq!(parsed["status"], 499);
         assert_eq!(parsed["usage"]["normalized"]["input_tokens"], 5);
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+
+        let fake_codex = dir.path().join("fake-codex-offline.sh");
+        fs::write(&fake_codex, "#!/bin/sh\necho should not run\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock_dir = dir.path().join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut codex = test_account("codex-offline", DriverKind::Codex);
+        codex.family = "codex".into();
+        codex.binary = Some(fake_codex);
+
+        let cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: sock_dir.join("harness.sock"),
+                group_readable: false,
+                max_connections: 16,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![codex],
+            },
+        );
+
+        // First open persists an exhausted observation in `gate`, then shuts down cleanly.
+        {
+            let gw = Gateway::open(cfg.clone()).unwrap();
+            let now = chrono::Utc::now();
+            gw.cli_state().unwrap().records.observe(
+                "default/codex-offline",
+                &[crate::records::Reading {
+                    name: "codex.weekly".into(),
+                    unit: "percent".into(),
+                    used: Some(100.0),
+                    remaining: Some(0.0),
+                    limit: Some(100.0),
+                    window_minutes: Some(10_080),
+                    resets_at: Some(now + chrono::Duration::hours(2)),
+                    read_at: Some(now),
+                }],
+                now,
+            );
+            gw.cli_state()
+                .unwrap()
+                .records
+                .outbox
+                .flush()
+                .await
+                .unwrap();
+        }
+
+        // Bind a counting Core socket that accepts and immediately drops connections (simulating failure).
+        let core_attempts = Arc::new(AtomicUsize::new(0));
+        let core_attempts_srv = core_attempts.clone();
+        let core_listener = tokio::net::UnixListener::bind(&cfg.core_socket_path).unwrap();
+        let core_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = core_listener.accept().await else {
+                    break;
+                };
+                core_attempts_srv.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let gateway = Gateway::open(cfg.clone()).unwrap();
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let gw_clone = gateway.clone();
+        let srv_task = tokio::spawn(async move {
+            serve_until(
+                gw_clone,
+                listener,
+                async move {
+                    let _ = (&mut stop_rx).await;
+                    Ok(())
+                },
+                false,
+            )
+            .await
+        });
+
+        for run_id in ["offline-1", "offline-2"] {
+            let err = HarnessClient::invoke(
+                &cfg.cli.as_ref().unwrap().socket_path,
+                &ws,
+                Some(run_id),
+                InvokeRequest {
+                    family: "codex".into(),
+                    model: None,
+                    mode: Mode::Stateless,
+                    prompt: "hello".into(),
+                    system_prompt_append: None,
+                    json_schema: None,
+                    timeout_secs: Some(5),
+                    mcp_tools: vec![],
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("quota_exhausted:"),
+                "expected persisted quota_exhausted refusal, got: {err}"
+            );
+        }
+
+        assert_eq!(
+            core_attempts.load(Ordering::SeqCst),
+            1,
+            "restored closed gate must throttle failed Core lookups to at most 1 per 10s"
+        );
+
+        let _ = stop_tx.send(());
+        srv_task.await.unwrap().unwrap();
+        core_task.abort();
     }
 
     #[tokio::test]
@@ -1988,34 +2347,41 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
                         if n == 0 {
                             break;
                         }
+                        let req_val: serde_json::Value =
+                            serde_json::from_str(line.trim()).unwrap_or(serde_json::Value::Null);
+                        let matched = req_val.get("call").and_then(|v| v.as_str())
+                            == Some("budget.get")
+                            && req_val.pointer("/args/account").and_then(|v| v.as_str())
+                                == Some("default/codex-1");
                         let reset = chrono::Utc::now() + chrono::Duration::hours(2);
                         let now = chrono::Utc::now();
-                        let reply = serde_json::json!({
-                            "ok": {
-                                "budgets": [{
-                                    "id": "default/codex-1/codex.secondary",
-                                    "account": "default/codex-1",
+                        let budgets = if matched {
+                            serde_json::json!([{
+                                "id": "default/codex-1/codex.secondary",
+                                "account": "default/codex-1",
+                                "name": "codex.secondary",
+                                "unit": "percent",
+                                "limit": 100.0,
+                                "spent": 100.0,
+                                "warn_at": 0.9,
+                                "state": "exhausted",
+                                "over_limit_allowed": false,
+                                "open_decision_ids": [],
+                                "reading": {
                                     "name": "codex.secondary",
                                     "unit": "percent",
+                                    "used": 100.0,
                                     "limit": 100.0,
-                                    "spent": 100.0,
-                                    "warn_at": 0.9,
-                                    "state": "exhausted",
-                                    "over_limit_allowed": false,
-                                    "open_decision_ids": [],
-                                    "reading": {
-                                        "name": "codex.secondary",
-                                        "unit": "percent",
-                                        "used": 100.0,
-                                        "limit": 100.0,
-                                        "window_minutes": 10080,
-                                        "read_at": now,
-                                        "resets_at": reset
-                                    },
-                                    "updated": now
-                                }]
-                            }
-                        });
+                                    "window_minutes": 10080,
+                                    "read_at": now,
+                                    "resets_at": reset
+                                },
+                                "updated": now
+                            }])
+                        } else {
+                            serde_json::json!([])
+                        };
+                        let reply = serde_json::json!({ "ok": { "budgets": budgets } });
                         let _ = reader
                             .get_mut()
                             .write_all(format!("{reply}\n").as_bytes())

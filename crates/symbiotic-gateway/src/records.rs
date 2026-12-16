@@ -456,11 +456,12 @@ impl Records {
                 .lock()
                 .map_err(|_| GatewayError::StateUnavailable)?;
             let closed = gate.closed(name, (self.clock)());
-            !gate.initial_synced
-                || (closed
-                    && gate
-                        .last_refresh
-                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(10)))
+            if closed {
+                gate.last_refresh
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+            } else {
+                !gate.initial_synced
+            }
         };
         if refresh {
             let result = async {

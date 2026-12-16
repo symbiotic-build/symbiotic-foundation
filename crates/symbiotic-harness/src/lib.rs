@@ -515,15 +515,7 @@ impl WorkerMcpServer {
         if !self.allow_shell {
             return Err(HarnessError::Workspace("shell_tool_disabled".into()));
         }
-        let command = args
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or_else(|| HarnessError::Workspace("run_command requires 'command'".into()))?;
-        let timeout_secs = args
-            .get("timeout_secs")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
-            .clamp(1, MAX_CMD_TIMEOUT_SECS);
+        let (command, timeout_secs) = parse_run_command_args(args)?;
 
         let _lock = self.cmd_lock.lock().await;
         let mut cmd = tokio::process::Command::new("/bin/sh");
@@ -550,13 +542,13 @@ impl WorkerMcpServer {
         let pid = child.id();
         let mut pg_guard = ProcessGroupGuard::new(pid);
 
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
 
         let wait_fut = async {
             let (stdout_res, stderr_res, status_res) = tokio::join!(
-                read_bounded_stream(stdout_pipe, MAX_CMD_OUTPUT_BYTES),
-                read_bounded_stream(stderr_pipe, MAX_CMD_OUTPUT_BYTES),
+                read_bounded_stream(&mut stdout_pipe, MAX_CMD_OUTPUT_BYTES),
+                read_bounded_stream(&mut stderr_pipe, MAX_CMD_OUTPUT_BYTES),
                 child.wait(),
             );
             let status = status_res?;
@@ -578,16 +570,37 @@ impl WorkerMcpServer {
             }
             Ok(Err(e)) => {
                 pg_guard.kill_now();
-                let _ = child.wait().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 Err(e.into())
             }
             Err(_) => {
                 pg_guard.kill_now();
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let _ = tokio::join!(
+                        child.wait(),
+                        read_bounded_stream(&mut stdout_pipe, 0),
+                        read_bounded_stream(&mut stderr_pipe, 0),
+                    );
+                })
+                .await;
                 Err(HarnessError::Workspace("command_timed_out".into()))
             }
         }
     }
+}
+
+/// Parse and validate `run_command` tool arguments without spawning a subprocess.
+pub fn parse_run_command_args(args: &Value) -> Result<(&str, u64)> {
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or_else(|| HarnessError::Workspace("run_command requires 'command'".into()))?;
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
+        .clamp(1, MAX_CMD_TIMEOUT_SECS);
+    Ok((command, timeout_secs))
 }
 
 #[derive(Default)]
@@ -634,10 +647,10 @@ impl Drop for ProcessGroupGuard {
 }
 
 async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
-    pipe: Option<R>,
+    pipe: &mut Option<R>,
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {
-    let Some(mut pipe) = pipe else {
+    let Some(pipe) = pipe.as_mut() else {
         return Ok((Vec::new(), false));
     };
     let mut kept = Vec::new();
@@ -721,7 +734,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "search_files",
-            "description": "Search workspace text files for an exact substring pattern. Excludes `.git/` and `target/` directories (regular files with those names are still searched) and reports omitted directories, skipped files, or cap truncation explicitly.",
+            "description": "Search workspace text files for an exact substring pattern. Recursive discovery skips `.git/` and `target/` directories (while still searching regular files of those names), whereas an explicit `path` selection searches the chosen directory or subtree directly; omitted directories, skipped files, or cap truncation are reported explicitly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -765,18 +778,47 @@ pub struct HarnessResult {
 /// Client connecting from a worker sandbox over HTTP/2 `h2c` to `harness.sock` or `cli.sock`.
 pub struct HarnessClient;
 
-/// Serialize a `ClientFrame` once into an NDJSON line (with trailing `\n`), enforcing `MAX_NDJSON_FRAME_BYTES`
-/// on the encoded frame payload excluding `\n`.
-fn encode_ndjson_line(frame: &ClientFrame) -> Result<Bytes> {
-    let mut encoded = serde_json::to_vec(frame)?;
-    if encoded.len() > MAX_NDJSON_FRAME_BYTES {
-        return Err(HarnessError::InvalidInput(format!(
-            "encoded frame exceeds {} MiB limit",
-            MAX_NDJSON_FRAME_BYTES / (1024 * 1024)
-        )));
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "frame_limit_exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
     }
-    encoded.push(b'\n');
-    Ok(Bytes::from(encoded))
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialize a `ClientFrame` once into an NDJSON line (with trailing `\n`), stopping before
+/// exceeding `MAX_NDJSON_FRAME_BYTES` (excluding `\n`) without allocating past the bound.
+fn encode_ndjson_line(frame: &ClientFrame) -> Result<Bytes> {
+    let mut writer = BoundedVecWriter {
+        buf: Vec::new(),
+        limit: MAX_NDJSON_FRAME_BYTES,
+    };
+    serde_json::to_writer(&mut writer, frame).map_err(|err| {
+        if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+            HarnessError::InvalidInput(format!(
+                "encoded frame exceeds {} MiB limit",
+                MAX_NDJSON_FRAME_BYTES / (1024 * 1024)
+            ))
+        } else {
+            HarnessError::Json(err)
+        }
+    })?;
+    writer.buf.push(b'\n');
+    Ok(Bytes::from(writer.buf))
 }
 
 impl HarnessClient {
@@ -986,10 +1028,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_mcp_server_exercises_all_tools_and_scrubs_secrets() {
+    async fn worker_mcp_server_exercises_all_tools() {
         let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("seed.txt"),
+            "seed line one\nseed line two\n",
+        )
+        .unwrap();
         let jail = WorkspaceJail::new(dir.path()).unwrap();
         let srv = WorkerMcpServer::new(jail);
+
+        let seed_rpc: Value =
+            serde_json::from_str(include_str!("../testdata/edit_seed.json")).unwrap();
+        let seed_resp = srv.handle_rpc(&seed_rpc).await;
+        assert_eq!(seed_resp.1["result"]["isError"], json!(false));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("seed.txt")).unwrap(),
+            "updated line one\nseed line two\n"
+        );
 
         let write_resp = srv
             .handle_rpc(&json!({
@@ -1071,7 +1127,7 @@ mod tests {
             .await;
         assert_eq!(
             root_list.1["result"]["content"][0]["text"].as_str(),
-            Some("src/")
+            Some("seed.txt\nsrc/")
         );
 
         let trailing_resp = srv
@@ -1091,16 +1147,24 @@ mod tests {
         let exact_dir = dir.path().join("exact_dir");
         fs::create_dir_all(&exact_dir).unwrap();
         let mut exact_lines = String::new();
-        for i in 0..MAX_SEARCH_MATCHES {
+        let mut expected_exact = Vec::with_capacity(200);
+        for i in 0..200 {
             exact_lines.push_str(&format!("exact line {i}\n"));
+            expected_exact.push(format!("exact_dir/exact.txt:{}:exact line {i}", i + 1));
         }
         fs::write(exact_dir.join("exact.txt"), exact_lines).unwrap();
 
+        let over_dir = dir.path().join("over_dir");
+        fs::create_dir_all(&over_dir).unwrap();
         let mut over_lines = String::new();
-        for i in 0..(MAX_SEARCH_MATCHES + 10) {
+        let mut expected_over_prefix = Vec::with_capacity(200);
+        for i in 0..201 {
             over_lines.push_str(&format!("needle line {i}\n"));
+            if i < 200 {
+                expected_over_prefix.push(format!("over_dir/many.txt:{}:needle line {i}", i + 1));
+            }
         }
-        fs::write(dir.path().join("many.txt"), over_lines).unwrap();
+        fs::write(over_dir.join("many.txt"), over_lines).unwrap();
 
         let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
         let exact_resp = srv
@@ -1113,20 +1177,25 @@ mod tests {
         let exact_text = exact_resp.1["result"]["content"][0]["text"]
             .as_str()
             .unwrap();
-        assert!(
-            !exact_text.contains("search incomplete"),
-            "exact 200 matches must be complete: {exact_text}"
-        );
-        assert_eq!(exact_text.lines().count(), MAX_SEARCH_MATCHES);
+        assert_eq!(exact_text, expected_exact.join("\n"));
 
         let resp = srv
             .handle_rpc(&json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "search_files", "arguments": {"pattern": "needle"}}
+                "params": {"name": "search_files", "arguments": {"pattern": "needle", "path": "over_dir"}}
             }))
             .await;
+        assert_eq!(resp.1["result"]["isError"], json!(false));
         let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("hit_match_limit=true"));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            201,
+            "expected 200 matches + 1 incomplete footer: {text}"
+        );
+        let expected_refs: Vec<&str> = expected_over_prefix.iter().map(String::as_str).collect();
+        assert_eq!(&lines[..200], expected_refs.as_slice());
+        assert!(lines[200].contains("hit_match_limit=true"));
     }
 
     #[tokio::test]
@@ -1184,16 +1253,10 @@ mod tests {
         let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
         let (_, body) = text.split_once("--- stdout ---\n").unwrap();
         let (out_part, err_part) = body.split_once("\n--- stderr ---\n").unwrap();
-        assert!(
-            out_part.ends_with("...[truncated]"),
-            "stdout missing truncation marker"
-        );
-        assert!(
-            err_part.ends_with("...[truncated]"),
-            "stderr missing truncation marker"
-        );
-        assert!(out_part.len() < 70_000);
-        assert!(err_part.len() < 70_000);
+        let expected_out = format!("{}\n...[truncated]", "A".repeat(65_536));
+        let expected_err = format!("{}\n...[truncated]", "B".repeat(65_536));
+        assert_eq!(out_part, expected_out);
+        assert_eq!(err_part, expected_err);
     }
 
     #[tokio::test]
@@ -1231,40 +1294,33 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn write_file_and_frame_encoding_support_escape_heavy_2mib_payload() {
-        let dir = tempfile::tempdir().unwrap();
-        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
-        let content = "\u{0001}".repeat(MAX_FILE_WRITE_BYTES);
-        let resp = srv
-            .handle_rpc(&json!({
+    #[test]
+    fn encode_ndjson_line_stops_at_frame_limit_without_over_allocating() {
+        use std::io::Write;
+
+        let mut writer = BoundedVecWriter {
+            buf: Vec::new(),
+            limit: 8,
+        };
+        assert_eq!(writer.write(b"12345").unwrap(), 5);
+        let err = writer.write(b"6789").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(writer.buf.len(), 5);
+
+        let oversized = ClientFrame::McpResponse {
+            id: "big-1".into(),
+            status: 200,
+            body: json!({
                 "jsonrpc": "2.0",
                 "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "write_file",
-                    "arguments": {
-                        "path": "escaped.bin",
-                        "content": content,
-                    }
-                }
-            }))
-            .await;
-        assert_eq!(resp.1["result"]["isError"], json!(false));
-        assert_eq!(
-            fs::read(dir.path().join("escaped.bin")).unwrap().len(),
-            MAX_FILE_WRITE_BYTES
+                "result": { "text": "x".repeat(MAX_NDJSON_FRAME_BYTES + 128) }
+            }),
+        };
+        let frame_err = encode_ndjson_line(&oversized).unwrap_err();
+        assert!(
+            matches!(frame_err, HarnessError::InvalidInput(_)),
+            "expected bounded-writer InvalidInput, got: {frame_err}"
         );
-    }
-
-    #[tokio::test]
-    async fn bounded_stream_reader_truncates_without_unbounded_retention() {
-        let payload = vec![b'x'; MAX_CMD_OUTPUT_BYTES + 12345];
-        let (bytes, truncated) = read_bounded_stream(Some(&payload[..]), MAX_CMD_OUTPUT_BYTES)
-            .await
-            .unwrap();
-        assert_eq!(bytes.len(), MAX_CMD_OUTPUT_BYTES);
-        assert!(truncated);
     }
 
     #[tokio::test]
@@ -1304,67 +1360,55 @@ mod tests {
         let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("unset:unset:unset"), "unexpected env: {text}");
 
-        let pid_file = dir.path().join("child.pid");
-        let started = std::time::Instant::now();
-        let timed = srv
-            .handle_rpc(&json!({
+        #[cfg(unix)]
+        {
+            let fifo_path = dir.path().join("alive.fifo");
+            let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let fifo_for_open = fifo_path.clone();
+            let opener = tokio::task::spawn_blocking(move || -> std::fs::File {
+                use std::os::unix::io::AsRawFd;
+                let mut f = std::fs::File::open(&fifo_for_open).unwrap();
+                let mut byte = [0u8; 1];
+                std::io::Read::read_exact(&mut f, &mut byte).unwrap();
+                assert_eq!(byte, [b'R']);
+                let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+                assert_ne!(flags, -1);
+                assert_ne!(
+                    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                    -1
+                );
+                f
+            });
+
+            let started = std::time::Instant::now();
+            let timeout_rpc = json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {
                     "name": "run_command",
                     "arguments": {
-                        "command": "sleep 20 & echo $! > child.pid; wait",
+                        "command": "( exec 3>alive.fifo; printf 'R' >&3; sleep 20 ) & wait",
                         "timeout_secs": 1
                     }
                 }
-            }))
-            .await;
-        assert_eq!(timed.1["result"]["isError"], json!(true));
-        assert!(
-            timed.1["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("command_timed_out")
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
-        let pid: i32 = fs::read_to_string(&pid_file)
-            .expect("descendant should have recorded its PID before timeout")
-            .trim()
-            .parse()
-            .unwrap();
-        #[cfg(unix)]
-        {
-            let is_dead = || -> bool {
-                let rc = unsafe { libc::kill(pid, 0) };
-                if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                    return true;
-                }
-                #[cfg(target_os = "linux")]
-                if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-                    && let Some((_, tail)) = stat.rsplit_once(')')
-                    && let Some(state) = tail.split_whitespace().next()
-                    && matches!(state, "Z" | "X")
-                {
-                    return true;
-                }
-                let _ = pid;
-                #[cfg(not(target_os = "linux"))]
-                {
-                    false
-                }
-                #[cfg(target_os = "linux")]
-                false
-            };
-            let mut dead = false;
-            for _ in 0..50 {
-                if is_dead() {
-                    dead = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            });
+            let (timed, opener_res) = tokio::join!(srv.handle_rpc(&timeout_rpc), opener);
+            let mut fifo_file = opener_res.unwrap();
+            assert_eq!(timed.1["result"]["isError"], json!(true));
             assert!(
-                dead,
-                "descendant pid {pid} should be dead (ESRCH or Linux Z/X state) after timeout"
+                timed.1["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("command_timed_out")
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+            // Immediately on tool return (zero sleeps or PID polling), reading the FIFO yields
+            // EOF (0 bytes), proving every descendant closed its inherited write FD before return.
+            let mut eof_buf = [0u8; 1];
+            assert_eq!(
+                std::io::Read::read(&mut fifo_file, &mut eof_buf).unwrap(),
+                0,
+                "descendant write end of FIFO must already be closed at tool timeout return"
             );
         }
     }
