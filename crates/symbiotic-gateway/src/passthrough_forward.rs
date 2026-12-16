@@ -585,6 +585,11 @@ impl Passthrough {
                     .local_error(write, started, 503, "credential_unavailable", wait, None)
                     .await;
             }
+            if route.account.is_cooldown_write_failed() {
+                return self
+                    .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
+                    .await;
+            }
             let key = route.session_key(request);
             // A new session gives back its runtime slot and adaptive permit together, and
             // only when it actually waits for a hold or the probe. Sessions already admitted
@@ -636,11 +641,21 @@ impl Passthrough {
                         .local_error(write, started, 503, "credential_unavailable", wait, None)
                         .await;
                 }
+                Err(GatewayError::StateUnavailable) if route.account.is_cooldown_write_failed() => {
+                    return self
+                        .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
+                        .await;
+                }
                 Err(error) => return Err(error),
             };
             if route.usable().await.is_err() {
                 return self
                     .local_error(write, started, 503, "credential_unavailable", wait, None)
+                    .await;
+            }
+            if route.account.is_cooldown_write_failed() {
+                return self
+                    .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
                     .await;
             }
             if let Some(until) = cooldown {
@@ -710,18 +725,19 @@ impl Passthrough {
             });
             #[cfg(test)]
             let destination = wire_url.as_ref().unwrap_or(destination);
-            let grant = match route
-                .account
-                .request_admission()
-                .await
-                .map_err(|_| GatewayError::StateUnavailable)?
-            {
-                model::ModelRequestAdmission::Cooldown => continue,
-                model::ModelRequestAdmission::Wait(d) => {
+            let grant = match route.account.request_admission().await {
+                Ok(model::ModelRequestAdmission::Cooldown) => continue,
+                Ok(model::ModelRequestAdmission::Wait(d)) => {
                     self.pause(route, id, "slot", d, wait).await?;
                     continue;
                 }
-                model::ModelRequestAdmission::Ready(g) => g,
+                Ok(model::ModelRequestAdmission::Ready(g)) => g,
+                Err(_) if route.account.is_cooldown_write_failed() => {
+                    return self
+                        .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
+                        .await;
+                }
+                Err(_) => return Err(GatewayError::StateUnavailable),
             };
             if route.usable().await.is_err() {
                 drop(grant);

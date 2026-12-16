@@ -1105,9 +1105,20 @@ impl AccountAdmission {
             .map_err(|_| ModelError::Queue(symbiotic_core::DiagnosticCode::QueueFailure))
     }
 
-    /// Returns whether durable cooldown persistence failed on the shared runtime.
+    /// Returns whether durable cooldown persistence failed for this account gate.
     pub fn is_cooldown_write_failed(&self) -> bool {
-        self.runtime.inner.rate_state.is_cooldown_write_failed()
+        self.runtime
+            .inner
+            .rate_state
+            .is_cooldown_write_failed(&self.queue_id)
+    }
+
+    /// Returns the failed cooldown state (`Some(until)` / `Some(None)` on overflow) for this account gate.
+    pub fn failed_cooldown_until(&self) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+        self.runtime
+            .inner
+            .rate_state
+            .failed_cooldown_until(&self.queue_id)
     }
 
     /// Publish a non-storage cooldown persistence failure under the shared account send lock.
@@ -1115,7 +1126,7 @@ impl AccountAdmission {
         self.runtime
             .inner
             .rate_state
-            .note_cooldown_write_failed(&self.queue_id)
+            .note_cooldown_write_failed(&self.queue_id, None)
             .await
             .map_err(|_| ModelError::Queue(symbiotic_core::DiagnosticCode::QueueFailure))
     }
