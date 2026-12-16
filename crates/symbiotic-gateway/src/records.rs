@@ -151,7 +151,10 @@ impl Usage {
         })
     }
 
-    pub fn from_cli(cli: &CliUsage) -> Self {
+    pub fn from_cli(cli: &CliUsage) -> Option<Self> {
+        if cli.is_empty() {
+            return None;
+        }
         let mut normalized = HashMap::new();
         if let Some(v) = cli.input_tokens {
             normalized.insert("input_tokens", v);
@@ -168,14 +171,14 @@ impl Usage {
         if let Some(v) = cli.reasoning_tokens {
             normalized.insert("reasoning_tokens", v);
         }
-        Self {
+        Some(Self {
             normalized,
             provider: if cli.raw_provider.is_object() {
                 cli.raw_provider.clone()
             } else {
                 json!({})
             },
-        }
+        })
     }
 }
 
@@ -188,6 +191,22 @@ pub struct CliUsage {
     pub cache_write_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
+}
+
+impl CliUsage {
+    /// Returns `true` when neither normalized counters nor raw provider fields were captured.
+    pub fn is_empty(&self) -> bool {
+        let has_raw = self
+            .raw_provider
+            .as_object()
+            .is_some_and(|map| !map.is_empty());
+        !has_raw
+            && self.input_tokens.is_none()
+            && self.cached_input_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+    }
 }
 #[derive(Serialize)]
 pub(crate) struct RequestRecord {
@@ -702,6 +721,25 @@ mod tests {
             serialized,
             json!({"normalized":{"input_tokens":7},"provider":{"prompt_tokens":7,"prompt_cache_miss_tokens":5,"future_tokens":7}})
         );
+    }
+
+    #[test]
+    fn request_records_cli_empty_usage_maps_to_none() {
+        assert!(Usage::from_cli(&CliUsage::default()).is_none());
+        assert!(
+            Usage::from_cli(&CliUsage {
+                raw_provider: json!({}),
+                ..Default::default()
+            })
+            .is_none()
+        );
+        let populated = Usage::from_cli(&CliUsage {
+            raw_provider: json!({}),
+            input_tokens: Some(0),
+            ..Default::default()
+        })
+        .expect("explicit zero counter still produces Some(Usage)");
+        assert_eq!(populated.normalized.get("input_tokens"), Some(&0));
     }
 
     #[tokio::test]

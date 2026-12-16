@@ -570,6 +570,11 @@ impl Passthrough {
         let mut authentication: Option<(HeaderMap, Option<LoginRequest>)> = None;
         loop {
             wait.prepare_record(route, &request_model);
+            if route.account.is_cooldown_write_failed() {
+                return self
+                    .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
+                    .await;
+            }
             if self
                 .records
                 .closed(&wait.account, self.usage_reader(route))
@@ -583,11 +588,6 @@ impl Passthrough {
             if route.usable().await.is_err() {
                 return self
                     .local_error(write, started, 503, "credential_unavailable", wait, None)
-                    .await;
-            }
-            if route.account.is_cooldown_write_failed() {
-                return self
-                    .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
                     .await;
             }
             let key = route.session_key(request);

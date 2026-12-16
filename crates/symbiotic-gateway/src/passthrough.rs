@@ -674,17 +674,40 @@ pub(crate) async fn serve_until(
             biased;
             shutdown_result = &mut shutdown => {
                 // This awaited durable publication precedes listener drop.
-                pass.publish_health(config, "stopping").await?;
+                let stopping_health = pass.publish_health(config, "stopping").await;
+                if let Err(ref error) = stopping_health {
+                    tracing::warn!(%error, "passthrough stopping health snapshot publication failed");
+                }
                 handlers.abort_all();
                 while handlers.join_next().await.is_some() {}
                 pass.records.outbox.flush().await?;
+                stopping_health?;
                 return shutdown_result;
             }
-            _ = heartbeat.tick() => { pass.publish_health(config, "running").await?; }
-            () = pass.changed.notified() => { pass.publish_health(config, "running").await?; }
+            _ = heartbeat.tick() => {
+                if let Err(error) = pass.publish_health(config, "running").await {
+                    tracing::warn!(
+                        %error,
+                        "passthrough health snapshot publication failed on heartbeat; previous snapshot will age out until storage recovers"
+                    );
+                }
+            }
+            () = pass.changed.notified() => {
+                if let Err(error) = pass.publish_health(config, "running").await {
+                    tracing::warn!(
+                        %error,
+                        "passthrough health snapshot publication failed on state change; previous snapshot will age out until storage recovers"
+                    );
+                }
+            }
             result = cooldown_changes.changed() => {
                 result.map_err(|_| GatewayError::StateUnavailable)?;
-                pass.publish_health(config, "running").await?;
+                if let Err(error) = pass.publish_health(config, "running").await {
+                    tracing::warn!(
+                        %error,
+                        "passthrough health snapshot publication failed on cooldown change; previous snapshot will age out until storage recovers"
+                    );
+                }
             }
             Some(result) = balances.join_next(), if !balances.is_empty() => {
                 result.map_err(|_| GatewayError::StateUnavailable)??;

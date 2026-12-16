@@ -833,18 +833,24 @@ async fn handle_request(
         ));
     }
 
-    let raw_machine = req
-        .headers()
-        .get(protocol::MACHINE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("local-worker");
-    if !valid_identity(raw_machine) {
-        return Ok(simple_json_error(
-            StatusCode::BAD_REQUEST,
-            "machine_identity_invalid",
-        ));
-    }
-    let machine = raw_machine.to_string();
+    let machine = match req.headers().get(protocol::MACHINE) {
+        Some(v) => {
+            let Ok(text) = v.to_str() else {
+                return Ok(simple_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "machine_identity_invalid",
+                ));
+            };
+            if !valid_identity(text) {
+                return Ok(simple_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "machine_identity_invalid",
+                ));
+            }
+            text.to_string()
+        }
+        None => "local-worker".to_string(),
+    };
 
     let run_header = match req.headers().get(protocol::RUN) {
         Some(v) => {
@@ -1353,7 +1359,7 @@ async fn run_invocation_stream(
                 status: status_code,
                 time: now,
                 refused: None,
-                usage: Some(Usage::from_cli(&outcome.cli_usage)),
+                usage: Usage::from_cli(&outcome.cli_usage),
                 meter: Meter::default(),
             };
             let persisted = match serde_json::to_string(&record) {
@@ -1405,7 +1411,7 @@ async fn run_invocation_stream(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            let partial_usage = captured.map(|cu| Usage::from_cli(&cu));
+            let partial_usage = captured.and_then(|cu| Usage::from_cli(&cu));
             let record = RequestRecord {
                 request_id: request_id.clone(),
                 job_id,
@@ -4179,7 +4185,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
                 }
                 let sse_body = b"data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nx-codex-credits-has-credits: true\r\nConnection: close\r\n\r\n",
                     sse_body.len()
                 );
                 let _ = sock.write_all(reply.as_bytes()).await;
@@ -4190,7 +4196,11 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
 
         let cli_sock = dir.path().join("harness.sock");
         let pass_sock = dir.path().join("pass.sock");
-        let health_path = dir.path().join("health.json");
+        let health_dir = dir.path().join("health");
+        let health_dir_bak = dir.path().join("health.bak");
+        fs::create_dir_all(&health_dir).unwrap();
+        fs::set_permissions(&health_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let health_path = health_dir.join("health.json");
 
         let mut acc1 = test_account("a1", DriverKind::AgyPrint);
         acc1.max_in_flight = 1;
@@ -4257,6 +4267,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         let mut gateway = Gateway::open(gw_cfg).unwrap();
         gateway.set_test_wire_base(format!("http://{mock_addr}"));
         let outbox_path = gateway.config().state_dir.join("outbox.sqlite");
+        let records_ref = gateway.inner.passthrough.records_handle();
         let queue_conn = rusqlite::Connection::open(
             gateway
                 .config()
@@ -4316,6 +4327,25 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             res
         });
 
+        // Wait for startup health snapshot before breaking the health directory.
+        let init_health_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(bytes) = fs::read(&health_path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && val["state"] == "running"
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < init_health_deadline,
+                "startup health.json was not written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Force running health snapshot writes (cooldown_changes, pass.changed, heartbeat) to fail
+        // with ENOENT while cooldown persistence also fails.
+        fs::rename(&health_dir, &health_dir_bak).unwrap();
+
         let err1 = HarnessClient::invoke(
             &cli_sock,
             &ws,
@@ -4354,42 +4384,11 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         assert_eq!(status_row.0, 502);
         drop(outbox_conn);
 
-        // Health snapshot must remain live ("running"), mark only responses_a1 unavailable with
-        // admission_error="cooldown_persist_failed", and both listeners must remain running.
-        let health_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let mut published_health: Option<serde_json::Value> = None;
-        while tokio::time::Instant::now() < health_deadline {
-            if let Ok(bytes) = fs::read(&health_path)
-                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                && val["routes"]
-                    .as_array()
-                    .and_then(|arr| arr.iter().find(|r| r["name"] == "responses_a1"))
-                    .and_then(|r| r["admission_error"].as_str())
-                    == Some("cooldown_persist_failed")
-            {
-                published_health = Some(val);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let health = published_health.expect(
-            "health.json must mark affected route admission_error=cooldown_persist_failed without closing listeners",
-        );
-        assert_eq!(health["state"], "running");
-        let routes = health["routes"].as_array().unwrap();
-        let r_a1 = routes.iter().find(|r| r["name"] == "responses_a1").unwrap();
-        let r_a2 = routes.iter().find(|r| r["name"] == "responses_a2").unwrap();
-        assert!(
-            !r_a1["cooldown_until"].is_null(),
-            "affected route must report intended cooldown_until alongside admission_error: {r_a1}"
-        );
-        assert!(
-            r_a2.get("admission_error").is_none() && r_a2["cooldown_until"].is_null(),
-            "independent route must stay healthy: {r_a2}"
-        );
+        // Give the background cooldown_changes watcher a moment to observe the failed health write.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             !pass_task.is_finished() && !cli_task.is_finished(),
-            "neither listener may exit after one account's cooldown write fails"
+            "neither listener may exit when a running health snapshot write fails"
         );
 
         let err2 = HarnessClient::invoke(
@@ -4423,6 +4422,32 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             "second dispatch must never spawn CLI after cooldown persistence failure"
         );
 
+        // Even when quota is also exhausted on default/a1, cooldown_persist_failed (HTTP 503) must
+        // take precedence over quota_exhausted (HTTP 402).
+        let now_quota = chrono::Utc::now();
+        let reset_quota = now_quota + chrono::Duration::hours(2);
+        records_ref
+            .budgets(&serde_json::json!([{
+                "account": "default/a1",
+                "name": "codex.secondary",
+                "limit": 100.0,
+                "spent": 100.0,
+                "state": "exhausted",
+                "over_limit_allowed": false,
+                "reading": {
+                    "name": "codex.secondary",
+                    "unit": "percent",
+                    "used": 100.0,
+                    "remaining": 0.0,
+                    "limit": 100.0,
+                    "window_minutes": 10080,
+                    "read_at": now_quota,
+                    "resets_at": reset_quota
+                },
+                "updated": now_quota
+            }]))
+            .unwrap();
+
         // Shared HTTP passthrough on the affected account must return HTTP 503 with cooldown_persist_failed
         // and send zero upstream requests.
         let mut pass_stream_a1 = tokio::net::UnixStream::connect(&pass_sock).await.unwrap();
@@ -4438,7 +4463,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         assert!(
             text_a1.starts_with("HTTP/1.1 503 ")
                 && text_a1.contains(r#"{"error":{"code":"cooldown_persist_failed"}}"#),
-            "affected HTTP passthrough must return HTTP 503 cooldown_persist_failed, got: {text_a1}"
+            "affected HTTP passthrough must return HTTP 503 cooldown_persist_failed even if quota is exhausted, got: {text_a1}"
         );
         assert_eq!(
             a1_hits.load(Ordering::SeqCst),
@@ -4446,7 +4471,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             "HTTP passthrough must send zero upstream requests on affected account"
         );
 
-        // Independent native CLI account a2 (claude) must continue working normally.
+        // Independent native CLI account a2 (claude) must continue working normally even while health writes fail.
         let ok_cli_a2 = HarnessClient::invoke(
             &cli_sock,
             &ws,
@@ -4487,6 +4512,61 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             1,
             "independent HTTP passthrough route must reach upstream"
         );
+        assert!(
+            !pass_task.is_finished() && !cli_task.is_finished(),
+            "neither listener may exit after running health publication failures"
+        );
+
+        // Restore the health directory and trigger an update via a2 rate-limit headers so health.json recovers.
+        fs::rename(&health_dir_bak, &health_dir).unwrap();
+        let mut pass_stream_a2_recover = tokio::net::UnixStream::connect(&pass_sock).await.unwrap();
+        pass_stream_a2_recover
+            .write_all(
+                b"POST /v1/responses-a2 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"model\":\"m2\"}",
+            )
+            .await
+            .unwrap();
+        let mut resp_a2_recover = Vec::new();
+        pass_stream_a2_recover
+            .read_to_end(&mut resp_a2_recover)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resp_a2_recover).starts_with("HTTP/1.1 200 "));
+        assert_eq!(a2_hits.load(Ordering::SeqCst), 2);
+
+        // Health snapshot must recover to "running", mark only responses_a1 unavailable with
+        // admission_error="cooldown_persist_failed", and keep responses_a2 healthy.
+        let health_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut published_health: Option<serde_json::Value> = None;
+        while tokio::time::Instant::now() < health_deadline {
+            if let Ok(bytes) = fs::read(&health_path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && val["routes"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|r| r["name"] == "responses_a1"))
+                    .and_then(|r| r["admission_error"].as_str())
+                    == Some("cooldown_persist_failed")
+            {
+                published_health = Some(val);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let health = published_health.expect(
+            "health.json must recover and mark affected route admission_error=cooldown_persist_failed",
+        );
+        assert_eq!(health["state"], "running");
+        let routes = health["routes"].as_array().unwrap();
+        let r_a1 = routes.iter().find(|r| r["name"] == "responses_a1").unwrap();
+        let r_a2 = routes.iter().find(|r| r["name"] == "responses_a2").unwrap();
+        assert!(
+            !r_a1["cooldown_until"].is_null(),
+            "affected route must report intended cooldown_until alongside admission_error: {r_a1}"
+        );
+        assert!(
+            r_a2.get("admission_error").is_none() && r_a2["cooldown_until"].is_null(),
+            "independent route must stay healthy: {r_a2}"
+        );
 
         let _ = stop_tx.send(true);
         mock_task.abort();
@@ -4505,5 +4585,178 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             matches!(cli_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
             "clean shutdown must return StateUnavailable after cooldown persistence failure"
         );
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::{HeaderMap, Request, StatusCode, body::Frame, header::HeaderValue};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use symbiotic_harness::{
+            ndjson::NdjsonReader,
+            protocol::{
+                self, ClientFrame, InvokeRequest, MAX_NDJSON_FRAME_BYTES, Mode, ServerFrame,
+            },
+        };
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let invocations_log = dir.path().join("invocations.log");
+        let fake_agy = dir.path().join("fake-agy.sh");
+        fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\necho ran >> \"{}\"\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"machine-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n",
+                invocations_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_sock = dir.path().join("harness.sock");
+        let mut acc = test_account("agy-1", DriverKind::AgyPrint);
+        acc.binary = Some(fake_agy);
+        let cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: cli_sock.clone(),
+                group_readable: false,
+                max_connections: 8,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![acc],
+            },
+        );
+        let outbox_path = cfg.state_dir.join("outbox.sqlite");
+        let gateway = Gateway::open(cfg).unwrap();
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            serve_until(
+                gateway,
+                listener,
+                async move {
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+                false,
+            )
+            .await
+        });
+
+        let open_h2 = |machine: Option<HeaderValue>| {
+            let sock = cli_sock.clone();
+            async move {
+                let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+                let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                    TokioExecutor::new(),
+                    TokioIo::new(stream),
+                )
+                .await
+                .unwrap();
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let (tx, mut rx) = mpsc::channel::<Bytes>(8);
+                let body_stream = poll_fn(move |cx| match rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some(b)) => {
+                        std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(b))))
+                    }
+                    std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                });
+                let mut headers = HeaderMap::new();
+                headers.insert(hyper::header::HOST, HeaderValue::from_static("localhost"));
+                headers.insert(
+                    hyper::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-ndjson"),
+                );
+                if let Some(val) = machine {
+                    headers.insert(protocol::MACHINE, val);
+                }
+                let mut builder = Request::builder().method(Method::POST).uri(protocol::ROUTE);
+                *builder.headers_mut().unwrap() = headers;
+                let req = builder.body(StreamBody::new(body_stream)).unwrap();
+                let resp = sender.send_request(req).await.unwrap();
+                (tx, resp, conn_task)
+            }
+        };
+
+        // 1. Non-ASCII x-symbiotic-machine must fail with 400 machine_identity_invalid and spawn zero CLIs.
+        let (tx_bad, resp_bad, conn_bad) =
+            open_h2(Some(HeaderValue::from_bytes(b"\xff").unwrap())).await;
+        assert_eq!(
+            resp_bad.status(),
+            StatusCode::BAD_REQUEST,
+            "non-ASCII x-symbiotic-machine must return 400 Bad Request"
+        );
+        let bad_bytes = resp_bad.into_body().collect().await.unwrap().to_bytes();
+        let bad_json: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+        assert_eq!(bad_json["error"]["code"], "machine_identity_invalid");
+        assert!(
+            !invocations_log.exists(),
+            "rejected non-ASCII machine header must never spawn CLI"
+        );
+        drop(tx_bad);
+        conn_bad.abort();
+
+        // 2. Absent x-symbiotic-machine defaults to "local-worker" and executes normally.
+        let (tx_ok, resp_ok, conn_ok) = open_h2(None).await;
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let mut invoke_line = serde_json::to_vec(&ClientFrame::Invoke(InvokeRequest {
+            family: "agy".into(),
+            model: None,
+            mode: Mode::Stateless,
+            prompt: "hello".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: Some(10),
+            mcp_tools: vec![],
+        }))
+        .unwrap();
+        invoke_line.push(b'\n');
+        tx_ok.send(Bytes::from(invoke_line)).await.unwrap();
+
+        let mut reader = NdjsonReader::new(resp_ok.into_body(), MAX_NDJSON_FRAME_BYTES);
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = reader
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("expected Completed frame");
+                if let ServerFrame::Completed {
+                    status, response, ..
+                } = serde_json::from_str::<ServerFrame>(&line).unwrap()
+                {
+                    break (status, response);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(completed, ("success".to_string(), "machine-ok".to_string()));
+        drop(tx_ok);
+        conn_ok.abort();
+
+        let _ = stop_tx.send(true);
+        srv_task.await.unwrap().unwrap();
+
+        let outbox_conn = rusqlite::Connection::open(&outbox_path).unwrap();
+        let job_id: String = outbox_conn
+            .query_row(
+                "SELECT json_extract(record, '$.job_id') FROM outbox",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(job_id, "local-worker");
     }
 }
