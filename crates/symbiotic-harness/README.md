@@ -11,30 +11,35 @@
   forbids `..`, NUL bytes, outside absolute paths, and symlink/dangling-symlink
   escapes while preserving exact filenames (including whitespace), caps file
   reads and writes at 2 MiB, validates `read_file` `start_line`/`end_line`
-  strictly as positive integers (`>= 1`, `start_line <= end_line`), validates
-  optional `path` in `list_dir` / `search_files` strictly as a string (defaulting
-  to `.` only when omitted), serializes `write_file` / `edit_file` mutations
-  under a shared worker file lock, rejects non-regular files in `edit_file`
-  (`not_a_file`), replaces existing files in `write_file` / `edit_file` via
-  same-directory temp file + `sync_all` + permission preservation + atomic
-  rename, refuses overlapping or multiple ambiguous `edit_file` matches
-  (`target_ambiguous`),
-  bounds `list_dir` listings (returned as a JSON array of entry names, with
-  trailing `/` on directories, encoding filenames with newlines unambiguously)
+  strictly as positive integers (`>= 1`, `start_line <= end_line`; ranged
+  `read_file` joins returned lines with `LF` `\n` and does not preserve `CRLF`
+  `\r\n`, so exact `edit_file` replacements on CRLF files require a full-file
+  `read_file` without line bounds), validates optional `path` in `list_dir` /
+  `search_files` strictly as a string (defaulting to `.` only when omitted),
+  serializes `write_file` / `edit_file` mutations under a shared worker file
+  lock, rejects non-regular files in `edit_file` (`not_a_file`), replaces
+  existing files in `write_file` / `edit_file` via same-directory temp file +
+  `sync_all` + permission preservation + atomic rename, refuses overlapping or
+  multiple ambiguous `edit_file` matches (`target_ambiguous`), bounds `list_dir`
+  listings (returned as a JSON array of valid UTF-8 entry names, with trailing
+  `/` on directories, encoding filenames with newlines unambiguously, and
+  rejecting directories containing non-UTF-8 filenames with `non_utf8_filename`)
   incrementally against `MAX_SEARCH_ENCODED_BYTES` (`16 MiB - 4096`, returning
   JSON-RPC `-32000` `tool_response_too_large` before retaining oversized
   listings), supports exact single-line and overlapping multiline literal
   substring matching in `search_files` (returning a JSON object
   `{"matches":[{"path","line","text"},...]}`, encoding filenames with newlines
-  or colons unambiguously and reporting the 1-based starting line of each
-  matching line, with optional `"incomplete"` or `"scope_note"` metadata), and
-  skips `.git/` and `target/` directories during recursive `search_files`
-  discovery (regular files with those names are still searched, and explicit
-  `path` selections search the chosen subtree directly) while reporting
-  omitted directories, search truncation (`MAX_SEARCH_MATCHES = 200`,
-  `MAX_SEARCH_FILES = 2000`, `MAX_SEARCH_DIR_ENTRIES = 2000` stopping
-  deterministically before sorting/scanning an oversized directory), or skipped
-  files in those metadata fields.
+  or colons unambiguously, preserving unterminated trailing `\r` on EOF lines,
+  and reporting the 1-based starting line of each matching line, with optional
+  `"incomplete"` or `"scope_note"` metadata), and skips non-UTF-8 filenames/dirs
+  (`incomplete.skipped_non_utf8_paths`) as well as `.git/` and `target/`
+  directories during recursive `search_files` discovery (regular files with
+  those names are still searched, and explicit `path` selections search the
+  chosen subtree directly) while reporting omitted directories, search
+  truncation (`MAX_SEARCH_MATCHES = 200`, `MAX_SEARCH_FILES = 2000`,
+  `MAX_SEARCH_DIR_ENTRIES = 2000` stopping deterministically before
+  sorting/scanning an oversized directory), or skipped files in those metadata
+  fields.
 - **Scoped shell execution (`run_command`, opt-in via `--allow-shell`):**
   Validates explicit `timeout_secs` strictly as integers in `1..=120`
   (defaulting to `30s` only when omitted), scrubs provider/vault environment

@@ -323,6 +323,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
             e["kind"] == "model.request"
                 && e["payload"]["account"] == "research/codex-1"
                 && e["payload"]["job_id"] == run_id
+                && e["payload"]["model"] == "gpt-5.4"
                 && e["payload"]["status"] == 402
                 && e["payload"]["refused"] == "quota_exhausted"
         });
