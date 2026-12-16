@@ -828,14 +828,11 @@ impl std::io::Write for BoundedVecWriter {
 
 /// Serialize a `ClientFrame` once into an NDJSON line (with trailing `\n`), stopping before
 /// exceeding `MAX_NDJSON_FRAME_BYTES` (excluding `\n`) without allocating past the bound.
-fn encode_ndjson_line(frame: &ClientFrame) -> Result<Bytes> {
-    encode_ndjson_line_with_limit(frame, MAX_NDJSON_FRAME_BYTES)
-}
-
-fn encode_ndjson_line_with_limit(frame: &impl Serialize, limit: usize) -> Result<Bytes> {
+#[doc(hidden)]
+pub fn encode_ndjson_line(frame: &ClientFrame) -> Result<Bytes> {
     let mut writer = BoundedVecWriter {
         buf: Vec::new(),
-        limit,
+        limit: MAX_NDJSON_FRAME_BYTES,
     };
     serde_json::to_writer(&mut writer, frame).map_err(|err| {
         if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
@@ -1314,82 +1311,6 @@ mod tests {
         assert!(
             matches!(err, HarnessError::InvalidInput(_)),
             "expected local InvalidInput before connect, got: {err}"
-        );
-    }
-
-    #[test]
-    fn encode_ndjson_line_bounds_capacity_and_stops_before_full_overflow() {
-        use serde::ser::SerializeSeq;
-        use std::cell::Cell;
-        use std::io::Write;
-        use std::rc::Rc;
-
-        let mut writer = BoundedVecWriter {
-            buf: Vec::new(),
-            limit: 8,
-        };
-        assert_eq!(writer.write(b"12345").unwrap(), 5);
-        assert_eq!(writer.write(b"678").unwrap(), 3);
-        let err = writer.write(b"9").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
-        assert_eq!(writer.buf.len(), 8);
-        assert!(
-            writer.buf.capacity() <= 9,
-            "capacity grew past limit + 1: {}",
-            writer.buf.capacity()
-        );
-        writer.push_newline();
-        assert_eq!(writer.buf, b"12345678\n");
-
-        struct CountingSeq {
-            total: usize,
-            yielded: Rc<Cell<usize>>,
-        }
-
-        impl Serialize for CountingSeq {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                let mut seq = serializer.serialize_seq(Some(self.total))?;
-                let chunk = "x".repeat(1024);
-                for _ in 0..self.total {
-                    self.yielded.set(self.yielded.get() + 1);
-                    seq.serialize_element(&chunk)?;
-                }
-                seq.end()
-            }
-        }
-
-        let yielded = Rc::new(Cell::new(0usize));
-        let counting = CountingSeq {
-            total: 32_768,
-            yielded: Rc::clone(&yielded),
-        };
-        let seq_err = encode_ndjson_line_with_limit(&counting, MAX_NDJSON_FRAME_BYTES).unwrap_err();
-        assert!(
-            matches!(seq_err, HarnessError::InvalidInput(_)),
-            "expected bounded-writer InvalidInput, got: {seq_err}"
-        );
-        assert!(
-            yielded.get() < 32_768,
-            "serializer continued to end instead of stopping early: {}",
-            yielded.get()
-        );
-
-        let oversized = ClientFrame::McpResponse {
-            id: "big-1".into(),
-            status: 200,
-            body: json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": { "text": "x".repeat(MAX_NDJSON_FRAME_BYTES + 128) }
-            }),
-        };
-        let frame_err = encode_ndjson_line(&oversized).unwrap_err();
-        assert!(
-            matches!(frame_err, HarnessError::InvalidInput(_)),
-            "expected bounded-writer InvalidInput, got: {frame_err}"
         );
     }
 

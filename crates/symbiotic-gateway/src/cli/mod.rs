@@ -1697,6 +1697,7 @@ done
 
         let fake_agy = dir.path().join("fake-agy-oversized.sh");
         let resp_capture = dir.path().join("tool-resp.json");
+        let status_capture = dir.path().join("tool-status.txt");
         let script = format!(
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -1716,7 +1717,9 @@ while IFS= read -r line; do
       curl -sS -X POST "$MCP_URL" \
         -H "Authorization: Bearer $TOKEN" \
         -H "Content-Type: application/json" \
-        --data-binary @"{payload}" > "{capture}"
+        -o "{capture}" \
+        -w '%{{http_code}}' \
+        --data-binary @"{payload}" > "{status_capture}"
       printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","response":"captured-compact-error","usage":{{"inputTokens":1,"outputTokens":1,"totalTokens":2}}}}}}\n'
       ;;
   esac
@@ -1724,6 +1727,7 @@ done
 "#,
             payload = payload_file.display(),
             capture = resp_capture.display(),
+            status_capture = status_capture.display(),
         );
         fs::write(&fake_agy, script).unwrap();
         fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1782,6 +1786,11 @@ done
         .unwrap();
 
         assert_eq!(res.response, "captured-compact-error");
+        assert_eq!(
+            fs::read_to_string(&status_capture).unwrap().trim(),
+            "200",
+            "oversized tool reply fallback must return HTTP 200 JSON-RPC error"
+        );
         let captured: serde_json::Value =
             serde_json::from_slice(&fs::read(&resp_capture).unwrap()).unwrap();
         assert_eq!(
@@ -2136,9 +2145,22 @@ sleep 10
         .unwrap();
         assert_eq!(err2, "gateway_stopping");
 
+        // Finish both client connections so serve_until clears its connection-drain stage
+        // and is parked specifically at outbox.flush().await before checking the SQLite lock.
+        drop(tx1);
+        drop(tx2);
+        drop(reader1);
+        drop(reader2);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            conn1.await.unwrap();
+            conn2.await.unwrap();
+        })
+        .await
+        .unwrap();
+
         // While the independent SQLite write transaction is still held, serve_until must stay open
         // waiting on its outbox flush rather than returning early.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             !srv_task.is_finished(),
             "serve_until returned before outbox.sqlite write lock released"
@@ -2147,10 +2169,24 @@ sleep 10
         drop(lock_conn);
 
         srv_task.await.unwrap().unwrap();
-        conn1.abort();
-        conn2.abort();
 
-        // Post-exit connection is also refused.
+        // Immediately upon server return (before any subsequent calls), verify directly via a fresh
+        // SQLite Connection that the cancelled record was committed before serve_until returned.
+        let verify_conn = rusqlite::Connection::open(&outbox_db_path).unwrap();
+        let rec_json: String = verify_conn
+            .query_row(
+                "SELECT record FROM outbox ORDER BY seq LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect(
+                "shutdown must commit in-flight cancelled record to outbox.sqlite before returning",
+            );
+        let parsed: serde_json::Value = serde_json::from_str(&rec_json).unwrap();
+        assert_eq!(parsed["status"], 499);
+        assert_eq!(parsed["usage"]["normalized"]["input_tokens"], 5);
+
+        // Post-exit connection is also refused, and exactly one child spawned.
         let _late_err = HarnessClient::invoke(
             &sock_path,
             &ws,
@@ -2169,23 +2205,8 @@ sleep 10
         .await
         .unwrap_err();
 
-        // Exactly one child spawned, and its cancelled record was persisted & committed to SQLite
-        // before stop returned (verified directly via a fresh Connection, bypassing in-memory outbox).
         let spawns = fs::read_to_string(&spawns_log).unwrap();
         assert_eq!(spawns.lines().count(), 1);
-        let verify_conn = rusqlite::Connection::open(&outbox_db_path).unwrap();
-        let rec_json: String = verify_conn
-            .query_row(
-                "SELECT record FROM outbox ORDER BY seq LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .expect(
-                "shutdown must commit in-flight cancelled record to outbox.sqlite before returning",
-            );
-        let parsed: serde_json::Value = serde_json::from_str(&rec_json).unwrap();
-        assert_eq!(parsed["status"], 499);
-        assert_eq!(parsed["usage"]["normalized"]["input_tokens"], 5);
     }
 
     #[tokio::test]
