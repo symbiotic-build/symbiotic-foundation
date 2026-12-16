@@ -11,7 +11,7 @@ fn gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_arg
     let default_agy = bin_dir.join("agy");
     fs::write(
         &default_agy,
-        "#!/bin/sh\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"source\":\"path-default\",\"buckets\":[]}\\n'\n  exit 0\nfi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$#\" -eq 2 ] && [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"source\":\"path-default\",\"buckets\":[]}\\n'\n  exit 0\nfi\nexit 1\n",
     )
     .unwrap();
     fs::set_permissions(&default_agy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -19,7 +19,7 @@ fn gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_arg
     let override_agy = dir.path().join("custom-agy.sh");
     fs::write(
         &override_agy,
-        "#!/bin/sh\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"source\":\"override-flag\",\"buckets\":[{\"id\":\"b1\"}]}\\n'\n  exit 0\nfi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$#\" -eq 2 ] && [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"source\":\"override-flag\",\"buckets\":[{\"id\":\"b1\"}]}\\n'\n  exit 0\nfi\nexit 1\n",
     )
     .unwrap();
     fs::set_permissions(&override_agy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -43,7 +43,10 @@ fn gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_arg
         String::from_utf8_lossy(&default_out.stderr)
     );
     let default_json: serde_json::Value = serde_json::from_slice(&default_out.stdout).unwrap();
-    assert_eq!(default_json["source"], "path-default");
+    assert_eq!(
+        default_json,
+        serde_json::json!({"source": "path-default", "buckets": []})
+    );
 
     let override_out = Command::new(exe)
         .arg("quota")
@@ -57,12 +60,19 @@ fn gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_arg
         String::from_utf8_lossy(&override_out.stderr)
     );
     let override_json: serde_json::Value = serde_json::from_slice(&override_out.stdout).unwrap();
-    assert_eq!(override_json["source"], "override-flag");
-    assert_eq!(override_json["buckets"][0]["id"], "b1");
+    assert_eq!(
+        override_json,
+        serde_json::json!({"source": "override-flag", "buckets": [{"id": "b1"}]})
+    );
 
     let bad_out = Command::new(exe)
         .args(["quota", "--binary", override_agy.to_str().unwrap(), "extra"])
         .output()
         .unwrap();
     assert!(!bad_out.status.success());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        stderr.contains("invalid egress request"),
+        "expected InvalidRequest diagnostic on stderr, got: {stderr}"
+    );
 }

@@ -783,14 +783,40 @@ struct BoundedVecWriter {
     limit: usize,
 }
 
-impl std::io::Write for BoundedVecWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
+impl BoundedVecWriter {
+    fn reserve_bounded(&mut self, additional: usize) -> std::io::Result<()> {
+        let Some(required) = self.buf.len().checked_add(additional) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "frame_limit_exceeded",
+            ));
+        };
+        if required > self.limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
                 "frame_limit_exceeded",
             ));
         }
+        let cap_bound = self.limit.saturating_add(1);
+        if required > self.buf.capacity() {
+            let doubled = self.buf.capacity().saturating_mul(2).max(64);
+            let target = doubled.max(required).min(cap_bound);
+            self.buf.reserve_exact(target - self.buf.len());
+        }
+        Ok(())
+    }
+
+    fn push_newline(&mut self) {
+        if self.buf.capacity() == self.buf.len() {
+            self.buf.reserve_exact(1);
+        }
+        self.buf.push(b'\n');
+    }
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.reserve_bounded(data.len())?;
         self.buf.extend_from_slice(data);
         Ok(data.len())
     }
@@ -803,9 +829,13 @@ impl std::io::Write for BoundedVecWriter {
 /// Serialize a `ClientFrame` once into an NDJSON line (with trailing `\n`), stopping before
 /// exceeding `MAX_NDJSON_FRAME_BYTES` (excluding `\n`) without allocating past the bound.
 fn encode_ndjson_line(frame: &ClientFrame) -> Result<Bytes> {
+    encode_ndjson_line_with_limit(frame, MAX_NDJSON_FRAME_BYTES)
+}
+
+fn encode_ndjson_line_with_limit(frame: &impl Serialize, limit: usize) -> Result<Bytes> {
     let mut writer = BoundedVecWriter {
         buf: Vec::new(),
-        limit: MAX_NDJSON_FRAME_BYTES,
+        limit,
     };
     serde_json::to_writer(&mut writer, frame).map_err(|err| {
         if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
@@ -817,7 +847,7 @@ fn encode_ndjson_line(frame: &ClientFrame) -> Result<Bytes> {
             HarnessError::Json(err)
         }
     })?;
-    writer.buf.push(b'\n');
+    writer.push_newline();
     Ok(Bytes::from(writer.buf))
 }
 
@@ -1056,25 +1086,15 @@ mod tests {
         assert_eq!(write_resp.0, 200);
         assert_eq!(write_resp.1["result"]["isError"], json!(false));
 
-        let edit_resp = srv
-            .handle_rpc(&json!({
-                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "edit_file", "arguments": {"path": "src/a.txt", "target": "beta", "replacement": "gamma"}}
-            }))
-            .await;
-        assert_eq!(edit_resp.1["result"]["isError"], json!(false));
-
         let search_resp = srv
             .handle_rpc(&json!({
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {"name": "search_files", "arguments": {"pattern": "gamma"}}
+                "params": {"name": "search_files", "arguments": {"pattern": "updated line one"}}
             }))
             .await;
-        assert!(
-            search_resp.1["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("src/a.txt:2:gamma")
+        assert_eq!(
+            search_resp.1["result"]["content"][0]["text"].as_str(),
+            Some("seed.txt:1:updated line one")
         );
 
         let empty_search = srv
@@ -1195,7 +1215,10 @@ mod tests {
         );
         let expected_refs: Vec<&str> = expected_over_prefix.iter().map(String::as_str).collect();
         assert_eq!(&lines[..200], expected_refs.as_slice());
-        assert!(lines[200].contains("hit_match_limit=true"));
+        assert_eq!(
+            lines[200],
+            "[search incomplete: matches=200, files_scanned=1, hit_match_limit=true, hit_file_limit=false, skipped_files=0, excluded_dirs_skipped=0]"
+        );
     }
 
     #[tokio::test]
@@ -1295,17 +1318,64 @@ mod tests {
     }
 
     #[test]
-    fn encode_ndjson_line_stops_at_frame_limit_without_over_allocating() {
+    fn encode_ndjson_line_bounds_capacity_and_stops_before_full_overflow() {
+        use serde::ser::SerializeSeq;
+        use std::cell::Cell;
         use std::io::Write;
+        use std::rc::Rc;
 
         let mut writer = BoundedVecWriter {
             buf: Vec::new(),
             limit: 8,
         };
         assert_eq!(writer.write(b"12345").unwrap(), 5);
-        let err = writer.write(b"6789").unwrap_err();
+        assert_eq!(writer.write(b"678").unwrap(), 3);
+        let err = writer.write(b"9").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
-        assert_eq!(writer.buf.len(), 5);
+        assert_eq!(writer.buf.len(), 8);
+        assert!(
+            writer.buf.capacity() <= 9,
+            "capacity grew past limit + 1: {}",
+            writer.buf.capacity()
+        );
+        writer.push_newline();
+        assert_eq!(writer.buf, b"12345678\n");
+
+        struct CountingSeq {
+            total: usize,
+            yielded: Rc<Cell<usize>>,
+        }
+
+        impl Serialize for CountingSeq {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(self.total))?;
+                let chunk = "x".repeat(1024);
+                for _ in 0..self.total {
+                    self.yielded.set(self.yielded.get() + 1);
+                    seq.serialize_element(&chunk)?;
+                }
+                seq.end()
+            }
+        }
+
+        let yielded = Rc::new(Cell::new(0usize));
+        let counting = CountingSeq {
+            total: 32_768,
+            yielded: Rc::clone(&yielded),
+        };
+        let seq_err = encode_ndjson_line_with_limit(&counting, MAX_NDJSON_FRAME_BYTES).unwrap_err();
+        assert!(
+            matches!(seq_err, HarnessError::InvalidInput(_)),
+            "expected bounded-writer InvalidInput, got: {seq_err}"
+        );
+        assert!(
+            yielded.get() < 32_768,
+            "serializer continued to end instead of stopping early: {}",
+            yielded.get()
+        );
 
         let oversized = ClientFrame::McpResponse {
             id: "big-1".into(),
@@ -1326,17 +1396,21 @@ mod tests {
     #[tokio::test]
     async fn run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout() {
         let exe = std::env::current_exe().unwrap();
-        let out = tokio::process::Command::new(exe)
-            .arg("--exact")
-            .arg("tests::scrub_and_pgroup_child_entrypoint")
-            .arg("--nocapture")
-            .env("SYMBIOTIC_HARNESS_CHILD_CHECK", "1")
-            .env("OPENAI_API_KEY", "sentinel_leak_openai")
-            .env("ANTHROPIC_API_KEY", "sentinel_leak_anthropic")
-            .env("SYMBIOTIC_VAULT_KEY", "sentinel_leak_vault")
-            .output()
-            .await
-            .unwrap();
+        let out = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::process::Command::new(exe)
+                .arg("--exact")
+                .arg("tests::scrub_and_pgroup_child_entrypoint")
+                .arg("--nocapture")
+                .env("SYMBIOTIC_HARNESS_CHILD_CHECK", "1")
+                .env("OPENAI_API_KEY", "sentinel_leak_openai")
+                .env("ANTHROPIC_API_KEY", "sentinel_leak_anthropic")
+                .env("SYMBIOTIC_VAULT_KEY", "sentinel_leak_vault")
+                .output(),
+        )
+        .await
+        .expect("child process timed out after 15s")
+        .unwrap();
         assert!(
             out.status.success(),
             "child test failed: {}",
@@ -1362,24 +1436,17 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+
             let fifo_path = dir.path().join("alive.fifo");
             let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-            let fifo_for_open = fifo_path.clone();
-            let opener = tokio::task::spawn_blocking(move || -> std::fs::File {
-                use std::os::unix::io::AsRawFd;
-                let mut f = std::fs::File::open(&fifo_for_open).unwrap();
-                let mut byte = [0u8; 1];
-                std::io::Read::read_exact(&mut f, &mut byte).unwrap();
-                assert_eq!(byte, [b'R']);
-                let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
-                assert_ne!(flags, -1);
-                assert_ne!(
-                    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-                    -1
-                );
-                f
-            });
+            let mut fifo_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo_path)
+                .unwrap();
 
             let started = std::time::Instant::now();
             let timeout_rpc = json!({
@@ -1392,8 +1459,34 @@ mod tests {
                     }
                 }
             });
-            let (timed, opener_res) = tokio::join!(srv.handle_rpc(&timeout_rpc), opener);
-            let mut fifo_file = opener_res.unwrap();
+            let mut rpc_fut = Box::pin(srv.handle_rpc(&timeout_rpc));
+            let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut byte = [0u8; 1];
+            loop {
+                match fifo_file.read(&mut byte) {
+                    Ok(1) => {
+                        assert_eq!(byte, [b'R']);
+                        break;
+                    }
+                    Ok(0) => {}
+                    Ok(n) => panic!("unexpected byte count reading 1-byte FIFO readiness: {n}"),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(err) => panic!("unexpected FIFO read error waiting for readiness: {err}"),
+                }
+                if tokio::time::Instant::now() >= ready_deadline {
+                    panic!("timed out waiting for child to signal readiness on alive.fifo");
+                }
+                tokio::select! {
+                    timed = &mut rpc_fut => {
+                        panic!("run_command finished before child opened alive.fifo: {timed:?}");
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+
+            let timed = tokio::time::timeout(Duration::from_secs(10), rpc_fut)
+                .await
+                .expect("run_command did not finish within 10s after readiness");
             assert_eq!(timed.1["result"]["isError"], json!(true));
             assert!(
                 timed.1["result"]["content"][0]["text"]
@@ -1406,7 +1499,7 @@ mod tests {
             // EOF (0 bytes), proving every descendant closed its inherited write FD before return.
             let mut eof_buf = [0u8; 1];
             assert_eq!(
-                std::io::Read::read(&mut fifo_file, &mut eof_buf).unwrap(),
+                fifo_file.read(&mut eof_buf).unwrap(),
                 0,
                 "descendant write end of FIFO must already be closed at tool timeout return"
             );

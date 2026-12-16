@@ -221,9 +221,10 @@ Dispatch requires an explicit runtime `state_dir`; `Runtime::in_memory()` and
 `state_dir: None` refuse with the typed `SpendLedgerUnavailable` error. Foundation
 does not invent a default persistence path.
 
-All queued Foundation runtime execution paths (`symbiotic-ai-runtime` and
-`symbiotic-credential-process`) follow this pre-dispatch reservation and recovery rule,
-including runtime calls outside the credential process. Automatic retry requires evidence that
+All queued Foundation runtime execution (`symbiotic-ai-runtime`) and
+direct credential-process dispatch (`symbiotic-credential-process`) follow this
+pre-dispatch reservation and authenticated recovery rule, including runtime calls
+outside the credential process. Automatic retry requires evidence that
 the failed attempt was pre-transport or otherwise known zero-charge. An attempt whose transport
 may have started is never blindly resent: an uncertain timeout or other unknown outcome enters
 Foundation's same-attempt recovery and reconciliation path. An error class or unused attempt
