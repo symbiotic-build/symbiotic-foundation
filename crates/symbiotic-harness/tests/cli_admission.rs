@@ -1,6 +1,7 @@
 use std::{fs::File, io::Write, process::Command};
 use symbiotic_harness::protocol::{MAX_NDJSON_FRAME_BYTES, MAX_PROMPT_BYTES};
 
+/// Verifies [`GW-ACC-8`](../../../docs/architecture/boundary.md#req-gw-acc-8): harness CLI rejects oversized prompt/schema files and explicit JSON `null` schema before dialing the socket.
 #[test]
 fn harness_binary_rejects_oversized_files_and_null_schema_before_socket_connect() {
     let dir = tempfile::tempdir().unwrap();

@@ -838,22 +838,32 @@ async fn serve_connection(
 ) {
     let io_timeout = state.io_timeout;
     let (active_tx, mut active_rx) = watch::channel(0usize);
-    let force_close = Arc::new(tokio::sync::Notify::new());
-    let svc_force_close = force_close.clone();
+    let (drain_close_tx, mut drain_close_rx) = watch::channel(false);
+    let svc_drain_close = drain_close_tx.clone();
     let io = TokioIo::new(stream);
     let svc = service_fn(move |req: Request<Incoming>| {
         handle_request(
             req,
             state.clone(),
             active_tx.clone(),
-            svc_force_close.clone(),
+            svc_drain_close.clone(),
         )
     });
     let conn =
         hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc);
     tokio::pin!(conn);
+    let mut draining_after_timeout = false;
     loop {
-        let is_idle = *active_rx.borrow_and_update() == 0;
+        if !draining_after_timeout && *drain_close_rx.borrow_and_update() {
+            draining_after_timeout = true;
+            conn.as_mut().graceful_shutdown();
+        }
+        let active = *active_rx.borrow_and_update();
+        if draining_after_timeout && active == 0 {
+            let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
+            break;
+        }
+        let is_idle = active == 0;
         tokio::select! {
             biased;
             _ = &mut conn => break,
@@ -862,12 +872,13 @@ async fn serve_connection(
                 let _ = tokio::time::timeout(Duration::from_secs(1), &mut conn).await;
                 break;
             }
-            _ = force_close.notified() => {
-                conn.as_mut().graceful_shutdown();
-                let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
-                break;
+            changed = drain_close_rx.changed(), if !draining_after_timeout => {
+                if changed.is_ok() && *drain_close_rx.borrow_and_update() {
+                    draining_after_timeout = true;
+                    conn.as_mut().graceful_shutdown();
+                }
             }
-            _ = tokio::time::sleep(io_timeout), if is_idle => {
+            _ = tokio::time::sleep(io_timeout), if is_idle && !draining_after_timeout => {
                 conn.as_mut().graceful_shutdown();
                 let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
                 break;
@@ -885,7 +896,7 @@ async fn handle_request(
     req: Request<Incoming>,
     state: Arc<CliState>,
     active_tx: watch::Sender<usize>,
-    force_close: Arc<tokio::sync::Notify>,
+    drain_close_tx: watch::Sender<bool>,
 ) -> std::result::Result<Response<NdjsonBody>, std::convert::Infallible> {
     if state.is_stopping() {
         return Ok(simple_json_error(
@@ -958,7 +969,7 @@ async fn handle_request(
         let inv_state = state.clone();
         let stream_guard = ActiveStreamGuard::acquire(active_tx);
         set.spawn(async move {
-            let _stream_guard = stream_guard;
+            let mut stream_guard = Some(stream_guard);
             match run_invocation_stream(
                 incoming,
                 inv_state,
@@ -969,7 +980,11 @@ async fn handle_request(
             )
             .await
             {
-                Ok(()) => false,
+                Ok(()) => {
+                    drop(tx);
+                    drop(stream_guard.take());
+                    false
+                }
                 Err((code, message)) => {
                     let persist_failed = matches!(
                         code.as_str(),
@@ -978,8 +993,9 @@ async fn handle_request(
                     let timed_out_io = code == "io_timeout";
                     let _ = tx.send(ServerFrame::Error { code, message }).await;
                     drop(tx);
+                    drop(stream_guard.take());
                     if timed_out_io {
-                        force_close.notify_one();
+                        let _ = drain_close_tx.send_replace(true);
                     }
                     persist_failed
                 }
@@ -5090,7 +5106,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         fs::write(
             &fake_agy,
             format!(
-                "#!/bin/sh\ncat >/dev/null\necho ran >> \"{}\"\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n",
+                "#!/bin/sh\necho ran >> \"{}\"\ncase \"$*\" in\n  *slow-sibling*)\n    sleep 1.8\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"sibling-ok\",\"duration_seconds\":1.8,\"num_turns\":1}}}}'\n    ;;\n  *)\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n    ;;\nesac\n",
                 invocations_log.display()
             ),
         )
@@ -5235,6 +5251,160 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         .expect("subsequent invoke must not starve behind silent idle Unix socket")
         .expect("subsequent invoke after idle socket timeout must succeed");
         assert_eq!(res_after_raw_idle.response, "permit-ok");
+
+        // 3. Open one shared HTTP/2 connection with an active sibling invocation (Stream A) and a
+        // stalled initial upload (Stream B). Stream B must fail with io_timeout, Stream A must
+        // still complete cleanly, and once Stream A finishes the max_connections=1 permit must be free.
+        let shared_sock = tokio::net::UnixStream::connect(&cli_sock).await.unwrap();
+        let (mut sender_shared, conn_shared) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(shared_sock))
+                .await
+                .unwrap();
+        let _conn_shared_task = tokio::spawn(async move {
+            let _ = conn_shared.await;
+        });
+
+        type BoxH2Body = StreamBody<
+            std::pin::Pin<
+                Box<
+                    dyn futures_util::Stream<
+                            Item = std::result::Result<Frame<Bytes>, std::io::Error>,
+                        > + Send,
+                >,
+            >,
+        >;
+        let make_body = |mut rx: mpsc::Receiver<Bytes>| -> BoxH2Body {
+            StreamBody::new(Box::pin(poll_fn(move |cx| match rx.poll_recv(cx) {
+                std::task::Poll::Ready(Some(b)) => {
+                    std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(b))))
+                }
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            })))
+        };
+
+        let (tx_a, rx_a) = mpsc::channel::<Bytes>(4);
+        tx_a.send(
+            symbiotic_harness::encode_ndjson_line(&protocol::ClientFrame::Invoke(InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "slow-sibling".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let req_a = Request::builder()
+            .method(Method::POST)
+            .uri(protocol::ROUTE)
+            .header(hyper::header::HOST, "localhost")
+            .header("content-type", "application/x-ndjson")
+            .body(make_body(rx_a))
+            .unwrap();
+        let resp_a = sender_shared.send_request(req_a).await.unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let mut reader_a = NdjsonReader::new(resp_a.into_body(), MAX_NDJSON_FRAME_BYTES);
+        let started_a = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let line = reader_a
+                    .next_line()
+                    .await
+                    .expect("expected Started frame on sibling Stream A")
+                    .expect("Stream A closed before Started");
+                let frame: ServerFrame = serde_json::from_str(&line).unwrap();
+                if matches!(frame, ServerFrame::Started { .. }) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(started_a.is_ok(), "Stream A failed to start");
+
+        let (_tx_b, rx_b) = mpsc::channel::<Bytes>(4);
+        let req_b = Request::builder()
+            .method(Method::POST)
+            .uri(protocol::ROUTE)
+            .header(hyper::header::HOST, "localhost")
+            .header("content-type", "application/x-ndjson")
+            .body(make_body(rx_b))
+            .unwrap();
+        let resp_b = sender_shared.send_request(req_b).await.unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let mut reader_b = NdjsonReader::new(resp_b.into_body(), MAX_NDJSON_FRAME_BYTES);
+
+        let b_err = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let line = reader_b
+                    .next_line()
+                    .await
+                    .expect("expected NDJSON frame on Stream B")
+                    .expect("expected io_timeout frame before EOF on Stream B");
+                let frame: ServerFrame = serde_json::from_str(&line).unwrap();
+                if matches!(frame, ServerFrame::Error { .. }) {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("stalled Stream B must time out within io_timeout_seconds");
+        match b_err {
+            ServerFrame::Error { code, .. } => assert_eq!(code, "io_timeout"),
+            other => panic!("expected io_timeout on Stream B, got {other:?}"),
+        }
+
+        let a_completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = reader_a
+                    .next_line()
+                    .await
+                    .expect("sibling Stream A read error after Stream B io_timeout")
+                    .expect("sibling Stream A must NOT be killed by Stream B io_timeout");
+                let frame: ServerFrame = serde_json::from_str(&line).unwrap();
+                match frame {
+                    ServerFrame::Completed {
+                        status, response, ..
+                    } => break (status, response),
+                    ServerFrame::Error { code, message } => {
+                        panic!("sibling Stream A errored unexpectedly: {code}: {message}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("sibling Stream A must complete cleanly after Stream B io_timeout");
+        assert_eq!(a_completed.0, "success");
+        assert_eq!(a_completed.1, "sibling-ok");
+        drop(tx_a);
+
+        // Even while _tx_b and sender_shared remain alive, closing after GOAWAY+active==0 frees the permit.
+        let res_after_shared_drain = tokio::time::timeout(
+            Duration::from_secs(4),
+            HarnessClient::invoke(
+                &cli_sock,
+                &ws,
+                Some("job-after-shared-drain"),
+                InvokeRequest {
+                    family: "agy".into(),
+                    model: None,
+                    mode: Mode::Stateless,
+                    prompt: "ok-3".into(),
+                    system_prompt_append: None,
+                    json_schema: None,
+                    timeout_secs: Some(10),
+                    mcp_tools: vec![],
+                },
+            ),
+        )
+        .await
+        .expect("subsequent invoke must not starve after shared connection drains")
+        .expect("subsequent invoke after shared connection drain must succeed");
+        assert_eq!(res_after_shared_drain.response, "permit-ok");
 
         let _ = stop_tx.send(true);
         srv_task.await.unwrap().unwrap();

@@ -292,7 +292,7 @@ pub(crate) async fn run(
         structured_output = try_extract_structured_output(req.json_schema.as_ref(), &full_response);
     }
     if req.json_schema.is_some() && final_status == "success" && structured_output.is_none() {
-        return Err("agy-print did not return structured JSON matching schema".into());
+        return Err("agy-print did not return structured JSON for schema request".into());
     }
     Ok(DriverOutcome {
         status: final_status,
