@@ -246,7 +246,13 @@ commit records are not alternative canonical accounting stores.
   Native `codex-exec` emits token usage without weekly quota-window headers;
   Core weekly quota gating for `<tenant>/<id>` is driven by a shared-account
   meter producer (such as a co-hosted unpaced `passthrough` route writing
-  `codex.*` readings for that exact `<tenant>/<id>`).
+  `codex.*` readings for that exact `<tenant>/<id>`). For `claude-print`,
+  Gateway exposes Claude's top-level `total_cost_usd` only on the live
+  `ServerFrame::Completed` reply (`UsageReport.reported_cost_usd`), while
+  durable `RequestRecord.usage` in `outbox.sqlite` / Core stores only the
+  nested provider `usage` object and normalized token counters (so after a
+  lost reply, operators recover token usage from `outbox.sqlite` / Core and
+  dollar spend from provider billing or Core pricing).
 
   Transport lookup keys (`job_id` groups all attempts of an operation via
   **Procedure A**; `request_id` identifies individual provider attempts via
@@ -266,15 +272,22 @@ commit records are not alternative canonical accounting stores.
     for retries `>= 2`) (**Procedure B**). Example: attempt 1
     `local-550e8400-e29b-41d4-a716-446655440000`, retry 2
     `local-550e8400-e29b-41d4-a716-446655440000.2`, shared `job_id`
-    `local-550e8400-e29b-41d4-a716`. Because a caller-supplied `.<n>` ID (e.g.
-    `ticket.2` or `-retry.2`) collides syntactically with retry numbering
-    (tracked in [`#234`](https://github.com/symbiotic-build/symbiotic-foundation/issues/234))
-    and can cause **Procedure A** to group distinct operations or **Procedure B**
-    to match an earlier retry after Core rejects a colliding row with
-    `request_id_conflict`, corroborate recovered records carrying `.<n>` or
-    `job_id == ""` against caller logs and provider activity/billing records
-    (account, model, timestamp, status, usage/cost), and keep attribution
-    **uncertain** when those records cannot distinguish the attempts.
+    `local-550e8400-e29b-41d4-a716`. Because owner-socket `job_id` strips only
+    after its final `-` (keeping hyphenless IDs unchanged), standalone caller ID
+    `ticket.2` records `job_id = "ticket.2"` (NOT `"ticket"`, so **Procedure A**
+    with `RUN_ID=ticket` omits standalone `ticket.2`), whereas retry 2 of
+    caller ID `ticket` records `request_id = "ticket.2"` with `job_id = "ticket"`.
+    Meanwhile distinct hyphen-prefixed caller IDs (e.g. `ticket-east` and
+    `ticket-west`, or `-retry` and `-retry.2` which share `job_id = ""`) share a
+    `job_id` (tracked in
+    [`#234`](https://github.com/symbiotic-build/symbiotic-foundation/issues/234)).
+    **Procedure A** on owner-socket requests therefore returns **candidate rows**
+    sharing that `job_id`, which operators must attribute via base `request_id`,
+    retry `.<n>` IDs, and corroborating caller/provider records (keeping
+    attribution **uncertain** when those records cannot distinguish them), while
+    **Procedure B** on `<base>.<n>` may return an earlier retry if Core rejected
+    a colliding caller-ID receipt with `request_id_conflict` and Gateway deleted
+    the conflicting outbox row.
   - HTTP passthrough (forwarder socket): see
     [Forwarder socket](../../crates/symbiotic-gateway/README.md#forwarder-socket)
     and [Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation);
@@ -294,9 +307,11 @@ commit records are not alternative canonical accounting stores.
     `receipt_persist_failed` or `cooldown_persist_failed`), query that
     `request_id` directly via **Procedure B**; ordinary `invocation_timed_out`
     with committed accounting or stream disconnects do not emit `request_id`,
-    so obtain and match the **control-forwarded run identity** using the
-    Spaceport deployment's control-plane retrieval procedure (outside
-    `symbiotic-foundation`) via **Procedure A**.
+    so **Procedure A** depends on the external Spaceport deployment retaining and
+    exposing the control-forwarded `x-symbiotic-run` value in operator-accessible
+    run/audit records (if a deployment does not expose that run ID, Procedure A
+    cannot be used after an uncertain result lacking a `request_id`, and only
+    **Procedure B** applies when a diagnostic emits `request_id`).
   A durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss
   recovery is tracked in
   [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
@@ -370,14 +385,15 @@ commit records are not alternative canonical accounting stores.
     Core on a pending hit and otherwise pages Core `events.since` from `"after": 0`
     until matched or `"events": []` — verified by
     [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L960-L1134).
-  - <a id="req-gw-acc-3c"></a>`GW-ACC-3C` (**Active** · *Documented recovery `sh` script execution test* · [Evidence](#test-gw-acc-3c)): **Documented Procedures A & B shell scripts (`fail_page2`, empty `job_id`, unset guard, full receipt preservation, `not_found`):**
+  - <a id="req-gw-acc-3c"></a>`GW-ACC-3C` (**Active** · *Documented recovery `sh` script execution test* · [Evidence](#test-gw-acc-3c)): **Documented Procedures A & B shell scripts (`fail_page2`, multi-page `events.since`, empty `job_id`, unset guard, full receipt preservation, `not_found`):**
     Executing the four marker-delimited `README.md` scripts verifies
     `OUTBOX_SNAPSHOT` preservation & `INCOMPLETE:` exit `2` retaining the
-    Step-1 pending count on `fail_page2`, clean deduplication exit `0` preserving
-    complete `record` JSON including `usage`, acceptance of `RUN_ID=""` for
+    Step-1 pending count on `fail_page2`, clean multi-page nonempty
+    `events.since` pagination & deduplication exit `0` preserving complete
+    `record` JSON including `usage`, acceptance of `RUN_ID=""` for
     leading-hyphen empty `job_id`s while rejecting unset `RUN_ID`, and
     `not_found` exit `1` — verified by
-    [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1136-L1481).
+    [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1136-L1513).
   - <a id="req-gw-acc-4a"></a>`GW-ACC-4A` (**Active** · *Socket header validation test* · [Evidence](#test-gw-acc-4a)): **Header identity validation & `local-worker` default:**
     Non-ASCII or invalid `x-symbiotic-machine` / `x-symbiotic-run` headers fail
     fast with HTTP `400` (`machine_identity_invalid` / `run_identity_invalid`) and
@@ -426,18 +442,19 @@ commit records are not alternative canonical accounting stores.
     drains active invocations, and awaits `outbox.flush()` before exiting —
     verified by
     [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2526-L2789).
-  - <a id="req-gw-acc-8"></a>`GW-ACC-8` (**Active** · *Stand-in socket fixture; live Claude CLI unverified* · [Evidence](#test-gw-acc-8)): **Claude `--json-schema` delivery & `structured_output` non-validation contract:**
-    When a caller supplies `json_schema` for `claude`, Gateway validates
-    size (`64 KiB`), passes compact `--json-schema` JSON at child launch, and
-    when the CLI exits `0` with `status: "success"`, `structured_output` presence
-    establishes only that a parsed JSON value is available (fallback text
-    extraction in [`cli/drivers/mod.rs`](../../crates/symbiotic-gateway/src/cli/drivers/mod.rs#L214-L230)
-    does not validate against `json_schema`); when neither `structured_output`
-    nor extractable JSON is present, Gateway emits `ServerFrame::Completed` with
-    `status: "success"`, `response`, and `structured_output: None` (strict
-    callers must validate both `HarnessResult.structured_output.is_some()` and
-    conformance against their requested schema). Gateway's launch & missing-output
-    terminal behavior are verified with a stand-in script by
+  - <a id="req-gw-acc-8"></a>`GW-ACC-8` (**Active** · *Stand-in socket fixture; live Claude CLI unverified* · [Evidence](#test-gw-acc-8)): **Driver `json_schema` delivery & `structured_output` non-validation contract:**
+    `agy-print`, `claude-print`, and `codex-exec` accept `json_schema` (validated
+    up to `64 KiB` / `16 MiB` request limits; `claude` receives compact
+    `--json-schema` JSON at child launch). When a child exits `0` without
+    driver-supplied structured output or fallback-extractable JSON (via
+    [`cli/drivers/mod.rs`](../../crates/symbiotic-gateway/src/cli/drivers/mod.rs#L214-L230)),
+    `agy-print` fails with `driver_failed` (`status: 502`), whereas
+    `claude-print` and `codex-exec` emit `ServerFrame::Completed` with
+    `status: "success"`, `response`, and `structured_output: None`. None of the
+    three schema-validates fallback-extracted JSON against `json_schema`, so
+    strict callers must validate both `HarnessResult.structured_output.is_some()`
+    and schema conformance. Claude's `--json-schema` launch delivery and
+    missing-output completion behavior are verified with a stand-in script by
     [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3902-L4020);
     live `claude` CLI behavior remains unverified.
 
@@ -453,7 +470,7 @@ commit records are not alternative canonical accounting stores.
   | <a id="test-gw-acc-2c"></a>`TEST-GW-ACC-2C` | [`GW-ACC-2C`](#req-gw-acc-2c) | [`request_records_passed_weekly_reset_opens_the_gate_without_core`](../../crates/symbiotic-gateway/src/request_record_tests.rs#L346-L374), [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](../../crates/symbiotic-gateway/src/quota_usage_tests.rs#L83-L138) |
   | <a id="test-gw-acc-3a"></a>`TEST-GW-ACC-3A` | [`GW-ACC-3A`](#req-gw-acc-3a) | [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L596-L769) |
   | <a id="test-gw-acc-3b"></a>`TEST-GW-ACC-3B` | [`GW-ACC-3B`](#req-gw-acc-3b) | [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L960-L1134) |
-  | <a id="test-gw-acc-3c"></a>`TEST-GW-ACC-3C` | [`GW-ACC-3C`](#req-gw-acc-3c) | [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1136-L1481) |
+  | <a id="test-gw-acc-3c"></a>`TEST-GW-ACC-3C` | [`GW-ACC-3C`](#req-gw-acc-3c) | [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1136-L1513) |
   | <a id="test-gw-acc-4a"></a>`TEST-GW-ACC-4A` | [`GW-ACC-4A`](#req-gw-acc-4a) | [`gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4768-L4965) |
   | <a id="test-gw-acc-4b"></a>`TEST-GW-ACC-4B` | [`GW-ACC-4B`](#req-gw-acc-4b) | [`gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4967-L5136) |
   | <a id="test-gw-acc-5a"></a>`TEST-GW-ACC-5A` | [`GW-ACC-5A`](#req-gw-acc-5a) | [`gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4126-L4268) |

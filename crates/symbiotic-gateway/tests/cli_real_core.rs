@@ -1133,7 +1133,7 @@ async fn gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_
     core_task.abort();
 }
 
-/// Verifies [`GW-ACC-3C`](../../../docs/architecture/boundary.md#req-gw-acc-3c): documented Procedures A and B scripts retain the initial pending count across later-page Core failures (exit `2` `INCOMPLETE:`), deduplicate complete scans, handle empty `job_id` (`RUN_ID=""`) while rejecting unset `RUN_ID`, and report exact `not_found` (exit `1`).
+/// Verifies [`GW-ACC-3C`](../../../docs/architecture/boundary.md#req-gw-acc-3c): documented Procedures A and B scripts retain the initial pending count across later-page Core failures (exit `2` `INCOMPLETE:`), deduplicate complete multi-page scans, handle empty `job_id` (`RUN_ID=""`) while rejecting unset `RUN_ID`, and report exact `not_found` (exit `1`).
 #[test]
 fn gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure() {
     use std::os::unix::fs::PermissionsExt;
@@ -1238,6 +1238,16 @@ fn gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure()
             "provider": { "total_tokens": 41 }
         }
     });
+    let rec_cli_444_core = serde_json::json!({
+        "request_id": "cli-444",
+        "job_id": "run-1",
+        "account": "default/codex-1",
+        "status": 200,
+        "usage": {
+            "normalized": { "input_tokens": 52, "output_tokens": 9 },
+            "provider": { "total_tokens": 61 }
+        }
+    });
 
     let fake_core = bin_dir.join("symbiotic-core");
     std::fs::write(
@@ -1256,16 +1266,24 @@ if after == 0:
         "events": [
             {{"seq": 1, "kind": "model.request", "payload": {c111}}},
             {{"seq": 2, "kind": "model.request", "payload": {c222}}},
-            {{"seq": 3, "kind": "model.request", "payload": {retry}}},
         ],
-        "last_seq": 3,
+        "last_seq": 2,
+    }}))
+elif after == 2:
+    print(json.dumps({{
+        "events": [
+            {{"seq": 3, "kind": "model.request", "payload": {retry}}},
+            {{"seq": 4, "kind": "model.request", "payload": {c444}}},
+        ],
+        "last_seq": 4,
     }}))
 else:
-    print(json.dumps({{"events": [], "last_seq": 3}}))
+    print(json.dumps({{"events": [], "last_seq": 4}}))
 "#,
             c111 = rec_cli_111_core,
             c222 = rec_cli_222_core,
             retry = rec_retry_core,
+            c444 = rec_cli_444_core,
         ),
     )
     .unwrap();
@@ -1345,7 +1363,7 @@ else:
         serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
     assert_eq!(snap_after_fail, snap_json);
 
-    // Procedure A Step 2 completing cleanly deduplicates cli-111 and retains cli-222 + cli-333.
+    // Procedure A Step 2 completing cleanly across multiple nonempty pages deduplicates cli-111 and retains cli-222, cli-333, and cli-444.
     let out_a2_ok = run_script(&scripts[1], "", "ok");
     assert!(
         out_a2_ok.status.success(),
@@ -1379,11 +1397,15 @@ else:
                 "cli-333".to_string(),
                 serde_json::json!({ "source": "pending:seq=2", "record": rec_cli_333_pending })
             ),
+            (
+                "cli-444".to_string(),
+                serde_json::json!({ "source": "core", "record": rec_cli_444_core })
+            ),
         ],
-        "expected exact deduplicated 3-row output with complete usage and fields, got: {std_a2_ok}"
+        "expected exact deduplicated 4-row output across multi-page Core scan, got: {std_a2_ok}"
     );
 
-    // Procedure B Step 1 pending hit, Step 2 delivered hit (0), miss (1), and page-2 failure (2).
+    // Procedure B Step 1 pending hit, Step 2 page-1 & page-2 delivered hits (0), miss (1), and page-2 failure (2).
     let out_b1 = run_script(&scripts[2], "cli-333", "ok");
     assert!(out_b1.status.success());
     let b1_line = String::from_utf8_lossy(&out_b1.stdout);
@@ -1403,6 +1425,16 @@ else:
         .unwrap_or_else(|| panic!("expected 'delivered: <json>', got: {b2_line}"));
     let b2_record: Value = serde_json::from_str(b2_json_str).unwrap();
     assert_eq!(b2_record, rec_cli_222_core);
+
+    let out_b2_page2_hit = run_script(&scripts[3], "cli-444", "ok");
+    assert!(out_b2_page2_hit.status.success());
+    let b2_p2_line = String::from_utf8_lossy(&out_b2_page2_hit.stdout);
+    let b2_p2_json_str = b2_p2_line
+        .trim_end()
+        .strip_prefix("delivered: ")
+        .unwrap_or_else(|| panic!("expected 'delivered: <json>', got: {b2_p2_line}"));
+    let b2_p2_record: Value = serde_json::from_str(b2_p2_json_str).unwrap();
+    assert_eq!(b2_p2_record, rec_cli_444_core);
 
     let out_b2_miss = run_script(&scripts[3], "cli-999", "ok");
     assert_eq!(out_b2_miss.status.code(), Some(1));
