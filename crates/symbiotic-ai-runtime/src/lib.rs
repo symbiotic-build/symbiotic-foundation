@@ -1092,10 +1092,30 @@ impl AccountAdmission {
     pub async fn cooldown_until(
         &self,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, ModelError> {
+        if self.is_cooldown_write_failed() {
+            return Err(ModelError::Queue(
+                symbiotic_core::DiagnosticCode::QueueFailure,
+            ));
+        }
         self.runtime
             .inner
             .queue
             .cooldown_until(&self.queue_id)
+            .await
+            .map_err(|_| ModelError::Queue(symbiotic_core::DiagnosticCode::QueueFailure))
+    }
+
+    /// Returns whether durable cooldown persistence failed on the shared runtime.
+    pub fn is_cooldown_write_failed(&self) -> bool {
+        self.runtime.inner.rate_state.is_cooldown_write_failed()
+    }
+
+    /// Publish a non-storage cooldown persistence failure under the shared account send lock.
+    pub async fn note_cooldown_write_failed(&self) -> Result<(), ModelError> {
+        self.runtime
+            .inner
+            .rate_state
+            .note_cooldown_write_failed(&self.queue_id)
             .await
             .map_err(|_| ModelError::Queue(symbiotic_core::DiagnosticCode::QueueFailure))
     }

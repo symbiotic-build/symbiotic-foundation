@@ -1897,7 +1897,7 @@ where
             None => None,
         };
         let throttle_started = tokio::time::Instant::now();
-        wait_for_model_cooldown(queue.as_ref(), queue_id).await?;
+        wait_for_model_cooldown(&runtime.rate_state, queue.as_ref(), queue_id).await?;
         let rate = match check_model_budget(
             &runtime.rate_state,
             queue_id,
@@ -2482,7 +2482,8 @@ where
                 let slot = permit
                     .acquire(&this.queue_id, this.config.max_in_flight)
                     .await?;
-                wait_for_model_cooldown(this.queue.as_ref(), &this.queue_id).await?;
+                wait_for_model_cooldown(&runtime.rate_state, this.queue.as_ref(), &this.queue_id)
+                    .await?;
                 match check_model_budget(
                     &runtime.rate_state,
                     &this.queue_id,
@@ -3621,6 +3622,7 @@ pub struct ModelRateState {
     buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
     gates: Arc<Mutex<RateGates>>,
     cooldown_changes: tokio::sync::watch::Sender<()>,
+    cooldown_write_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(feature = "queue")]
@@ -3630,6 +3632,7 @@ impl Default for ModelRateState {
             buckets: Default::default(),
             gates: Default::default(),
             cooldown_changes: tokio::sync::watch::channel(()).0,
+            cooldown_write_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -3651,6 +3654,21 @@ impl ModelRateState {
     /// Notifications contain no account data; consumers re-read the queue backend.
     pub fn subscribe_cooldowns(&self) -> tokio::sync::watch::Receiver<()> {
         self.cooldown_changes.subscribe()
+    }
+
+    /// Returns whether a durable cooldown persistence write previously failed.
+    pub fn is_cooldown_write_failed(&self) -> bool {
+        self.cooldown_write_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Publish a non-storage cooldown write failure under the account send gate.
+    pub async fn note_cooldown_write_failed(&self, queue_id: &QueueId) -> Result<(), ModelError> {
+        let _gate = self.gate(queue_id).await?;
+        self.cooldown_write_failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cooldown_changes.send_replace(());
+        Ok(())
     }
 
     async fn gate(
@@ -3703,10 +3721,12 @@ impl ModelRateState {
         until: chrono::DateTime<Utc>,
     ) -> Result<(), ModelError> {
         let _gate = self.gate(queue_id).await?;
-        queue
-            .note_cooldown(queue_id, until)
-            .await
-            .map_err(queue_error)?;
+        if let Err(err) = queue.note_cooldown(queue_id, until).await {
+            self.cooldown_write_failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.cooldown_changes.send_replace(());
+            return Err(queue_error(err));
+        }
         self.cooldown_changes.send_replace(());
         Ok(())
     }
@@ -3974,6 +3994,11 @@ where
         });
     }
     let held = state.gate(queue_id).await?;
+    if state.is_cooldown_write_failed() {
+        return Err(ModelError::Queue(
+            symbiotic_core::DiagnosticCode::QueueFailure,
+        ));
+    }
     if let Some(queue) = queue
         && let Some(until) = queue.cooldown_until(queue_id).await.map_err(queue_error)?
         && let Ok(wait) = (until - queue.now()).to_std()
@@ -4015,10 +4040,16 @@ const RATE_WAIT_SLICE: Duration = Duration::from_millis(250);
 
 #[cfg(feature = "queue")]
 async fn wait_for_model_cooldown(
+    rate_state: &ModelRateState,
     queue: &dyn QueueBackend,
     queue_id: &QueueId,
 ) -> Result<(), ModelError> {
     loop {
+        if rate_state.is_cooldown_write_failed() {
+            return Err(ModelError::Queue(
+                symbiotic_core::DiagnosticCode::QueueFailure,
+            ));
+        }
         let durable_until = queue.cooldown_until(queue_id).await.map_err(queue_error)?;
         let sleep_for = durable_until.and_then(|until| (until - queue.now()).to_std().ok());
         match sleep_for {
