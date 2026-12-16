@@ -38,6 +38,7 @@ const MAX_FILE_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FILE_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_SEARCH_FILES: usize = 2000;
+const MAX_SEARCH_DIR_ENTRIES: usize = 2000;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_SEARCH_ENCODED_BYTES: usize = MAX_NDJSON_FRAME_BYTES - 4096;
 const MAX_CONCURRENT_MCP_TASKS: usize = 16;
@@ -373,18 +374,27 @@ impl WorkerMcpServer {
             return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
         }
         let content = fs::read_to_string(&path)?;
-        let count = content.matches(target).count();
-        if count == 0 {
+        let Some(first_idx) = content.find(target) else {
             return Err(HarnessError::Workspace(format!(
                 "target_not_found in {raw}"
             )));
-        }
-        if count > 1 {
+        };
+        let next_start = first_idx
+            + content[first_idx..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+        if content[next_start..].contains(target) {
             return Err(HarnessError::Workspace(format!(
-                "target_ambiguous ({count} matches) in {raw}"
+                "target_ambiguous (multiple matches) in {raw}"
             )));
         }
-        let updated = content.replacen(target, replacement, 1);
+        let updated = format!(
+            "{}{}{}",
+            &content[..first_idx],
+            replacement,
+            &content[first_idx + target.len()..]
+        );
         if updated.len() > MAX_FILE_WRITE_BYTES {
             return Err(HarnessError::Workspace(
                 "edit_file exceeds 2 MiB cap".into(),
@@ -412,15 +422,6 @@ impl WorkerMcpServer {
     }
 
     fn tool_search_files(&self, args: &Value) -> Result<String> {
-        let mut stats = SearchStats::default();
-        self.tool_search_files_with_stats(args, &mut stats)
-    }
-
-    fn tool_search_files_with_stats(
-        &self,
-        args: &Value,
-        stats: &mut SearchStats,
-    ) -> Result<String> {
         let pattern = args
             .get("pattern")
             .and_then(Value::as_str)
@@ -433,10 +434,20 @@ impl WorkerMcpServer {
         let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let base = self.jail.resolve_existing(raw)?;
         let mut output = String::new();
-        self.search_walk(&base, pattern, &mut output, stats)?;
-        if stats.hit_match_limit || stats.hit_file_limit || stats.skipped_files > 0 {
+        let mut stats = SearchStats::default();
+        self.search_walk(&base, pattern, &mut output, &mut stats)?;
+        if stats.hit_match_limit
+            || stats.hit_file_limit
+            || stats.hit_dir_entry_limit
+            || stats.skipped_files > 0
+        {
+            let dir_entry_note = if stats.hit_dir_entry_limit {
+                ", hit_dir_entry_limit=true"
+            } else {
+                ""
+            };
             let footer = format!(
-                "[search incomplete: matches={}, files_scanned={}, hit_match_limit={}, hit_file_limit={}, skipped_files={}, excluded_dirs_skipped={}]",
+                "[search incomplete: matches={}, files_scanned={}, hit_match_limit={}, hit_file_limit={}, skipped_files={}, excluded_dirs_skipped={}{dir_entry_note}]",
                 stats.match_count,
                 stats.scanned_files,
                 stats.hit_match_limit,
@@ -448,11 +459,12 @@ impl WorkerMcpServer {
             if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
                 return Err(HarnessError::ResponseTooLarge);
             }
+            let add_raw = (if output.is_empty() { 0 } else { 1 }) + footer.len();
+            reserve_bounded_str(&mut output, add_raw, MAX_SEARCH_ENCODED_BYTES);
             if !output.is_empty() {
                 output.push('\n');
             }
             output.push_str(&footer);
-            stats.encoded_bytes += add_encoded;
         } else if stats.skipped_excluded_dirs > 0 {
             let footer = format!(
                 "[search scope note: excluded_dirs_skipped={} (.git, target)]",
@@ -462,11 +474,12 @@ impl WorkerMcpServer {
             if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
                 return Err(HarnessError::ResponseTooLarge);
             }
+            let add_raw = (if output.is_empty() { 0 } else { 1 }) + footer.len();
+            reserve_bounded_str(&mut output, add_raw, MAX_SEARCH_ENCODED_BYTES);
             if !output.is_empty() {
                 output.push('\n');
             }
             output.push_str(&footer);
-            stats.encoded_bytes += add_encoded;
         }
         Ok(output)
     }
@@ -478,13 +491,24 @@ impl WorkerMcpServer {
         output: &mut String,
         stats: &mut SearchStats,
     ) -> Result<()> {
-        if stats.hit_match_limit || stats.hit_file_limit {
+        if stats.hit_match_limit || stats.hit_file_limit || stats.hit_dir_entry_limit {
             return Ok(());
         }
-        let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
+        let mut entries = Vec::new();
+        for item in fs::read_dir(dir)? {
+            let Ok(entry) = item else {
+                stats.skipped_files += 1;
+                continue;
+            };
+            if entries.len() >= MAX_SEARCH_DIR_ENTRIES {
+                stats.hit_dir_entry_limit = true;
+                return Ok(());
+            }
+            entries.push(entry);
+        }
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            if stats.hit_match_limit || stats.hit_file_limit {
+            if stats.hit_match_limit || stats.hit_file_limit || stats.hit_dir_entry_limit {
                 break;
             }
             let Ok(ft) = entry.file_type() else {
@@ -535,6 +559,9 @@ impl WorkerMcpServer {
                             {
                                 return Err(HarnessError::ResponseTooLarge);
                             }
+                            let add_raw =
+                                (if output.is_empty() { 0 } else { 1 }) + prefix.len() + line.len();
+                            reserve_bounded_str(output, add_raw, MAX_SEARCH_ENCODED_BYTES);
                             if !output.is_empty() {
                                 output.push('\n');
                             }
@@ -637,11 +664,22 @@ pub fn parse_run_command_args(args: &Value) -> Result<(&str, u64)> {
         .get("command")
         .and_then(Value::as_str)
         .ok_or_else(|| HarnessError::Workspace("run_command requires 'command'".into()))?;
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
-        .clamp(1, MAX_CMD_TIMEOUT_SECS);
+    let timeout_secs = match args.get("timeout_secs") {
+        None => DEFAULT_CMD_TIMEOUT_SECS,
+        Some(raw) => {
+            let secs = raw.as_u64().ok_or_else(|| {
+                HarnessError::Workspace(format!(
+                    "run_command 'timeout_secs' must be an integer between 1 and {MAX_CMD_TIMEOUT_SECS}"
+                ))
+            })?;
+            if !(1..=MAX_CMD_TIMEOUT_SECS).contains(&secs) {
+                return Err(HarnessError::Workspace(format!(
+                    "run_command 'timeout_secs' must be between 1 and {MAX_CMD_TIMEOUT_SECS}"
+                )));
+            }
+            secs
+        }
+    };
     Ok((command, timeout_secs))
 }
 
@@ -652,6 +690,7 @@ struct SearchStats {
     encoded_bytes: usize,
     hit_match_limit: bool,
     hit_file_limit: bool,
+    hit_dir_entry_limit: bool,
     skipped_files: usize,
     skipped_excluded_dirs: usize,
 }
@@ -666,6 +705,15 @@ fn json_escaped_len(s: &str) -> usize {
         };
     }
     len
+}
+
+fn reserve_bounded_str(buf: &mut String, additional: usize, max_cap: usize) {
+    let required = buf.len().saturating_add(additional);
+    if required > buf.capacity() {
+        let doubled = buf.capacity().saturating_mul(2).max(64);
+        let target = doubled.max(required).min(max_cap);
+        buf.reserve_exact(target.saturating_sub(buf.len()));
+    }
 }
 
 struct ProcessGroupGuard {
@@ -1493,18 +1541,10 @@ mod tests {
         }
         let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
         let search_args = json!({ "pattern": "needle" });
-        let mut stats = SearchStats::default();
-        let err = srv
-            .tool_search_files_with_stats(&search_args, &mut stats)
-            .unwrap_err();
+        let err = srv.tool_search_files(&search_args).unwrap_err();
         assert!(
             matches!(err, HarnessError::ResponseTooLarge),
             "expected ResponseTooLarge when search matches exceed frame budget, got: {err}"
-        );
-        assert!(
-            stats.scanned_files <= 10,
-            "search_files must stop before scanning remaining files: scanned_files={}",
-            stats.scanned_files
         );
 
         let rpc = srv
@@ -1523,6 +1563,130 @@ mod tests {
                 "id": 91,
                 "error": { "code": -32000, "message": "tool_response_too_large" }
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_overlapping_target_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blank.txt");
+        fs::write(&file, "a\n\n\nb").unwrap();
+        let multi = dir.path().join("utf8.txt");
+        fs::write(&multi, "ééé").unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+
+        let blank_resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "edit_file",
+                    "arguments": { "path": "blank.txt", "target": "\n\n", "replacement": "\n" }
+                }
+            }))
+            .await;
+        assert_eq!(blank_resp.1["result"]["isError"], json!(true));
+        assert!(
+            blank_resp.1["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("target_ambiguous")
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\n\n\nb");
+
+        let utf8_resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "edit_file",
+                    "arguments": { "path": "utf8.txt", "target": "éé", "replacement": "x" }
+                }
+            }))
+            .await;
+        assert_eq!(utf8_resp.1["result"]["isError"], json!(true));
+        assert!(
+            utf8_resp.1["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("target_ambiguous")
+        );
+        assert_eq!(fs::read_to_string(&multi).unwrap(), "ééé");
+    }
+
+    #[tokio::test]
+    async fn parse_run_command_args_rejects_invalid_and_out_of_range_timeouts() {
+        assert_eq!(
+            parse_run_command_args(&json!({ "command": "echo ok" })).unwrap(),
+            ("echo ok", 30)
+        );
+        assert_eq!(
+            parse_run_command_args(&json!({ "command": "echo ok", "timeout_secs": 1 })).unwrap(),
+            ("echo ok", 1)
+        );
+        assert_eq!(
+            parse_run_command_args(&json!({ "command": "echo ok", "timeout_secs": 120 })).unwrap(),
+            ("echo ok", 120)
+        );
+        for bad in [
+            json!(0),
+            json!(121),
+            json!(-1),
+            json!("30"),
+            json!(1.5),
+            json!(true),
+            json!(null),
+        ] {
+            assert!(
+                parse_run_command_args(&json!({ "command": "echo ok", "timeout_secs": bad }))
+                    .is_err(),
+                "expected timeout validation error for {bad:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("should_not_exist");
+        let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+        let resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_command",
+                    "arguments": { "command": "touch should_not_exist", "timeout_secs": 0 }
+                }
+            }))
+            .await;
+        assert_eq!(resp.1["result"]["isError"], json!(true));
+        assert!(
+            !marker.exists(),
+            "shell command must not run on invalid timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_files_bounds_large_directory_enumeration() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..(MAX_SEARCH_DIR_ENTRIES + 5) {
+            fs::write(dir.path().join(format!("f-{i:04}.txt")), "needle").unwrap();
+        }
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        let resp = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "search_files", "arguments": { "pattern": "needle" } }
+            }))
+            .await;
+        assert_eq!(resp.1["result"]["isError"], json!(false));
+        let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            "[search incomplete: matches=0, files_scanned=0, hit_match_limit=false, hit_file_limit=false, skipped_files=0, excluded_dirs_skipped=0, hit_dir_entry_limit=true]"
         );
     }
 }

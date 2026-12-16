@@ -3,7 +3,7 @@ mod allocations;
 
 use serde_json::json;
 use symbiotic_harness::protocol::{ClientFrame, MAX_NDJSON_FRAME_BYTES};
-use symbiotic_harness::{HarnessError, encode_ndjson_line};
+use symbiotic_harness::{HarnessError, WorkerMcpServer, WorkspaceJail, encode_ndjson_line};
 
 #[test]
 fn encode_ndjson_line_accepted_limit_stays_within_frame_plus_newline_bound() {
@@ -83,5 +83,47 @@ fn encode_ndjson_line_overflow_stops_before_allocating_past_bound() {
         max_single <= MAX_NDJSON_FRAME_BYTES + 1,
         "oversized frame requested allocation past limit + newline: {max_single} > {}",
         MAX_NDJSON_FRAME_BYTES + 1
+    );
+}
+
+#[test]
+fn search_files_oversized_reply_stays_within_allocation_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let line_payload = format!("needle {}\n", "x".repeat(1_950_000));
+    // 24 files (~46.8 MiB total) would grow past a 32 MiB output/join allocation without incremental capping.
+    for i in 0..24 {
+        std::fs::write(dir.path().join(format!("big-{i:02}.txt")), &line_payload).unwrap();
+    }
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 92,
+        "method": "tools/call",
+        "params": { "name": "search_files", "arguments": { "pattern": "needle" } }
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let ((status, body), total_alloc, max_single) =
+        allocations::allocated_with_max(|| rt.block_on(srv.handle_rpc(&req)));
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "error": { "code": -32000, "message": "tool_response_too_large" }
+        })
+    );
+    assert!(
+        max_single <= MAX_NDJSON_FRAME_BYTES,
+        "search_files single allocation exceeded frame limit: {max_single} > {MAX_NDJSON_FRAME_BYTES}"
+    );
+    assert!(
+        total_alloc < 80_000_000,
+        "search_files retained/allocated too many bytes instead of stopping early: total_alloc={total_alloc}"
     );
 }
