@@ -598,6 +598,7 @@ pub(crate) struct CliState {
     pool: CliPool,
     api_keys: Arc<HashMap<String, Zeroizing<String>>>,
     records: Arc<Records>,
+    io_timeout: Duration,
     shutdown_tx: watch::Sender<bool>,
     invocations: Mutex<Option<JoinSet<bool>>>,
     persist_failed: AtomicBool,
@@ -632,6 +633,7 @@ impl CliState {
             pool,
             api_keys: Arc::new(api_keys),
             records,
+            io_timeout: Duration::from_secs(gateway_cfg.io_timeout_seconds),
             shutdown_tx,
             invocations: Mutex::new(Some(JoinSet::new())),
             persist_failed: AtomicBool::new(false),
@@ -793,22 +795,68 @@ pub(crate) async fn serve_until_with_flush_hook(
     }
 }
 
+struct ActiveStreamGuard(watch::Sender<usize>);
+
+impl ActiveStreamGuard {
+    fn acquire(tx: watch::Sender<usize>) -> Self {
+        tx.send_modify(|count| *count += 1);
+        Self(tx)
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 async fn serve_connection(
     stream: UnixStream,
     state: Arc<CliState>,
     _permit: OwnedSemaphorePermit,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let io_timeout = state.io_timeout;
+    let (active_tx, mut active_rx) = watch::channel(0usize);
+    let force_close = Arc::new(tokio::sync::Notify::new());
+    let svc_force_close = force_close.clone();
     let io = TokioIo::new(stream);
-    let svc = service_fn(move |req: Request<Incoming>| handle_request(req, state.clone()));
+    let svc = service_fn(move |req: Request<Incoming>| {
+        handle_request(
+            req,
+            state.clone(),
+            active_tx.clone(),
+            svc_force_close.clone(),
+        )
+    });
     let conn =
         hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc);
     tokio::pin!(conn);
-    tokio::select! {
-        _ = &mut conn => {}
-        _ = drivers::wait_cancelled(&mut shutdown_rx) => {
-            conn.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(Duration::from_secs(1), &mut conn).await;
+    loop {
+        let is_idle = *active_rx.borrow_and_update() == 0;
+        tokio::select! {
+            biased;
+            _ = &mut conn => break,
+            _ = drivers::wait_cancelled(&mut shutdown_rx) => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut conn).await;
+                break;
+            }
+            _ = force_close.notified() => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
+                break;
+            }
+            _ = tokio::time::sleep(io_timeout), if is_idle => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
+                break;
+            }
+            changed = active_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -816,6 +864,8 @@ async fn serve_connection(
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<CliState>,
+    active_tx: watch::Sender<usize>,
+    force_close: Arc<tokio::sync::Notify>,
 ) -> std::result::Result<Response<NdjsonBody>, std::convert::Infallible> {
     if state.is_stopping() {
         return Ok(simple_json_error(
@@ -886,7 +936,9 @@ async fn handle_request(
             state.note_invocation_result(res);
         }
         let inv_state = state.clone();
+        let stream_guard = ActiveStreamGuard::acquire(active_tx);
         set.spawn(async move {
+            let _stream_guard = stream_guard;
             match run_invocation_stream(
                 incoming,
                 inv_state,
@@ -903,7 +955,12 @@ async fn handle_request(
                         code.as_str(),
                         "receipt_persist_failed" | "cooldown_persist_failed"
                     );
+                    let timed_out_io = code == "io_timeout";
                     let _ = tx.send(ServerFrame::Error { code, message }).await;
+                    drop(tx);
+                    if timed_out_io {
+                        force_close.notify_one();
+                    }
                     persist_failed
                 }
             }
@@ -1039,16 +1096,33 @@ async fn run_invocation_stream(
         ));
     }
     let mut reader = NdjsonReader::new(incoming, MAX_NDJSON_FRAME_BYTES);
-    let first_line = reader
-        .next_line()
-        .await
-        .map_err(|e| ("protocol_error".to_string(), e.to_string()))?
-        .ok_or_else(|| {
-            (
-                "protocol_error".to_string(),
-                "empty_invocation_stream".to_string(),
-            )
-        })?;
+    let first_line = tokio::select! {
+        biased;
+        _ = drivers::wait_cancelled(&mut shutdown_rx) => {
+            return Err((
+                "gateway_stopping".to_string(),
+                "gateway is shutting down".to_string(),
+            ));
+        }
+        line_res = tokio::time::timeout(state.io_timeout, reader.next_line()) => {
+            match line_res {
+                Ok(inner) => inner
+                    .map_err(|e| ("protocol_error".to_string(), e.to_string()))?
+                    .ok_or_else(|| {
+                        (
+                            "protocol_error".to_string(),
+                            "empty_invocation_stream".to_string(),
+                        )
+                    })?,
+                Err(_) => {
+                    return Err((
+                        "io_timeout".to_string(),
+                        "timed out waiting for initial invoke frame".to_string(),
+                    ));
+                }
+            }
+        }
+    };
     if *shutdown_rx.borrow() || state.is_stopping() {
         return Err((
             "gateway_stopping".to_string(),
@@ -1699,6 +1773,7 @@ mod tests {
         assert_eq!(exhausted_acct.as_deref(), Some("default/codex-1"));
     }
 
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): sibling healthy account selection when another account fails cooldown persistence.
     #[tokio::test]
     async fn cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling() {
         let dir = tempfile::tempdir().unwrap();
@@ -2392,6 +2467,7 @@ esac
         srv_task.await.unwrap().unwrap();
     }
 
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): clean shutdown drain and outbox flush barrier.
     #[tokio::test]
     async fn gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -3524,6 +3600,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         core_task.abort();
     }
 
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): durable outbox insert failure surfaces `receipt_persist_failed` and latches shutdown `StateUnavailable`.
     #[tokio::test]
     async fn gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -3639,6 +3716,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         );
     }
 
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): timeout and shutdown failure paths surface `receipt_persist_failed` when outbox write fails.
     #[tokio::test]
     async fn gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -3881,6 +3959,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         srv_task.await.unwrap().unwrap();
     }
 
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): native quota refusal surfaces `receipt_persist_failed` when outbox write fails.
     #[tokio::test]
     async fn gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -3984,6 +4063,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         );
     }
 
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): account slot stays held until durable cooldown persistence finishes.
     #[tokio::test]
     async fn gateway_cli_slot_remains_held_while_cooldown_persists() {
         let dir = tempfile::tempdir().unwrap();
@@ -4127,6 +4207,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         srv_task.await.unwrap().unwrap();
     }
 
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): per-account `cooldown_persist_failed` isolation, HTTP `503` `refused` receipt & `health_path` resilience across both listeners.
     #[tokio::test]
     async fn gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4470,6 +4551,43 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             0,
             "HTTP passthrough must send zero upstream requests on affected account"
         );
+        // Outbox record for the HTTP cooldown refusal must carry status=503, refused="cooldown_persist_failed",
+        // and usage=null so Core daily reconcile classifies it as refused rather than missing_usage.
+        let refusal_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let refusal_row: (i64, Option<String>, serde_json::Value) = loop {
+            let conn = rusqlite::Connection::open(&outbox_path).unwrap();
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT record FROM outbox WHERE json_extract(record, '$.route') = 'responses_a1' ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(raw) = found {
+                let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                break (
+                    val["status"].as_i64().unwrap(),
+                    val["refused"].as_str().map(str::to_owned),
+                    val["usage"].clone(),
+                );
+            }
+            assert!(
+                tokio::time::Instant::now() < refusal_deadline,
+                "timed out waiting for responses_a1 503 record in outbox.sqlite"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(refusal_row.0, 503);
+        assert_eq!(
+            refusal_row.1.as_deref(),
+            Some("cooldown_persist_failed"),
+            "HTTP 503 cooldown_persist_failed must record refused=\"cooldown_persist_failed\""
+        );
+        assert!(
+            refusal_row.2.is_null(),
+            "HTTP cooldown refusal must record usage=null, got: {}",
+            refusal_row.2
+        );
 
         // Independent native CLI account a2 (claude) must continue working normally even while health writes fail.
         let ok_cli_a2 = HarnessClient::invoke(
@@ -4587,6 +4705,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         );
     }
 
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): non-ASCII `x-symbiotic-machine` rejection and `local-worker` default `job_id` when absent.
     #[tokio::test]
     async fn gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent() {
         use bytes::Bytes;
@@ -4758,5 +4877,176 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             )
             .unwrap();
         assert_eq!(job_id, "local-worker");
+    }
+
+    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): stalled initial native upload times out at `io_timeout_seconds` and releases listener capacity.
+    #[tokio::test]
+    async fn gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit() {
+        use bytes::Bytes;
+        use http_body_util::StreamBody;
+        use hyper::{Request, StatusCode, body::Frame};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use symbiotic_harness::{
+            ndjson::NdjsonReader,
+            protocol::{self, MAX_NDJSON_FRAME_BYTES, ServerFrame},
+        };
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let invocations_log = dir.path().join("invocations.log");
+        let fake_agy = dir.path().join("fake-agy.sh");
+        fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\necho ran >> \"{}\"\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n",
+                invocations_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_sock = dir.path().join("harness.sock");
+        let mut acc = test_account("agy-1", DriverKind::AgyPrint);
+        acc.binary = Some(fake_agy);
+        let mut cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: cli_sock.clone(),
+                group_readable: false,
+                max_connections: 1,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![acc],
+            },
+        );
+        cfg.io_timeout_seconds = 1;
+        let gateway = Gateway::open(cfg).unwrap();
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            serve_until(
+                gateway,
+                listener,
+                async move {
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+                false,
+            )
+            .await
+        });
+
+        // 1. Open HTTP/2 stream, hold request body open without sending initial Invoke frame,
+        // and keep the client handle alive. Server must emit io_timeout within io_timeout_seconds,
+        // spawn zero CLIs, and release the max_connections=1 permit.
+        let stream1 = tokio::net::UnixStream::connect(&cli_sock).await.unwrap();
+        let (mut sender1, conn1) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream1))
+                .await
+                .unwrap();
+        let _conn1_task = tokio::spawn(async move {
+            let _ = conn1.await;
+        });
+        let (_tx1, mut rx1) = mpsc::channel::<Bytes>(4);
+        let body_stream1 = poll_fn(move |cx| match rx1.poll_recv(cx) {
+            std::task::Poll::Ready(Some(b)) => {
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(b))))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        });
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri(protocol::ROUTE)
+            .header(hyper::header::HOST, "localhost")
+            .header("content-type", "application/x-ndjson")
+            .body(StreamBody::new(body_stream1))
+            .unwrap();
+        let resp1 = sender1.send_request(req1).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+
+        let mut reader1 = NdjsonReader::new(resp1.into_body(), MAX_NDJSON_FRAME_BYTES);
+        let err_frame = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let line = reader1
+                    .next_line()
+                    .await
+                    .expect("expected NDJSON frame before stream close")
+                    .expect("expected io_timeout frame before EOF");
+                let frame: ServerFrame = serde_json::from_str(&line).unwrap();
+                if matches!(frame, ServerFrame::Error { .. }) {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("stalled initial native upload must time out within io_timeout_seconds");
+        match err_frame {
+            ServerFrame::Error { code, .. } => assert_eq!(code, "io_timeout"),
+            other => panic!("expected Error frame, got {other:?}"),
+        }
+        assert!(
+            !invocations_log.exists(),
+            "stalled initial upload must never spawn CLI"
+        );
+
+        // Even while _tx1 and sender1 remain alive, the max_connections=1 permit is free.
+        let res_after_stalled_h2 = tokio::time::timeout(
+            Duration::from_secs(4),
+            HarnessClient::invoke(
+                &cli_sock,
+                &ws,
+                Some("job-after-stalled-h2"),
+                InvokeRequest {
+                    family: "agy".into(),
+                    model: None,
+                    mode: Mode::Stateless,
+                    prompt: "ok-1".into(),
+                    system_prompt_append: None,
+                    json_schema: None,
+                    timeout_secs: Some(10),
+                    mcp_tools: vec![],
+                },
+            ),
+        )
+        .await
+        .expect("subsequent invoke must not starve behind stalled HTTP/2 upload")
+        .expect("subsequent invoke must succeed");
+        assert_eq!(res_after_stalled_h2.response, "permit-ok");
+
+        // 2. Open a raw UnixSocket without sending HTTP/2 preface bytes and hold it open.
+        // Server must close idle connection after io_timeout and release max_connections=1 permit.
+        let _idle_raw_sock = tokio::net::UnixStream::connect(&cli_sock).await.unwrap();
+        let res_after_raw_idle = tokio::time::timeout(
+            Duration::from_secs(4),
+            HarnessClient::invoke(
+                &cli_sock,
+                &ws,
+                Some("job-after-raw-idle"),
+                InvokeRequest {
+                    family: "agy".into(),
+                    model: None,
+                    mode: Mode::Stateless,
+                    prompt: "ok-2".into(),
+                    system_prompt_append: None,
+                    json_schema: None,
+                    timeout_secs: Some(10),
+                    mcp_tools: vec![],
+                },
+            ),
+        )
+        .await
+        .expect("subsequent invoke must not starve behind silent idle Unix socket")
+        .expect("subsequent invoke after idle socket timeout must succeed");
+        assert_eq!(res_after_raw_idle.response, "permit-ok");
+
+        let _ = stop_tx.send(true);
+        srv_task.await.unwrap().unwrap();
     }
 }
