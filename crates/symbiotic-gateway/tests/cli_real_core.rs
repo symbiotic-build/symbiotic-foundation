@@ -66,7 +66,7 @@ async fn spawn_real_core(core_state: &std::path::Path) -> tokio::task::JoinHandl
     core_task
 }
 
-/// Verifies `GW-ACC-2` (docs/architecture/boundary.md): Core weekly quota exhaustion refusal, `allow_over_limit` decision reopening, and clean daily `reconcile`.
+/// Verifies [`GW-ACC-2A`](../../../docs/architecture/boundary.md#req-gw-acc-2a): Core weekly quota exhaustion refusal, `allow_over_limit` decision reopening, and clean daily `reconcile`.
 #[tokio::test]
 async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
     let dir = tempfile::tempdir().unwrap();
@@ -501,7 +501,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
     core_task.abort();
 }
 
-/// Verifies `GW-ACC-3` (docs/architecture/boundary.md): outbox-first lookup plus paginated Core `events.since` deduplication by `request_id`.
+/// Verifies [`GW-ACC-3A`](../../../docs/architecture/boundary.md#req-gw-acc-3a): outbox-first lookup plus paginated Core `events.since` deduplication by `request_id`.
 #[tokio::test]
 async fn gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events() {
     use std::collections::{BTreeSet, HashMap};
@@ -676,7 +676,7 @@ async fn gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_event
     core_task.abort();
 }
 
-/// Verifies `GW-ACC-2` (docs/architecture/boundary.md): completed native turns without provider usage record `usage: null` and fail Core `reconcile` in `requests.without_usage`.
+/// Verifies [`GW-ACC-2B`](../../../docs/architecture/boundary.md#req-gw-acc-2b): completed native turns without provider usage record `usage: null` and fail Core `reconcile` in `requests.without_usage`.
 #[tokio::test]
 async fn gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage() {
     let dir = tempfile::tempdir().unwrap();
@@ -865,7 +865,7 @@ done
     core_task.abort();
 }
 
-/// Verifies `GW-ACC-3` (docs/architecture/boundary.md): exact `request_id` recovery stops on a
+/// Verifies [`GW-ACC-3B`](../../../docs/architecture/boundary.md#req-gw-acc-3b): exact `request_id` recovery stops on a
 /// pending `outbox.sqlite` match without calling Core, locates delivered attempts on a later
 /// `events.since` page, and reaches an empty page when absent from both stores.
 #[tokio::test]
@@ -1041,36 +1041,44 @@ async fn gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_
     core_task.abort();
 }
 
-/// Verifies `GW-ACC-3` (docs/architecture/boundary.md): documented Procedures A and B scripts retain the initial pending count across later-page Core failures (exit `2` `INCOMPLETE:`), deduplicate complete scans, and report exact `not_found` (exit `1`).
+/// Verifies [`GW-ACC-3C`](../../../docs/architecture/boundary.md#req-gw-acc-3c): documented Procedures A and B scripts retain the initial pending count across later-page Core failures (exit `2` `INCOMPLETE:`), deduplicate complete scans, handle empty `job_id` (`RUN_ID=""`) while rejecting unset `RUN_ID`, and report exact `not_found` (exit `1`).
 #[test]
 fn gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure() {
     use std::os::unix::fs::PermissionsExt;
 
-    let readme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
-    let readme = std::fs::read_to_string(&readme_path).unwrap();
-    let sec_start = readme
-        .find("#### Receipt Lookup and Reconciliation")
-        .expect("Receipt Lookup and Reconciliation section must exist in README.md");
-    let sec_end = readme[sec_start..]
-        .find("- **No matches in either store:**")
-        .expect("No matches bullet must close Procedure A/B script section");
-    let sec = &readme[sec_start..sec_start + sec_end];
-
-    let mut scripts = Vec::new();
-    let mut cursor = sec;
-    while let Some(open) = cursor.find("```sh\n") {
-        let after_open = &cursor[open + 6..];
+    fn extract_marked_sh_script(readme: &str, marker_id: &str) -> String {
+        let start_tag = format!("<!-- recovery-script:{marker_id} -->");
+        let end_tag = format!("<!-- /recovery-script:{marker_id} -->");
+        let start = readme
+            .find(&start_tag)
+            .unwrap_or_else(|| panic!("missing start marker {start_tag} in README.md"));
+        let rest = &readme[start + start_tag.len()..];
+        let end = rest
+            .find(&end_tag)
+            .unwrap_or_else(|| panic!("missing end marker {end_tag} in README.md"));
+        let block = &rest[..end];
+        let open = block
+            .find("```sh\n")
+            .unwrap_or_else(|| panic!("missing ```sh fence inside {marker_id}"));
+        let after_open = &block[open + 6..];
         let close = after_open
             .find("\n```")
-            .expect("recovery script fence must close");
-        scripts.push(after_open[..close].to_string());
-        cursor = &after_open[close + 4..];
+            .unwrap_or_else(|| panic!("unclosed ```sh fence inside {marker_id}"));
+        assert!(
+            !after_open[close + 4..].contains("```sh\n"),
+            "expected exactly one ```sh block inside {marker_id}"
+        );
+        after_open[..close].to_string()
     }
-    assert_eq!(
-        scripts.len(),
-        4,
-        "expected exactly 4 recovery scripts (A1, A2, B1, B2) in README.md"
-    );
+
+    let readme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
+    let readme = std::fs::read_to_string(&readme_path).unwrap();
+    let scripts = [
+        extract_marked_sh_script(&readme, "procedure-a-step-1"),
+        extract_marked_sh_script(&readme, "procedure-a-step-2"),
+        extract_marked_sh_script(&readme, "procedure-b-step-1"),
+        extract_marked_sh_script(&readme, "procedure-b-step-2"),
+    ];
 
     let dir = tempfile::tempdir().unwrap();
     let gw_state = dir.path().join("gw-state");
@@ -1096,11 +1104,12 @@ if after == 0:
         "events": [
             {"seq": 1, "kind": "model.request", "payload": {"request_id": "cli-111", "job_id": "run-1", "account": "default/codex-1", "status": 200}},
             {"seq": 2, "kind": "model.request", "payload": {"request_id": "cli-222", "job_id": "run-1", "account": "default/codex-1", "status": 504}},
+            {"seq": 3, "kind": "model.request", "payload": {"request_id": "-retry", "job_id": "", "account": "default/codex-1", "status": 502}},
         ],
-        "last_seq": 2,
+        "last_seq": 3,
     }))
 else:
-    print(json.dumps({"events": [], "last_seq": 2}))
+    print(json.dumps({"events": [], "last_seq": 3}))
 "#,
     )
     .unwrap();
@@ -1128,6 +1137,15 @@ else:
             2i64,
             "cli-333",
             serde_json::json!({"request_id": "cli-333", "job_id": "run-1", "account": "default/codex-1", "status": 402, "refused": "quota_exhausted"}).to_string(),
+        ),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO outbox (seq, request_id, record) VALUES (?1, ?2, ?3)",
+        (
+            3i64,
+            "-retry.2",
+            serde_json::json!({"request_id": "-retry.2", "job_id": "", "account": "default/codex-1", "status": 502}).to_string(),
         ),
     )
     .unwrap();
@@ -1226,4 +1244,69 @@ else:
     let out_b2_p2 = run_script(&scripts[3], "cli-999", "fail_page2");
     assert_eq!(out_b2_p2.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out_b2_p2.stderr).contains("INCOMPLETE:"));
+
+    // Procedure A must also accept an empty RUN_ID="" (for leading-hyphen caller IDs) and reject unset RUN_ID.
+    let empty_snap = dir.path().join("snap-empty.json");
+    let out_empty_a1 = std::process::Command::new("sh")
+        .args(["-c", &scripts[0]])
+        .env("PATH", &path_env)
+        .env("RUN_ID", "")
+        .env("GATEWAY_STATE_DIR", &gw_state)
+        .env("OUTBOX_SNAPSHOT", &empty_snap)
+        .output()
+        .unwrap();
+    assert!(
+        out_empty_a1.status.success(),
+        "A1 empty RUN_ID failed: {}",
+        String::from_utf8_lossy(&out_empty_a1.stderr)
+    );
+    let out_empty_a2 = std::process::Command::new("sh")
+        .args(["-c", &scripts[1]])
+        .env("PATH", &path_env)
+        .env("RUN_ID", "")
+        .env("CORE_STATE_DIR", &core_state)
+        .env("OUTBOX_SNAPSHOT", &empty_snap)
+        .env("FAKE_CORE_MODE", "ok")
+        .output()
+        .unwrap();
+    assert!(
+        out_empty_a2.status.success(),
+        "A2 empty RUN_ID failed: {}",
+        String::from_utf8_lossy(&out_empty_a2.stderr)
+    );
+    let empty_stdout = String::from_utf8_lossy(&out_empty_a2.stdout);
+    let empty_rows: Vec<(String, String, i64)> = empty_stdout
+        .lines()
+        .map(|line| {
+            let (req_id, json_str) = line
+                .split_once(' ')
+                .unwrap_or_else(|| panic!("expected '<request_id> <json>' line, got: {line}"));
+            let row: Value = serde_json::from_str(json_str).unwrap();
+            (
+                req_id.to_string(),
+                row["source"].as_str().unwrap_or_default().to_string(),
+                row["record"]["status"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        empty_rows,
+        vec![
+            ("-retry".to_string(), "core".to_string(), 502),
+            ("-retry.2".to_string(), "pending:seq=3".to_string(), 502),
+        ]
+    );
+
+    for unset_script in [&scripts[0], &scripts[1]] {
+        let out_unset = std::process::Command::new("sh")
+            .args(["-c", unset_script])
+            .env("PATH", &path_env)
+            .env_remove("RUN_ID")
+            .env("GATEWAY_STATE_DIR", &gw_state)
+            .env("CORE_STATE_DIR", &core_state)
+            .env("OUTBOX_SNAPSHOT", &empty_snap)
+            .output()
+            .unwrap();
+        assert!(!out_unset.status.success(), "unset RUN_ID must fail guard");
+    }
 }
