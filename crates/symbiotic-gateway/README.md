@@ -963,8 +963,13 @@ workers at `/run/spaceport/harness/harness.sock` (`spaceport-agent`
       `agy-print` failing to write its temporary schema file), the cooldown write
       failure latches admission halted for that account until gateway restart:
       **unconditionally** repair both `outbox.sqlite` and `queue.sqlite`
-      storage and **restart the gateway** before retrying the affected account.
-      Separately, for provider reconciliation only, inspect the accompanying
+      storage, keep the affected account out of service through its intended
+      cooldown deadline (`cooldown_until` in `health_path` output when published
+      by a shared passthrough route, or `failure_time + cooldown_secs`; keep it
+      out of service if the deadline cannot be established, because restarting
+      clears the in-memory `CooldownGuard` deadline), and **restart the
+      gateway** once ready to re-enable it. Separately, for provider
+      reconciliation only, inspect the accompanying
       diagnostic: if it does not confirm a local pre-launch failure before child
       spawn, reconcile (`outbox.sqlite` / Core `events.since` by `REQUEST_ID` or
       `RUN_ID`, plus workspace and provider logs/billing).
@@ -986,8 +991,12 @@ workers at `/run/spaceport/harness/harness.sock` (`spaceport-agent`
       `{"error":{"code":"cooldown_persist_failed"}}` without contacting upstream,
       and `health_path` marks only that affected route with
       `"admission_error": "cooldown_persist_failed"`, while independent accounts
-      keep running); repair `state_dir/queue.sqlite` storage and restart gateway
-      before retrying that account.
+      keep running); keep the affected account out of service through its
+      intended cooldown deadline (`cooldown_until` in `health_path` output or
+      `failure_time + cooldown_secs`; keep out of service if unknown, as
+      restarting clears in-memory cooldown state if `queue.sqlite` holds no
+      active deadline), repair `state_dir/queue.sqlite` storage, and restart
+      gateway before re-enabling that account.
     - **Failed-invocation cooldown write failure (all other
       `cooldown_persist_failed` messages):** the `RequestRecord` committed to
       `outbox.sqlite` with `request_id` reported in the error message, and
@@ -996,13 +1005,18 @@ workers at `/run/spaceport/harness/harness.sock` (`spaceport-agent`
       `agy-print` failing to write its temporary schema file); subsequent
       admission for that affected account across native CLI and shared HTTP
       passthrough routes is halted (with `"admission_error":
-      "cooldown_persist_failed"` published on `health_path` when a configured
-      passthrough route shares that account, while independent accounts and
-      active listeners remain up). Unconditionally repair
-      `state_dir/queue.sqlite` storage and **restart gateway** to clear the
-      account halt; inspect the accompanying driver diagnostic to decide
-      whether workspace/provider reconciliation for `request_id` is also needed
-      before retrying.
+      "cooldown_persist_failed"` and `cooldown_until` published on
+      `health_path` when a configured passthrough route shares that account,
+      while independent accounts and active listeners remain up). Unconditionally
+      repair `state_dir/queue.sqlite` storage, keep the affected account out of
+      service (e.g. disabled or unrouted) through the `cooldown_until` deadline
+      in `health_path` output or calculated from `failure_time + cooldown_secs`
+      (keep it out of service if you cannot establish that deadline, because
+      **restarting gateway** clears in-memory admission state and can otherwise
+      reopen the account early if `queue.sqlite` holds no active deadline), and
+      inspect the accompanying driver diagnostic to decide whether
+      workspace/provider reconciliation for `request_id` is also needed before
+      re-enabling.
   - `account_unavailable`: temporary busy or cooldown refusal; retry with backoff.
   - `family_not_configured`, `unsupported_mode`, `unsupported_json_schema`,
     `invalid_input`: permanent for the current config/request; fix gateway config
@@ -1107,12 +1121,13 @@ workers at `/run/spaceport/harness/harness.sock` (`spaceport-agent`
     `{"type":"error","code":"invocation_timed_out",...}` NDJSON frame on the
     stream while writing `status: 504` on the `RequestRecord`.)
 - **Verification matrix (executable `cargo test` selectors, linked to full deciding assertions):**
-  - Wire codec, validation (incl. `null` schema refusal and `InvokeRequest::json_schema` per-driver missing-output and non-validation contract), pre-socket non-UTF-8 path & oversized-file admission, & `SIGINT` shell-group cleanup checks (`cargo test --locked -p symbiotic-harness`, also paired with `-p symbiotic-model`):
-    [`protocol::tests::client_and_server_frames_match_wire_json_contract`](../symbiotic-harness/src/protocol.rs#L289-L442),
-    [`protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`](../symbiotic-harness/src/protocol.rs#L444-L480),
+  - Wire codec (incl. deferred trailing-`\r` split-CRLF accounting at the `16 MiB` limit and `ClientFrame::McpResponse` HTTP `200`/`202`/`429` overload contract), validation (incl. `null` schema refusal and `InvokeRequest::json_schema` per-driver missing-output and non-validation contract), pre-socket non-UTF-8 path & oversized-file admission (plus `#[cfg(target_os = "linux")]` real non-UTF-8 `--socket` + `--workspace` `read_file` round-trip verified on Linux CI), & `SIGINT` shell-group cleanup checks (`cargo test --locked -p symbiotic-harness`, also paired with `-p symbiotic-model`):
+    [`ndjson::tests::accepts_exact_limit_line_with_intact_and_split_crlf`](../symbiotic-harness/src/ndjson.rs#L194-L228),
+    [`protocol::tests::client_and_server_frames_match_wire_json_contract`](../symbiotic-harness/src/protocol.rs#L293-L446),
+    [`protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`](../symbiotic-harness/src/protocol.rs#L448-L484),
     [`harness_binary_rejects_oversized_files_and_null_schema_before_socket_connect`](../symbiotic-harness/tests/cli_admission.rs#L4-L99),
     [`harness_binary_sigint_kills_running_shell_process_group_before_exit`](../symbiotic-harness/tests/cli_admission.rs#L101-L289),
-    [`harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non_utf8_text_flags`](../symbiotic-harness/tests/cli_admission.rs#L291-L389).
+    [`harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non_utf8_text_flags`](../symbiotic-harness/tests/cli_admission.rs#L291-L539).
   - Worker confinement, checked UTF-8 workspace discovery (`non_utf8_filename` / `skipped_non_utf8_paths`), metadata fast-skip on oversized regular files plus bounded streaming `MAX_FILE_READ_BYTES + 1` reads for concurrently growing files (`read_file` / `edit_file` / `search_files`), strict `read_file` line & directory `path` bounds, `list_dir` JSON array filename encoding, bounded `serde_json` `search_files` encoding (eliminating newline/colon delimiter collisions & unterminated `\r` stripping) & overlapping multiline search, serialized atomic file replacement (`not_a_file` refusal on non-regular targets including named pipes), overlapping-edit rejection, 16 MiB bounded encoder & incremental `search_files` / `list_dir` frame/dir bounds, exact-200/201 search caps, strict shell timeout & queue-wait bounds & seeded scrubbing / FIFO group kill (`cargo test --locked -p symbiotic-harness` and `--test encoder_bounds`; plus Linux-only `#[cfg(target_os = "linux")]` non-UTF-8 test on Linux CI):
     [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1535-L1558),
     [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1560-L1668),
@@ -1141,29 +1156,29 @@ workers at `/run/spaceport/harness/harness.sock` (`spaceport-agent`
     [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1846-L1869)
     (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1871-L1957)),
     [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2390-L2438).
-  - Gateway config, `health_path` route requirement, `x-symbiotic-machine` / `x-symbiotic-run` header validation (plus schema-free `agy-print` plain-text `status: "success"` completion), silent-socket & stalled initial upload `io_timeout`, shared-account policy, Claude `--json-schema` launch-boundary delivery, `>64 KiB` `invalid_input` refusal, Claude missing/raw-`null`/fenced-`null` completion returning `structured_output: None`, & `agy-print` schema-present raw-`null`/fenced-`null` returning `driver_failed` / `status: 502` (stand-in socket fixture verified, live CLIs unverified; `codex-exec` missing-output completion in [`codex.rs`](src/cli/drivers/codex.rs#L244-L258) -> `status: "success"`, `structured_output: None` and schema non-validation of fallback JSON in [`try_extract_structured_output`](src/cli/drivers/mod.rs#L214-L233) verified by code inspection), single-encode reuse, and quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
+  - Gateway config, `health_path` route requirement, `x-symbiotic-machine` / `x-symbiotic-run` header validation (plus schema-free `agy-print` plain-text `status: "success"` completion), silent-socket & stalled initial upload `io_timeout`, shared-account policy, Claude `--json-schema` launch-boundary delivery, `>64 KiB` `invalid_input` refusal, Claude missing/raw-`null`/fenced-`null` completion returning `structured_output: None`, `agy-print` schema-present fenced `{"ok":true}` fallback extraction (`status: "success"`, `structured_output: Some({"ok": true})`), & `agy-print` schema-present raw-`null`/fenced-`null` returning `driver_failed` (stand-in socket fixture verified, live CLIs unverified; stored `502` receipt status on `driver_failed` in [`cli/mod.rs`](src/cli/mod.rs#L1399-L1410) & [`cli/mod.rs`](src/cli/mod.rs#L1514-L1537), `codex-exec` missing-output completion in [`codex.rs`](src/cli/drivers/codex.rs#L244-L258) -> `status: "success"`, `structured_output: None`, and schema non-validation of fallback JSON in [`try_extract_structured_output`](src/cli/drivers/mod.rs#L214-L233) verified by code inspection), single-encode reuse, and quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
     [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1635-L1653),
     [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1655-L1701),
     [`cli::tests::cli_config_rejects_passthrough_health_path_without_routes`](src/cli/mod.rs#L1703-L1726),
     [`cli::tests::cli_config_validates_shared_account_policies_with_passthrough`](src/cli/mod.rs#L2061-L2121),
     [`cli::tests::cli_pool_classifies_unsupported_requests_and_accounts`](src/cli/mod.rs#L1728-L1775),
-    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](src/cli/mod.rs#L4847-L5044),
-    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](src/cli/mod.rs#L5046-L5215),
-    [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](src/cli/mod.rs#L3902-L4099)
+    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](src/cli/mod.rs#L4873-L5070),
+    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](src/cli/mod.rs#L5072-L5241),
+    [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](src/cli/mod.rs#L3902-L4125)
     (covering launch-boundary behavior of single pre-encoding & reuse in [`CliPool::acquire`](src/cli/mod.rs#L354-L576) and [`drivers::claude::build_command`](src/cli/drivers/claude.rs#L18-L80)),
     [`gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_args`](tests/cli_quota.rs#L5-L101).
   - Full-duplex MCP bridge, 2 MiB escape-heavy wire write, single-encode oversized request/reply HTTP 200 JSON-RPC fallback, sticky SQLite receipt-failure & per-account shared cooldown-persistence hardening (slot held across write, `AccountAdmission`/`ModelRateState` per-account failure scoping checked before quota/credential gates to halt affected native CLI & shared HTTP passthrough with HTTP `503` `cooldown_persist_failed`, zero upstream requests, and outbox `RequestRecord` `refused: "cooldown_persist_failed"` + `usage: null` while leaving independent accounts operational and keeping listeners running when running health-snapshot writes fail until storage recovers and publishing `stopping` on shutdown, sibling selection, completion/quota-refusal/failure/timeout & shutdown propagation) & restart-unique outbox records (`cargo test --locked -p symbiotic-gateway cli::`):
     [`cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`](src/cli/mod.rs#L1885-L2059),
     [`cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`](src/cli/mod.rs#L2123-L2240),
     [`cli::tests::full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit`](src/cli/mod.rs#L2242-L2380),
-    [`cli::tests::full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blocking_stream`](src/cli/mod.rs#L5217-L5376),
+    [`cli::tests::full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blocking_stream`](src/cli/mod.rs#L5243-L5402),
     [`cli::mcp_relay::tests::mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream`](src/cli/mcp_relay.rs#L419-L489),
     [`cli::mcp_relay::tests::mcp_relay_rejects_17th_request_before_reading_body_and_applies_to_notifications`](src/cli/mcp_relay.rs#L491-L621),
     [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](src/cli/mod.rs#L3660-L3774),
     [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](src/cli/mod.rs#L3776-L3900),
-    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](src/cli/mod.rs#L4101-L4203),
-    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](src/cli/mod.rs#L4205-L4347),
-    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](src/cli/mod.rs#L4349-L4845),
+    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](src/cli/mod.rs#L4127-L4229),
+    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](src/cli/mod.rs#L4231-L4373),
+    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](src/cli/mod.rs#L4375-L4871),
     [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](src/cli/mod.rs#L1832-L1883).
   - Saturation, deterministic sibling cooldown persistence, single-lookup acquisition, ungated startup-lookup skip, SQLite-confirmed gate persistence & identical-gate retry/dedup, HTTP open-gate fast path & initial lookup wait, post-acquire TOCTOU recheck, direct native-Core quota allowance (and pool-refusal `default_model` resolution) / missing-usage `reconcile` + indirect shared-gate `Records` passthrough fixtures (`window_reset` / `below_limit`, while native CLI boundary checks for those two reopenings remain unverified and Core reconciliation after legitimate reopening is tracked in `#229`), and Rust storage-interface + documented recovery-script `job_id` / exact `request_id` fixtures over `outbox.sqlite` and Core `events.since` (`cargo test --locked -p symbiotic-gateway cli::`, `request_record_tests`, `request_records_cli_empty_usage_maps_to_none`, and `--test cli_real_core`):
     [`cli::tests::codex_cli_account_honors_quota_gate_refusal`](src/cli/mod.rs#L1777-L1830),

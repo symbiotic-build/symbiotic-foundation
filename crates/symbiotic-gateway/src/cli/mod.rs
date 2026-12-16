@@ -3899,7 +3899,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         );
     }
 
-    /// Verifies [`GW-ACC-8`](../../../../docs/architecture/boundary.md#req-gw-acc-8): Claude `--json-schema` launch delivery, `>64 KiB` `invalid_input` refusal, Claude missing/raw-`null`/fenced-`null` completion (`structured_output: None`), and `agy-print` schema-present raw-`null`/fenced-`null` `driver_failed` refusal.
+    /// Verifies [`GW-ACC-8`](../../../../docs/architecture/boundary.md#req-gw-acc-8): Claude `--json-schema` launch delivery, `>64 KiB` `invalid_input` refusal, Claude missing/raw-`null`/fenced-`null` completion (`structured_output: None`), `agy-print` fenced `{"ok":true}` fallback extraction, and `agy-print` schema-present raw-`null`/fenced-`null` `driver_failed` refusal.
     #[tokio::test]
     async fn gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -3938,6 +3938,9 @@ case "$*" in
     ;;
   *fenced-null*)
     printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"```json\nnull\n```","usage":{"input_tokens":3,"output_tokens":2}}}'
+    ;;
+  *fenced-ok*)
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"```json\n{\"ok\":true}\n```","usage":{"input_tokens":3,"output_tokens":2}}}'
     ;;
   *)
     printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":3,"output_tokens":2}}}'
@@ -4093,6 +4096,29 @@ esac
                 "expected driver_failed for agy-print {label}, got: {agy_err}"
             );
         }
+
+        let agy_ok = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-agy-fenced-ok"),
+            InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "fenced-ok".into(),
+                system_prompt_append: None,
+                json_schema: Some(schema),
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(agy_ok.status, "success");
+        assert_eq!(
+            agy_ok.structured_output,
+            Some(serde_json::json!({"ok": true}))
+        );
 
         let _ = stop_tx.send(());
         srv_task.await.unwrap().unwrap();

@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 /// Synchronous line splitter enforcing a per-line byte bound rather than a per-chunk bound.
 pub struct NdjsonDecoder {
     pending: Vec<u8>,
+    pending_cr: bool,
     ready: VecDeque<String>,
     max_line_bytes: usize,
 }
@@ -17,13 +18,31 @@ impl NdjsonDecoder {
     pub fn new(max_line_bytes: usize) -> Self {
         Self {
             pending: Vec::with_capacity(4096),
+            pending_cr: false,
             ready: VecDeque::new(),
             max_line_bytes,
         }
     }
 
     /// Feed raw bytes and extract complete non-blank lines while checking per-line bounds.
-    pub fn feed_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+    pub fn feed_chunk(&mut self, mut chunk: &[u8]) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.pending_cr {
+            self.pending_cr = false;
+            if chunk[0] == b'\n' {
+                let line_bytes = std::mem::take(&mut self.pending);
+                push_non_empty(&mut self.ready, line_bytes)?;
+                chunk = &chunk[1..];
+            } else {
+                if self.pending.len() >= self.max_line_bytes {
+                    return Err(HarnessError::Protocol("ndjson_line_too_large".into()));
+                }
+                self.pending.push(b'\r');
+            }
+        }
+
         for piece in chunk.split_inclusive(|&b| b == b'\n') {
             let ends_with_nl = piece.ends_with(b"\n");
             let mut seg = if ends_with_nl {
@@ -31,26 +50,32 @@ impl NdjsonDecoder {
             } else {
                 piece
             };
-            if ends_with_nl && seg.ends_with(b"\r") {
-                seg = &seg[..seg.len() - 1];
-            }
-            if !self.pending.is_empty() || !ends_with_nl {
-                if ends_with_nl && self.pending.last() == Some(&b'\r') && seg.is_empty() {
-                    self.pending.pop();
+            if ends_with_nl {
+                if seg.ends_with(b"\r") {
+                    seg = &seg[..seg.len() - 1];
+                }
+                if !self.pending.is_empty() {
+                    if self.pending.len().saturating_add(seg.len()) > self.max_line_bytes {
+                        return Err(HarnessError::Protocol("ndjson_line_too_large".into()));
+                    }
+                    self.pending.extend_from_slice(seg);
+                    let line_bytes = std::mem::take(&mut self.pending);
+                    push_non_empty(&mut self.ready, line_bytes)?;
+                } else {
+                    if seg.len() > self.max_line_bytes {
+                        return Err(HarnessError::Protocol("ndjson_line_too_large".into()));
+                    }
+                    push_non_empty(&mut self.ready, seg.to_vec())?;
+                }
+            } else {
+                if seg.ends_with(b"\r") {
+                    seg = &seg[..seg.len() - 1];
+                    self.pending_cr = true;
                 }
                 if self.pending.len().saturating_add(seg.len()) > self.max_line_bytes {
                     return Err(HarnessError::Protocol("ndjson_line_too_large".into()));
                 }
                 self.pending.extend_from_slice(seg);
-                if ends_with_nl {
-                    let line_bytes = std::mem::take(&mut self.pending);
-                    push_non_empty(&mut self.ready, line_bytes)?;
-                }
-            } else {
-                if seg.len() > self.max_line_bytes {
-                    return Err(HarnessError::Protocol("ndjson_line_too_large".into()));
-                }
-                push_non_empty(&mut self.ready, seg.to_vec())?;
             }
         }
         Ok(())
@@ -61,10 +86,19 @@ impl NdjsonDecoder {
         if let Some(line) = self.ready.pop_front() {
             return Ok(Some(line));
         }
-        if eof && !self.pending.is_empty() {
-            let tail = std::mem::take(&mut self.pending);
-            push_non_empty(&mut self.ready, tail)?;
-            return Ok(self.ready.pop_front());
+        if eof {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if self.pending.len() >= self.max_line_bytes {
+                    return Err(HarnessError::Protocol("ndjson_line_too_large".into()));
+                }
+                self.pending.push(b'\r');
+            }
+            if !self.pending.is_empty() {
+                let tail = std::mem::take(&mut self.pending);
+                push_non_empty(&mut self.ready, tail)?;
+                return Ok(self.ready.pop_front());
+            }
         }
         Ok(None)
     }
@@ -155,5 +189,41 @@ mod tests {
 
         let too_long = format!("{}\n", "z".repeat(65));
         assert!(parse_chunks_with_limit(&[too_long.as_bytes()], 64).is_err());
+    }
+
+    #[test]
+    fn accepts_exact_limit_line_with_intact_and_split_crlf() {
+        let payload = "a".repeat(64);
+        let intact = format!("{payload}\r\n");
+        assert_eq!(
+            parse_chunks_with_limit(&[intact.as_bytes()], 64).unwrap(),
+            vec![payload.clone()]
+        );
+
+        // Split CRLF right at the 64-byte payload boundary: chunk 1 ends in '\r', chunk 2 starts with '\n'.
+        let chunk1 = format!("{payload}\r");
+        assert_eq!(
+            parse_chunks_with_limit(&[chunk1.as_bytes(), b"\n"], 64).unwrap(),
+            vec![payload.clone()]
+        );
+        assert_eq!(
+            parse_chunks_with_limit(&[chunk1.as_bytes(), b"", b"\n"], 64).unwrap(),
+            vec![payload.clone()]
+        );
+        assert_eq!(
+            parse_chunks_with_limit(&[payload.as_bytes(), b"\r", b"\n"], 64).unwrap(),
+            vec![payload.clone()]
+        );
+
+        // Exact-limit payload followed by '\r' that is NOT part of CRLF exceeds 64 bytes.
+        assert!(parse_chunks_with_limit(&[chunk1.as_bytes()], 64).is_err());
+        assert!(parse_chunks_with_limit(&[chunk1.as_bytes(), b"x\n"], 64).is_err());
+
+        // 63-byte payload + literal trailing '\r' at EOF fits in 64 bytes.
+        let short_with_cr = format!("{}\r", "b".repeat(63));
+        assert_eq!(
+            parse_chunks_with_limit(&[short_with_cr.as_bytes()], 64).unwrap(),
+            vec![short_with_cr]
+        );
     }
 }
