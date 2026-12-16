@@ -208,15 +208,19 @@ commit records are not alternative canonical accounting stores.
   (`symbiotic-credential-process`) follow the pre-dispatch reservation and
   authenticated same-attempt recovery rules below.
 - **Direct gateway accounting plane (manual reconciliation on uncertain outcomes):**
-  Direct gateway transports — legacy HTTP passthrough (tracked in
+  Direct gateway transports — legacy HTTP passthrough (pre-existing retry/disconnect
+  behavior where configured retry policies may resend input under a new
+  numbered attempt ID `.<n>`, tracked in
   [`#187`](https://github.com/symbiotic-build/symbiotic-foundation/issues/187)) and
   native CLI/MCP sessions (`symbiotic-gateway` `cli`, PR `#232`) — operate outside the
   queued reservation engine under the 2026-12-16 operator spend-scope decision
   ([`e3f6fff`](https://github.com/symbiotic-build/symbiotic-foundation/commit/e3f6fff)):
   they enforce `AccountAdmission` capacity and cooldowns, Core quota-window gating
   (Codex), and durable post-attempt `outbox.sqlite` -> `symbiotic-core-service`
-  (`RequestRecord`) accounting, with no automatic same-attempt replay after uncertain
-  timeouts, disconnects, or interruptions. Reconcile uncertain gateway outcomes using the
+  (`RequestRecord`) accounting. Native CLI/MCP never performs automatic
+  same-attempt replay after uncertain timeouts, disconnects, or interruptions
+  (reconcile uncertain native outcomes manually using the rules below; HTTP
+  passthrough retains its legacy retry exception under `#187`). Reconcile uncertain gateway outcomes using the
   rules below ([Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation)):
   - **By `job_id` (all attempts of an operation or retried HTTP request):**
     1. **Target the affected gateway instance's configured `state_dir/outbox.sqlite` and matching Core state directory first:** capture, print, and retain one full pending snapshot (`seq`, `request_id`, complete `record` JSON) before contacting Core so local receipts remain visible and reusable even when Core is slow or unreachable.
@@ -251,7 +255,10 @@ commit records are not alternative canonical accounting stores.
     [Request records and the quota gate](../../crates/symbiotic-gateway/README.md#request-records-and-the-quota-gate)
     and [Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation);
     requests without a caller `x-symbiotic-request-id` receive a generated
-    `local-<uuid>` attempt ID, and retries append `.<n>`. Match `job_id`
+    `local-<uuid>` attempt ID (logged in Gateway's `info`-level `"request
+    completed"` tracing event inside the `model_request` span as `request_id`;
+    callers needing a guaranteed pre-dispatch key must pass and retain
+    `x-symbiotic-request-id`), and retries append `.<n>`. Match `job_id`
     (the base ID trimmed before its final `-`, full caller ID when hyphenless,
     or `""` for leading-hyphen caller IDs such as `-retry`) across all attempts
     (**Procedure A**), or individual attempt `request_id` (caller
@@ -259,7 +266,15 @@ commit records are not alternative canonical accounting stores.
     for retries `>= 2`) (**Procedure B**). Example: attempt 1
     `local-550e8400-e29b-41d4-a716-446655440000`, retry 2
     `local-550e8400-e29b-41d4-a716-446655440000.2`, shared `job_id`
-    `local-550e8400-e29b-41d4-a716`.
+    `local-550e8400-e29b-41d4-a716`. Because a caller-supplied `.<n>` ID (e.g.
+    `ticket.2` or `-retry.2`) collides syntactically with retry numbering
+    (tracked in [`#234`](https://github.com/symbiotic-build/symbiotic-foundation/issues/234))
+    and can cause **Procedure A** to group distinct operations or **Procedure B**
+    to match an earlier retry after Core rejects a colliding row with
+    `request_id_conflict`, corroborate recovered records carrying `.<n>` or
+    `job_id == ""` against caller logs and provider activity/billing records
+    (account, model, timestamp, status, usage/cost), and keep attribution
+    **uncertain** when those records cannot distinguish the attempts.
   - HTTP passthrough (forwarder socket): see
     [Forwarder socket](../../crates/symbiotic-gateway/README.md#forwarder-socket)
     and [Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation);
@@ -316,23 +331,25 @@ commit records are not alternative canonical accounting stores.
     surfacing `receipt_persist_failed` and latching shutdown `StateUnavailable`
     if persistence fails — verified by
     [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4022-L4124).
-  - <a id="req-gw-acc-2a"></a>`GW-ACC-2A` (**Active** · *Native CLI + real Core integration test* · [Evidence](#test-gw-acc-2a)): **Codex weekly quota refusal, `default_model` resolution, `allow_over_limit`, & clean `reconcile`:**
+  - <a id="req-gw-acc-2a"></a>`GW-ACC-2A` (**Active** · *Native CLI + real Core integration test* · [Evidence](#test-gw-acc-2a)): **Codex weekly quota refusal, `default_model`/family fallback resolution, `allow_over_limit`, & clean `reconcile`:**
     Codex native accounts check Core weekly quota gating; on refusal,
     `POST /agent/streams/harness` (already open with HTTP `200`
     `application/x-ndjson`) emits `ServerFrame::Error { code: "quota_exhausted" }`
     while persisting `status: 402` (`refused: "quota_exhausted"`) with `model`
     resolved as `(1) invoke.model`, `(2) attributed exhausted account's default_model`
     (preserved across heterogeneous exhausted pools in [`cli/mod.rs`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1181-L1185)),
-    `(3) "codex"`, and reopens on Core `allow_over_limit` with registered `job.create`
-    + captured usage passing daily `reconcile` (`passed: true`) — verified by
-    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L502).
+    `(3) configured invoke.family label` (for example, `"coding"` when a
+    `codex-exec` account is configured under `family: "coding"`), and reopens on
+    Core `allow_over_limit` with registered `job.create` + captured usage passing
+    daily `reconcile` (`passed: true`) — verified by
+    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L594).
   - <a id="req-gw-acc-2b"></a>`GW-ACC-2B` (**Active** · *Unit + native CLI + real Core integration tests* · [Evidence](#test-gw-acc-2b)): **Absent/empty CLI usage -> `usage: null` -> Core `requests.without_usage`:**
     Completed native turns without provider usage fields emit `usage: null`
     rather than empty objects or fabricated zeros, causing Core daily
     `reconcile` to flag them under `requests.without_usage` — verified by
     [`records::tests::request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744)
     and
-    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L679-L866).
+    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L771-L958).
   - <a id="req-gw-acc-2c"></a>`GW-ACC-2C` (**Active** · *Indirect shared-gate HTTP passthrough fixtures* · [Evidence](#test-gw-acc-2c)): **Shared quota gate `window_reset` and `below_limit` reopening:**
     Shared `Records` gates reopen on elapsed `resets_at` (`window_reset`) or
     newer `below_limit` usage readings via [`records.rs`](../../crates/symbiotic-gateway/src/records.rs#L493-L536)
@@ -347,19 +364,20 @@ commit records are not alternative canonical accounting stores.
     Collecting pending `outbox.sqlite` rows for `job_id` first and paginating
     Core `events.since` from `"after": 0` through `"events": []` deduplicates
     records by `request_id` — verified by
-    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L504-L677).
+    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L596-L769).
   - <a id="req-gw-acc-3b"></a>`GW-ACC-3B` (**Active** · *Real SQLite + Core RPC integration test* · [Evidence](#test-gw-acc-3b)): **Exact `request_id` outbox-first lookup and Core pagination:**
     Checking pending `outbox.sqlite` by `request_id` first stops without calling
     Core on a pending hit and otherwise pages Core `events.since` from `"after": 0`
     until matched or `"events": []` — verified by
-    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L868-L1042).
-  - <a id="req-gw-acc-3c"></a>`GW-ACC-3C` (**Active** · *Documented recovery `sh` script execution test* · [Evidence](#test-gw-acc-3c)): **Documented Procedures A & B shell scripts (`fail_page2`, empty `job_id`, unset guard, `not_found`):**
+    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L960-L1134).
+  - <a id="req-gw-acc-3c"></a>`GW-ACC-3C` (**Active** · *Documented recovery `sh` script execution test* · [Evidence](#test-gw-acc-3c)): **Documented Procedures A & B shell scripts (`fail_page2`, empty `job_id`, unset guard, full receipt preservation, `not_found`):**
     Executing the four marker-delimited `README.md` scripts verifies
     `OUTBOX_SNAPSHOT` preservation & `INCOMPLETE:` exit `2` retaining the
-    Step-1 pending count on `fail_page2`, clean deduplication exit `0`,
-    acceptance of `RUN_ID=""` for leading-hyphen empty `job_id`s while rejecting
-    unset `RUN_ID`, and `not_found` exit `1` — verified by
-    [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1044-L1312).
+    Step-1 pending count on `fail_page2`, clean deduplication exit `0` preserving
+    complete `record` JSON including `usage`, acceptance of `RUN_ID=""` for
+    leading-hyphen empty `job_id`s while rejecting unset `RUN_ID`, and
+    `not_found` exit `1` — verified by
+    [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1136-L1481).
   - <a id="req-gw-acc-4a"></a>`GW-ACC-4A` (**Active** · *Socket header validation test* · [Evidence](#test-gw-acc-4a)): **Header identity validation & `local-worker` default:**
     Non-ASCII or invalid `x-symbiotic-machine` / `x-symbiotic-run` headers fail
     fast with HTTP `400` (`machine_identity_invalid` / `run_identity_invalid`) and
@@ -408,15 +426,18 @@ commit records are not alternative canonical accounting stores.
     drains active invocations, and awaits `outbox.flush()` before exiting —
     verified by
     [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2526-L2789).
-  - <a id="req-gw-acc-8"></a>`GW-ACC-8` (**Active** · *Stand-in socket fixture; live Claude CLI unverified* · [Evidence](#test-gw-acc-8)): **Claude `--json-schema` delivery & missing-structured-output terminal contract:**
+  - <a id="req-gw-acc-8"></a>`GW-ACC-8` (**Active** · *Stand-in socket fixture; live Claude CLI unverified* · [Evidence](#test-gw-acc-8)): **Claude `--json-schema` delivery & `structured_output` non-validation contract:**
     When a caller supplies `json_schema` for `claude`, Gateway validates
     size (`64 KiB`), passes compact `--json-schema` JSON at child launch, and
-    when the CLI exits `0` with `status: "success"` without a
-    `structured_output` payload or extractable JSON text in response, Gateway
-    emits `ServerFrame::Completed` with `status: "success"`, `response`, and
-    `structured_output: None` (callers requiring strict schema-parsed JSON must
-    validate `HarnessResult.structured_output.is_some()`). Gateway's launch &
-    terminal behavior is verified with a stand-in script by
+    when the CLI exits `0` with `status: "success"`, `structured_output` presence
+    establishes only that a parsed JSON value is available (fallback text
+    extraction in [`cli/drivers/mod.rs`](../../crates/symbiotic-gateway/src/cli/drivers/mod.rs#L214-L230)
+    does not validate against `json_schema`); when neither `structured_output`
+    nor extractable JSON is present, Gateway emits `ServerFrame::Completed` with
+    `status: "success"`, `response`, and `structured_output: None` (strict
+    callers must validate both `HarnessResult.structured_output.is_some()` and
+    conformance against their requested schema). Gateway's launch & missing-output
+    terminal behavior are verified with a stand-in script by
     [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3902-L4020);
     live `claude` CLI behavior remains unverified.
 
@@ -427,12 +448,12 @@ commit records are not alternative canonical accounting stores.
   | <a id="test-gw-acc-1a"></a>`TEST-GW-ACC-1A` | [`GW-ACC-1A`](#req-gw-acc-1a) | [`gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3660-L3774) |
   | <a id="test-gw-acc-1b"></a>`TEST-GW-ACC-1B` | [`GW-ACC-1B`](#req-gw-acc-1b) | [`gateway_cli_emits_invocation_timed_out_and_preserves_usage`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2915-L3010), [`gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3776-L3900) |
   | <a id="test-gw-acc-1c"></a>`TEST-GW-ACC-1C` | [`GW-ACC-1C`](#req-gw-acc-1c) | [`gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4022-L4124) |
-  | <a id="test-gw-acc-2a"></a>`TEST-GW-ACC-2A` | [`GW-ACC-2A`](#req-gw-acc-2a) | [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L502) |
-  | <a id="test-gw-acc-2b"></a>`TEST-GW-ACC-2B` | [`GW-ACC-2B`](#req-gw-acc-2b) | [`request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744), [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L679-L866) |
+  | <a id="test-gw-acc-2a"></a>`TEST-GW-ACC-2A` | [`GW-ACC-2A`](#req-gw-acc-2a) | [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L594) |
+  | <a id="test-gw-acc-2b"></a>`TEST-GW-ACC-2B` | [`GW-ACC-2B`](#req-gw-acc-2b) | [`request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744), [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L771-L958) |
   | <a id="test-gw-acc-2c"></a>`TEST-GW-ACC-2C` | [`GW-ACC-2C`](#req-gw-acc-2c) | [`request_records_passed_weekly_reset_opens_the_gate_without_core`](../../crates/symbiotic-gateway/src/request_record_tests.rs#L346-L374), [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](../../crates/symbiotic-gateway/src/quota_usage_tests.rs#L83-L138) |
-  | <a id="test-gw-acc-3a"></a>`TEST-GW-ACC-3A` | [`GW-ACC-3A`](#req-gw-acc-3a) | [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L504-L677) |
-  | <a id="test-gw-acc-3b"></a>`TEST-GW-ACC-3B` | [`GW-ACC-3B`](#req-gw-acc-3b) | [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L868-L1042) |
-  | <a id="test-gw-acc-3c"></a>`TEST-GW-ACC-3C` | [`GW-ACC-3C`](#req-gw-acc-3c) | [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1044-L1312) |
+  | <a id="test-gw-acc-3a"></a>`TEST-GW-ACC-3A` | [`GW-ACC-3A`](#req-gw-acc-3a) | [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L596-L769) |
+  | <a id="test-gw-acc-3b"></a>`TEST-GW-ACC-3B` | [`GW-ACC-3B`](#req-gw-acc-3b) | [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L960-L1134) |
+  | <a id="test-gw-acc-3c"></a>`TEST-GW-ACC-3C` | [`GW-ACC-3C`](#req-gw-acc-3c) | [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1136-L1481) |
   | <a id="test-gw-acc-4a"></a>`TEST-GW-ACC-4A` | [`GW-ACC-4A`](#req-gw-acc-4a) | [`gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4768-L4965) |
   | <a id="test-gw-acc-4b"></a>`TEST-GW-ACC-4B` | [`GW-ACC-4B`](#req-gw-acc-4b) | [`gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4967-L5136) |
   | <a id="test-gw-acc-5a"></a>`TEST-GW-ACC-5A` | [`GW-ACC-5A`](#req-gw-acc-5a) | [`gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4126-L4268) |

@@ -50,7 +50,11 @@ pub struct InvokeRequest {
     /// Optional system prompt appendix (for example, ACP `systemPrompt.append`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_append: Option<String>,
-    /// Optional JSON Schema enforcing structured final output.
+    /// Optional JSON Schema forwarded to supporting drivers (currently `claude-print`
+    /// `--json-schema`). Gateway does not validate returned or fallback-extracted
+    /// `structured_output` against this schema and preserves `status: "success"` with
+    /// `structured_output: None` when absent; strict callers must validate both presence
+    /// and schema conformance.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
