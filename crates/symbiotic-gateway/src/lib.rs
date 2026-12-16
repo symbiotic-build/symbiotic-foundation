@@ -48,9 +48,9 @@ pub struct GatewayConfig {
 impl GatewayConfig {
     /// Validate route policies without opening state or credentials.
     pub fn validate_routes(&self) -> Result<(), GatewayError> {
-        passthrough::validate(self)?;
+        let passthrough_policies = passthrough::validate(self)?;
         if let Some(ref cli) = self.cli {
-            cli::validate(self, cli)?;
+            cli::validate(self, cli, &passthrough_policies)?;
         }
         Ok(())
     }

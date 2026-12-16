@@ -340,6 +340,118 @@ async fn send_rpc_response(
     Ok(())
 }
 
+/// Decoded Antigravity ACP JSON-RPC line event from child stdout.
+#[derive(Debug)]
+pub enum AcpLineEvent {
+    Ignore,
+    Response(Result<Value, String>),
+    UpdateText(String),
+    UpdateTool {
+        name: String,
+        status: String,
+    },
+    UpdateUsage(UsageReport, CliUsage),
+    PermissionRequest {
+        req_id: Value,
+        tool_name: String,
+        status: String,
+        summary: Option<String>,
+        option_id: String,
+    },
+}
+
+/// Decode one raw ACP stdout line into a typed correlation, update, or permission event.
+pub fn decode_acp_line(raw_line: &str, expected_id: u64, app_data_dir: &Path) -> AcpLineEvent {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return AcpLineEvent::Ignore;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+        return AcpLineEvent::Ignore;
+    };
+
+    if msg.get("id").and_then(Value::as_u64) == Some(expected_id) && msg.get("method").is_none() {
+        if let Some(err) = msg.get("error") {
+            return AcpLineEvent::Response(Err(format!("acp rpc error: {err}")));
+        }
+        return AcpLineEvent::Response(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+    }
+
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        return AcpLineEvent::Ignore;
+    };
+    let params = msg.get("params").unwrap_or(&Value::Null);
+    match method {
+        "session/update" => {
+            let update = params.get("update").unwrap_or(&Value::Null);
+            let kind = update
+                .get("sessionUpdate")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match kind {
+                "agent_message_chunk" => {
+                    if let Some(text) = update
+                        .get("content")
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        return AcpLineEvent::UpdateText(text.to_string());
+                    }
+                    AcpLineEvent::Ignore
+                }
+                "tool_call" | "tool_call_update" => {
+                    let name = update
+                        .get("title")
+                        .or_else(|| update.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let status = update
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("updated");
+                    AcpLineEvent::UpdateTool {
+                        name: name.to_string(),
+                        status: status.to_string(),
+                    }
+                }
+                "usage_update" => {
+                    if let Some((turn_usage, turn_cli)) = update
+                        .pointer("/_meta/antigravity/turnUsage")
+                        .and_then(parse_acp_usage)
+                    {
+                        AcpLineEvent::UpdateUsage(turn_usage, turn_cli)
+                    } else {
+                        AcpLineEvent::Ignore
+                    }
+                }
+                _ => AcpLineEvent::Ignore,
+            }
+        }
+        "session/request_permission" => {
+            let Some(req_id) = msg.get("id").cloned() else {
+                return AcpLineEvent::Ignore;
+            };
+            let (tool_name, args) = extract_tool_call(params);
+            let allowed = evaluate_permission(tool_name, args, app_data_dir);
+            let option_id = pick_permission_option(params, allowed);
+            let status = if allowed { "allowed" } else { "denied" };
+            AcpLineEvent::PermissionRequest {
+                req_id,
+                tool_name: tool_name.to_string(),
+                status: status.to_string(),
+                summary: args
+                    .get("ToolName")
+                    .or_else(|| args.get("ServerName"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                option_id,
+            }
+        }
+        _ => AcpLineEvent::Ignore,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_response(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
@@ -368,54 +480,45 @@ async fn wait_for_response(
                 "agy acp stdout closed before response id={expected_id}"
             ));
         };
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('{') {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        if msg.get("id").and_then(Value::as_u64) == Some(expected_id) && msg.get("method").is_none()
-        {
-            if let Some(err) = msg.get("error") {
-                return Err(format!("acp rpc error: {err}"));
+        match decode_acp_line(&raw_line, expected_id, app_data_dir) {
+            AcpLineEvent::Ignore => {}
+            AcpLineEvent::Response(res) => return res,
+            AcpLineEvent::UpdateText(text) => {
+                full_response.push_str(&text);
+                let _ = tx.send(ServerFrame::TextDelta { text }).await;
             }
-            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
-        }
-
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
-            continue;
-        };
-        let params = msg.get("params").unwrap_or(&Value::Null);
-        match method {
-            "session/update" => {
-                handle_session_update(params, tx, usage, cli_usage, latest_usage, full_response)
-                    .await;
-            }
-            "session/request_permission" => {
-                let Some(req_id) = msg.get("id") else {
-                    continue;
-                };
-                let (tool_name, args) = extract_tool_call(params);
-                let allowed = evaluate_permission(tool_name, args, app_data_dir);
-                let option_id = pick_permission_option(params, allowed);
-                let status = if allowed { "allowed" } else { "denied" };
+            AcpLineEvent::UpdateTool { name, status } => {
                 let _ = tx
                     .send(ServerFrame::ToolEvent {
-                        name: tool_name.to_string(),
-                        status: status.to_string(),
-                        summary: args
-                            .get("ToolName")
-                            .or_else(|| args.get("ServerName"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
+                        name,
+                        status,
+                        summary: None,
+                    })
+                    .await;
+            }
+            AcpLineEvent::UpdateUsage(turn_usage, turn_cli) => {
+                accumulate_usage(usage, &turn_usage);
+                accumulate_cli_usage(cli_usage, &turn_cli);
+                record_latest_usage(latest_usage, cli_usage);
+                let _ = tx.send(ServerFrame::Usage(usage.clone())).await;
+            }
+            AcpLineEvent::PermissionRequest {
+                req_id,
+                tool_name,
+                status,
+                summary,
+                option_id,
+            } => {
+                let _ = tx
+                    .send(ServerFrame::ToolEvent {
+                        name: tool_name,
+                        status,
+                        summary,
                     })
                     .await;
                 send_rpc_response(
                     stdin,
-                    req_id,
+                    &req_id,
                     json!({
                         "outcome": {
                             "outcome": "selected",
@@ -425,70 +528,7 @@ async fn wait_for_response(
                 )
                 .await?;
             }
-            _ => {}
         }
-    }
-}
-
-async fn handle_session_update(
-    params: &Value,
-    tx: &mpsc::Sender<ServerFrame>,
-    usage: &mut UsageReport,
-    cli_usage: &mut CliUsage,
-    latest_usage: &LatestUsage,
-    full_response: &mut String,
-) {
-    let update = params.get("update").unwrap_or(&Value::Null);
-    let kind = update
-        .get("sessionUpdate")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    match kind {
-        "agent_message_chunk" => {
-            if let Some(text) = update
-                .get("content")
-                .and_then(|c| c.get("text"))
-                .and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                full_response.push_str(text);
-                let _ = tx
-                    .send(ServerFrame::TextDelta {
-                        text: text.to_string(),
-                    })
-                    .await;
-            }
-        }
-        "tool_call" | "tool_call_update" => {
-            let name = update
-                .get("title")
-                .or_else(|| update.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool");
-            let status = update
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("updated");
-            let _ = tx
-                .send(ServerFrame::ToolEvent {
-                    name: name.to_string(),
-                    status: status.to_string(),
-                    summary: None,
-                })
-                .await;
-        }
-        "usage_update" => {
-            if let Some((turn_usage, turn_cli)) = update
-                .pointer("/_meta/antigravity/turnUsage")
-                .and_then(parse_acp_usage)
-            {
-                accumulate_usage(usage, &turn_usage);
-                accumulate_cli_usage(cli_usage, &turn_cli);
-                record_latest_usage(latest_usage, cli_usage);
-                let _ = tx.send(ServerFrame::Usage(usage.clone())).await;
-            }
-        }
-        _ => {}
     }
 }
 

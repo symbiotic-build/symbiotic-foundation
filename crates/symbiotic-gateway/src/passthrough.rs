@@ -264,7 +264,9 @@ fn header_list_valid(headers: &[String], response: bool) -> bool {
     })
 }
 
-pub(crate) fn validate(config: &GatewayConfig) -> Result<()> {
+pub(crate) type ScopePolicyMap = HashMap<String, (usize, Option<u32>, u64)>;
+
+pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
     let pass = &config.passthrough;
     let forwarded = |route: &PassthroughRoute| {
         pass.forwarder
@@ -410,7 +412,7 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<()> {
             return Err(GatewayError::InvalidRequest);
         }
     }
-    Ok(())
+    Ok(policies)
 }
 
 enum Credential {
