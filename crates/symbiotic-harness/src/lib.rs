@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
@@ -318,7 +318,7 @@ impl WorkerMcpServer {
         if meta.len() > MAX_FILE_READ_BYTES {
             return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
         }
-        let content = fs::read_to_string(&path)?;
+        let content = read_workspace_utf8_file(&path, raw, MAX_FILE_READ_BYTES)?;
         if start.is_none() && end.is_none() {
             return Ok(content);
         }
@@ -396,7 +396,7 @@ impl WorkerMcpServer {
                     "file_too_large: {raw_name}"
                 )));
             }
-            Ok(fs::read_to_string(&read_path)?)
+            read_workspace_utf8_file(&read_path, &raw_name, MAX_FILE_READ_BYTES)
         })
         .await
         .map_err(|e| HarnessError::Workspace(format!("edit_task_failed: {e}")))??;
@@ -592,7 +592,7 @@ impl WorkerMcpServer {
                     stats.skipped_files += 1;
                     continue;
                 }
-                let Ok(text) = fs::read_to_string(&path) else {
+                let Ok(text) = read_bounded_utf8_file(&path, MAX_FILE_READ_BYTES) else {
                     stats.skipped_files += 1;
                     continue;
                 };
@@ -749,6 +749,50 @@ pub fn parse_run_command_args(args: &Value) -> Result<(&str, u64)> {
     Ok((command, timeout_secs))
 }
 
+#[derive(Debug)]
+enum BoundedReadError {
+    TooLarge,
+    Io(std::io::Error),
+    InvalidUtf8,
+}
+
+fn read_bounded_utf8_from<R: Read>(
+    reader: R,
+    max_bytes: u64,
+) -> std::result::Result<String, BoundedReadError> {
+    let cap = usize::try_from(max_bytes)
+        .unwrap_or(usize::MAX)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    String::from_utf8(buf).map_err(|_| BoundedReadError::InvalidUtf8)
+}
+
+fn read_bounded_utf8_file(
+    path: &Path,
+    max_bytes: u64,
+) -> std::result::Result<String, BoundedReadError> {
+    let file = fs::File::open(path).map_err(BoundedReadError::Io)?;
+    read_bounded_utf8_from(file, max_bytes)
+}
+
+fn read_workspace_utf8_file(path: &Path, raw: &str, max_bytes: u64) -> Result<String> {
+    read_bounded_utf8_file(path, max_bytes).map_err(|err| match err {
+        BoundedReadError::TooLarge => HarnessError::Workspace(format!("file_too_large: {raw}")),
+        BoundedReadError::Io(io_err) => HarnessError::Io(io_err),
+        BoundedReadError::InvalidUtf8 => HarnessError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+    })
+}
+
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -764,7 +808,20 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| HarnessError::Workspace("target file has no parent directory".into()))?;
-    let existing_perms = fs::symlink_metadata(path).ok().map(|m| m.permissions());
+    let existing_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(HarnessError::Workspace(format!(
+                    "not_a_file: {}",
+                    path.display()
+                )));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let existing_perms = existing_meta.map(|m| m.permissions());
 
     let mut file_and_path = None;
     for _ in 0..64 {
@@ -2905,5 +2962,160 @@ mod tests {
             read_resp["result"]["content"][0]["text"].as_str(),
             Some("needle-valid-utf8\n")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_rejects_existing_named_pipe_without_replacing_it() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("gate.fifo");
+        let fifo_cstr = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert!(
+            fs::symlink_metadata(&fifo_path)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "test setup must create a named pipe"
+        );
+
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        let (_, resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_file",
+                    "arguments": { "path": "gate.fifo", "content": "overwritten\n" }
+                }
+            }))
+            .await;
+
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not_a_file"),
+            "expected not_a_file rejection: {resp}"
+        );
+        assert!(
+            fs::symlink_metadata(&fifo_path)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "named pipe must remain intact after rejected write_file"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_workspace_reader_stops_at_2mib_plus_one_and_tools_reject_or_skip_oversized_files()
+     {
+        struct CountingRepeat {
+            byte: u8,
+            bytes_read: Arc<AtomicU64>,
+        }
+        impl Read for CountingRepeat {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(self.byte);
+                self.bytes_read
+                    .fetch_add(buf.len() as u64, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let err = read_bounded_utf8_from(
+            CountingRepeat {
+                byte: b'a',
+                bytes_read: counter.clone(),
+            },
+            MAX_FILE_READ_BYTES,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BoundedReadError::TooLarge));
+        assert_eq!(counter.load(Ordering::Relaxed), MAX_FILE_READ_BYTES + 1);
+
+        let exact_ok = read_bounded_utf8_from(
+            vec![b'x'; MAX_FILE_READ_BYTES as usize].as_slice(),
+            MAX_FILE_READ_BYTES,
+        )
+        .unwrap();
+        assert_eq!(exact_ok.len(), MAX_FILE_READ_BYTES as usize);
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.txt");
+        let small = dir.path().join("small.txt");
+        let mut oversized = vec![b'a'; MAX_FILE_READ_BYTES as usize + 1];
+        oversized[..6].copy_from_slice(b"needle");
+        fs::write(&big, &oversized).unwrap();
+        fs::write(&small, "needle\n").unwrap();
+
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        let (_, read_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "read_file", "arguments": { "path": "big.txt" } }
+            }))
+            .await;
+        assert_eq!(read_resp["result"]["isError"], json!(true), "{read_resp}");
+        assert!(
+            read_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("file_too_large")
+        );
+
+        let (_, edit_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "edit_file",
+                    "arguments": { "path": "big.txt", "target": "needle", "replacement": "pin" }
+                }
+            }))
+            .await;
+        assert_eq!(edit_resp["result"]["isError"], json!(true), "{edit_resp}");
+        assert!(
+            edit_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("file_too_large")
+        );
+
+        let (_, search_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "search_files", "arguments": { "pattern": "needle" } }
+            }))
+            .await;
+        assert_eq!(
+            search_resp["result"]["isError"],
+            json!(false),
+            "{search_resp}"
+        );
+        let parsed: Value = serde_json::from_str(
+            search_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed["matches"],
+            json!([{ "path": "small.txt", "line": 1, "text": "needle" }])
+        );
+        assert_eq!(parsed["incomplete"]["skipped_files"], json!(1));
     }
 }
