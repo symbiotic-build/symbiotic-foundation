@@ -553,6 +553,22 @@ impl Passthrough {
         self.records.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_wire_base(&mut self, base: String) {
+        self.wire_base = Some(base);
+        for route in &mut self.routes {
+            route.client = reqwest::Client::builder()
+                .no_proxy()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+                .expect("test client");
+        }
+    }
+
     fn now(&self) -> DateTime<Utc> {
         (self.clock)()
     }

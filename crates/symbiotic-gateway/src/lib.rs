@@ -136,6 +136,14 @@ impl Gateway {
     pub(crate) fn cli_state(&self) -> Option<Arc<cli::CliState>> {
         self.inner.cli.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_wire_base(&mut self, base: String) {
+        Arc::get_mut(&mut self.inner)
+            .expect("unique gateway before clone")
+            .passthrough
+            .set_test_wire_base(base);
+    }
 }
 
 /// Serve both the passthrough and CLI UNIX listeners concurrently with coordinated shutdown,

@@ -280,6 +280,7 @@ impl CliLease {
                 {
                     None => {
                         self.pool_cooldown_failed.store(true, Ordering::Release);
+                        let _ = self.admission.note_cooldown_write_failed().await;
                         tracing::error!(
                             account = %self.account.id,
                             cooldown_secs = dur.as_secs(),
@@ -335,6 +336,10 @@ impl CliPool {
 
     pub(crate) fn is_cooldown_persist_failed(&self) -> bool {
         self.cooldown_persist_failed.load(Ordering::Acquire)
+            || self
+                .slots
+                .first()
+                .is_some_and(|slot| slot.admission.is_cooldown_write_failed())
     }
 
     /// Select an eligible account slot, checking mode, schema, argv bounds, quota gate, and cooldown.
@@ -4074,6 +4079,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
 
     #[tokio::test]
     async fn gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -4094,7 +4101,30 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         fs::write(&fake_agy, script).unwrap();
         fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
+        let key_path = dir.path().join("pass.key");
+        fs::write(&key_path, "secret-token").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = upstream_hits.clone();
+        let mock_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = mock_listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
         let cli_sock = dir.path().join("harness.sock");
+        let pass_sock = dir.path().join("pass.sock");
         let mut acc = test_account("a1", DriverKind::AgyPrint);
         acc.max_in_flight = 1;
         acc.cooldown_secs = 60;
@@ -4107,8 +4137,31 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             egress_proxy: None,
             accounts: vec![acc],
         };
-        let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
-        let gateway = Gateway::open(gw_cfg).unwrap();
+        let mut gw_cfg = base_gateway_config(dir.path(), cli_cfg);
+        gw_cfg.passthrough = serde_json::from_value(serde_json::json!({
+            "socket_path": pass_sock.clone(),
+            "max_connections": 8,
+            "routes": [{
+                "name": "responses",
+                "tenant": "default",
+                "account": "a1",
+                "account_sharing_key": null,
+                "method": "post",
+                "path": "/v1/responses",
+                "destination": "https://provider.invalid/answer",
+                "secret": {"backend": "owner_only_file", "path": key_path},
+                "stream": "openai_responses",
+                "forward_headers": ["content-type"],
+                "max_request_bytes": 4096,
+                "max_response_bytes": 4096,
+                "max_in_flight": 1,
+                "requests_per_minute": null,
+                "idle_timeout_seconds": 1
+            }]
+        }))
+        .unwrap();
+        let mut gateway = Gateway::open(gw_cfg).unwrap();
+        gateway.set_test_wire_base(format!("http://{mock_addr}"));
         let outbox_path = gateway.config().state_dir.join("outbox.sqlite");
         let queue_conn = rusqlite::Connection::open(
             gateway
@@ -4124,13 +4177,34 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             .unwrap();
         drop(queue_conn);
 
-        let listener = bind(&gateway).unwrap().unwrap();
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let srv_task = tokio::spawn(serve_until(
-            gateway,
-            listener,
+        let cli_listener = bind(&gateway).unwrap().unwrap();
+        let pass_listener = crate::passthrough::bind(&gateway).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mut pass_stop_rx = stop_rx.clone();
+        let pass_gw = gateway.clone();
+        let pass_task = tokio::spawn(crate::passthrough::serve_until(
+            pass_gw,
+            pass_listener,
             async move {
-                let _ = stop_rx.await;
+                while !*pass_stop_rx.borrow() {
+                    if pass_stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            },
+            crate::passthrough::current_uid(),
+        ));
+        let mut cli_stop_rx = stop_rx;
+        let cli_task = tokio::spawn(serve_until(
+            gateway,
+            cli_listener,
+            async move {
+                while !*cli_stop_rx.borrow() {
+                    if cli_stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
                 Ok(())
             },
             false,
@@ -4205,9 +4279,32 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             "second dispatch must never spawn CLI after cooldown persistence failure"
         );
 
-        let _ = stop_tx.send(());
+        // Shared HTTP passthrough on the same account must also refuse admission without sending upstream.
+        let mut pass_stream = tokio::net::UnixStream::connect(&pass_sock).await.unwrap();
+        pass_stream
+            .write_all(
+                b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"model\":\"m1\"}",
+            )
+            .await
+            .unwrap();
+        let mut resp_bytes = Vec::new();
+        pass_stream.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
         assert!(
-            matches!(srv_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
+            !resp_text.starts_with("HTTP/1.1 200"),
+            "HTTP passthrough must not succeed on shared account after native cooldown write fails: {resp_text}"
+        );
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            0,
+            "HTTP passthrough must send zero upstream requests on shared account after native cooldown write fails"
+        );
+
+        let _ = stop_tx.send(true);
+        mock_task.abort();
+        pass_task.await.unwrap().unwrap();
+        assert!(
+            matches!(cli_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
             "clean shutdown must return StateUnavailable after cooldown persistence failure"
         );
     }

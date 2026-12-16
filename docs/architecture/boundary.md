@@ -273,17 +273,18 @@ commit records are not alternative canonical accounting stores.
     `receipt_persist_failed` with the generated `request_id` (and propagating
     `StateUnavailable` from clean shutdown drain) if persistence fails; on
     unsuccessful invocations with cooldown enabled, Gateway holds the account
-    slot across the `queue.sqlite` cooldown write, surfaces
-    `cooldown_persist_failed` on write failure, halts subsequent native
-    admission until gateway storage recovery, and propagates `StateUnavailable`
-    from clean shutdown drain — verified by
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3473-L3585),
-    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3588-L3710),
-    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3830-L3930),
-    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3933-L4073),
-    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4076-L4213),
+    slot across the `queue.sqlite` cooldown write, publishes write failures
+    through shared `AccountAdmission` / `ModelRateState` under the send lock,
+    surfaces `cooldown_persist_failed`, halts subsequent admission across both
+    native CLI and shared HTTP passthrough until gateway storage recovery, and
+    propagates `StateUnavailable` from clean shutdown drain — verified by
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3478-L3590),
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3593-L3715),
+    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3835-L3935),
+    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3938-L4078),
+    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4081-L4310),
     and
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2341-L2602).
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2346-L2607).
   - `GW-ACC-2` (**Active** · *Fixture integration against `symbiotic-core-service`*):
     Codex native accounts check Core weekly quota-window gating, enforce
     `402 quota_exhausted` refusals until `allow_over_limit` is answered in Core,
