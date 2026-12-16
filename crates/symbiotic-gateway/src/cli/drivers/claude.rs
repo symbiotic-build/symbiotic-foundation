@@ -435,7 +435,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
                 assert_eq!(usage.cost_basis, "cli_reported_usd");
                 assert_eq!(usage.num_turns, 2);
 
-                let normalized = Usage::from_cli(&cli_usage);
+                let normalized = Usage::from_cli(&cli_usage)
+                    .expect("claude result usage must map to Some(Usage)");
                 assert_eq!(normalized.normalized.get("input_tokens"), Some(&170));
                 assert_eq!(normalized.normalized.get("cached_input_tokens"), Some(&50));
                 assert_eq!(normalized.normalized.get("cache_write_tokens"), Some(&20));

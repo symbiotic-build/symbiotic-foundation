@@ -624,3 +624,191 @@ async fn gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_event
 
     core_task.abort();
 }
+
+#[tokio::test]
+async fn gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let core_state = dir.path().join("core-state");
+    let gw_state = dir.path().join("gw-state");
+    let gw_run = dir.path().join("gw-run");
+    let gw_runtime = dir.path().join("gw-runtime");
+    let agy_home = dir.path().join("agy-home");
+    let ws = dir.path().join("workspace");
+    let empty_warden = dir.path().join("warden-state");
+    for d in [
+        &core_state,
+        &gw_state,
+        &gw_run,
+        &gw_runtime,
+        &agy_home,
+        &ws,
+        &empty_warden,
+    ] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let core_task = spawn_real_core(&core_state).await;
+    let run_id = "real-core-no-usage-job-1";
+    let now = chrono::Utc::now();
+    core_call(
+        &core_state,
+        "job.create",
+        json!({
+            "id": run_id,
+            "kind": "harness_run",
+            "product": "cli",
+            "model_route": "cli:agy"
+        }),
+    )
+    .await;
+
+    // Fake agy ACP script completes with stopReason="end_turn" and emits NO usage fields anywhere.
+    let fake_agy = dir.path().join("fake-agy-acp-no-usage.sh");
+    fs::write(
+        &fake_agy,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-no-usage"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","response":"acp-no-usage-ok"}}'
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cli_sock = gw_run.join("harness.sock");
+    let gw_cfg_path = dir.path().join("gateway.json");
+    let gw_cfg = json!({
+        "state_dir": gw_state,
+        "core_socket_path": core_state.join("core.sock"),
+        "max_secret_bytes": 65536,
+        "max_header_bytes": 65536,
+        "io_timeout_seconds": 5,
+        "passthrough": {
+            "socket_path": gw_run.join("passthrough.sock"),
+            "max_connections": 16,
+            "routes": []
+        },
+        "cli": {
+            "socket_path": cli_sock,
+            "group_readable": false,
+            "max_connections": 16,
+            "runtime_root": gw_runtime,
+            "accounts": [{
+                "tenant": "default",
+                "id": "agy-1",
+                "family": "agy",
+                "driver": "agy-acp",
+                "binary": fake_agy,
+                "home_dir": agy_home
+            }]
+        }
+    });
+    fs::write(&gw_cfg_path, serde_json::to_vec_pretty(&gw_cfg).unwrap()).unwrap();
+    fs::set_permissions(&gw_cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let gw_bin = env!("CARGO_BIN_EXE_symbiotic-gateway");
+    let child = Command::new(gw_bin)
+        .arg(&gw_cfg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn symbiotic-gateway");
+    let _gw_guard = ChildGuard(Some(child));
+
+    let sock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::net::UnixStream::connect(&cli_sock).await.is_err() {
+        assert!(
+            tokio::time::Instant::now() < sock_deadline,
+            "gateway harness.sock did not appear"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let res = HarnessClient::invoke(
+        &cli_sock,
+        &ws,
+        Some(run_id),
+        InvokeRequest {
+            family: "agy".into(),
+            model: None,
+            mode: Mode::Stateless,
+            prompt: "hello".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: Some(10),
+            mcp_tools: vec![],
+        },
+    )
+    .await
+    .expect("completed ACP turn without usage must still succeed");
+    assert_eq!(res.status, "success");
+    assert_eq!(res.response, "acp-no-usage-ok");
+
+    // Wait for outbox delivery of the model.request event and verify usage is JSON null.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let recorded_req_id = loop {
+        let evs = core_call(
+            &core_state,
+            "events.since",
+            json!({"after": 0, "limit": 100}),
+        )
+        .await;
+        if let Some(ev) = evs["events"].as_array().unwrap().iter().find(|e| {
+            e["kind"] == "model.request"
+                && e["payload"]["account"] == "default/agy-1"
+                && e["payload"]["job_id"] == run_id
+                && e["payload"]["route"] == "cli:agy"
+                && e["payload"]["status"] == 200
+        }) {
+            assert!(
+                ev["payload"]["usage"].is_null(),
+                "completed attempt with no captured usage must record usage=null, got: {}",
+                ev["payload"]["usage"]
+            );
+            break ev["payload"]["request_id"].as_str().unwrap().to_string();
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for no-usage model.request event in real Core"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    let report = core_call(
+        &core_state,
+        "reconcile",
+        json!({
+            "day": now.format("%Y-%m-%d").to_string(),
+            "warden_state": empty_warden
+        }),
+    )
+    .await;
+    assert_eq!(
+        report["passed"],
+        json!(false),
+        "reconcile must fail when a completed request has no usage: {report}"
+    );
+    let without_usage = report["requests"]["without_usage"]
+        .as_array()
+        .expect("requests.without_usage array");
+    assert!(
+        without_usage
+            .iter()
+            .any(|entry| entry["request_id"] == json!(recorded_req_id)),
+        "expected {recorded_req_id} in requests.without_usage, got: {report}"
+    );
+
+    core_task.abort();
+}
