@@ -295,6 +295,15 @@ impl WorkerMcpServer {
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| HarnessError::Workspace("read_file requires 'path'".into()))?;
+        let start = parse_positive_line_bound(args, "start_line")?;
+        let end = parse_positive_line_bound(args, "end_line")?;
+        if let (Some(s), Some(e)) = (start, end)
+            && s > e
+        {
+            return Err(HarnessError::Workspace(
+                "read_file 'start_line' must be <= 'end_line'".into(),
+            ));
+        }
         let path = self.jail.resolve_existing(raw)?;
         let meta = fs::metadata(&path)?;
         if !meta.is_file() {
@@ -304,14 +313,6 @@ impl WorkerMcpServer {
             return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
         }
         let content = fs::read_to_string(&path)?;
-        let start = args
-            .get("start_line")
-            .and_then(Value::as_u64)
-            .map(|n| n.max(1) as usize);
-        let end = args
-            .get("end_line")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
         if start.is_none() && end.is_none() {
             return Ok(content);
         }
@@ -411,14 +412,33 @@ impl WorkerMcpServer {
             return Err(HarnessError::Workspace(format!("not_a_directory: {raw}")));
         }
         let mut entries = Vec::new();
+        let mut encoded_bytes = 0usize;
+        let mut raw_bytes = 0usize;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_dir = entry.file_type()?.is_dir();
+            let add_encoded = json_escaped_len(&name)
+                + usize::from(is_dir)
+                + if entries.is_empty() { 0 } else { 2 };
+            encoded_bytes = encoded_bytes.saturating_add(add_encoded);
+            if encoded_bytes > MAX_SEARCH_ENCODED_BYTES {
+                return Err(HarnessError::ResponseTooLarge);
+            }
+            raw_bytes = raw_bytes.saturating_add(
+                name.len() + usize::from(is_dir) + if entries.is_empty() { 0 } else { 1 },
+            );
             entries.push(if is_dir { format!("{name}/") } else { name });
         }
         entries.sort();
-        Ok(entries.join("\n"))
+        let mut out = String::with_capacity(raw_bytes);
+        for (i, item) in entries.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(item);
+        }
+        Ok(out)
     }
 
     fn tool_search_files(&self, args: &Value) -> Result<String> {
@@ -681,6 +701,28 @@ pub fn parse_run_command_args(args: &Value) -> Result<(&str, u64)> {
         }
     };
     Ok((command, timeout_secs))
+}
+
+fn parse_positive_line_bound(args: &Value, key: &str) -> Result<Option<usize>> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(raw) => {
+            let n = raw.as_u64().ok_or_else(|| {
+                HarnessError::Workspace(format!(
+                    "read_file '{key}' must be a positive integer (>= 1)"
+                ))
+            })?;
+            if n == 0 {
+                return Err(HarnessError::Workspace(format!(
+                    "read_file '{key}' must be a positive integer (>= 1)"
+                )));
+            }
+            let bound = usize::try_from(n).map_err(|_| {
+                HarnessError::Workspace(format!("read_file '{key}' exceeds supported usize range"))
+            })?;
+            Ok(Some(bound))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1688,5 +1730,52 @@ mod tests {
             text,
             "[search incomplete: matches=0, files_scanned=0, hit_match_limit=false, hit_file_limit=false, skipped_files=0, excluded_dirs_skipped=0, hit_dir_entry_limit=true]"
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_validates_line_bounds_through_tool_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("sample.txt"), "l1\nl2\nl3\nl4\n").unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        let srv_ref = &srv;
+        let call = |args: Value| async move {
+            srv_ref
+                .handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "read_file", "arguments": args }
+                }))
+                .await
+        };
+
+        let (_, full) = call(json!({ "path": "sample.txt" })).await;
+        assert_eq!(full["result"]["isError"], json!(false));
+        assert_eq!(
+            full["result"]["content"][0]["text"],
+            json!("l1\nl2\nl3\nl4\n")
+        );
+
+        let (_, slice) =
+            call(json!({ "path": "sample.txt", "start_line": 2, "end_line": 3 })).await;
+        assert_eq!(slice["result"]["isError"], json!(false));
+        assert_eq!(slice["result"]["content"][0]["text"], json!("l2\nl3"));
+
+        for bad in [
+            json!({ "path": "sample.txt", "start_line": "20" }),
+            json!({ "path": "sample.txt", "start_line": 0 }),
+            json!({ "path": "sample.txt", "end_line": -1 }),
+            json!({ "path": "sample.txt", "end_line": null }),
+            json!({ "path": "sample.txt", "start_line": 3, "end_line": 2 }),
+        ] {
+            let (_, resp) = call(bad.clone()).await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "expected validation error for {bad}, got: {resp}"
+            );
+            let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!msg.contains("l4"), "must not return full file for {bad}");
+        }
     }
 }

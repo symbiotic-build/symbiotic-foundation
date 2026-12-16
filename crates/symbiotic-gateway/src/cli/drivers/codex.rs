@@ -293,6 +293,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tok
             egress_proxy: None,
             mcp_endpoint: None,
             default_model: None,
+            claude_json_schema: None,
         };
         let req = InvokeRequest {
             family: "codex".into(),

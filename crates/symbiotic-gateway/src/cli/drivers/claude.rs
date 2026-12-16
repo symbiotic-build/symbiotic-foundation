@@ -53,14 +53,17 @@ pub(crate) fn build_command(
         cmd.arg("--append-system-prompt-file").arg(sys_path);
     }
     if let Some(schema) = &req.json_schema {
-        let encoded = schema.to_string();
-        if encoded.len() > MAX_ARGV_ELEMENT_BYTES {
-            return Err(format!(
-                "claude-print json_schema exceeds {} byte argv limit ({} bytes)",
-                MAX_ARGV_ELEMENT_BYTES,
-                encoded.len()
-            ));
-        }
+        let encoded = match ctx.claude_json_schema.as_deref() {
+            Some(pre) if pre.len() <= MAX_ARGV_ELEMENT_BYTES => pre.to_owned(),
+            _ => super::encode_bounded_json_string(schema, MAX_ARGV_ELEMENT_BYTES).ok_or_else(
+                || {
+                    format!(
+                        "claude-print json_schema exceeds {} byte argv limit",
+                        MAX_ARGV_ELEMENT_BYTES,
+                    )
+                },
+            )?,
+        };
         cmd.arg("--json-schema").arg(encoded);
     }
 
@@ -382,6 +385,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
                 bearer_token: "t".into(),
             }),
             default_model: None,
+            claude_json_schema: None,
         };
         let req = InvokeRequest {
             family: "claude".into(),

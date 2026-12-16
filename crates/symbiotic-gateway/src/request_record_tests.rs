@@ -1439,5 +1439,79 @@ async fn open_http_gate_returns_without_waiting_on_native_refresh_lock() {
     core_task.abort();
 }
 
+#[tokio::test]
+async fn http_gate_waits_for_in_flight_initial_core_lookup_before_admitting() {
+    use tokio::io::AsyncBufReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = UnixListener::bind(&cfg.core_socket_path).unwrap();
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+    let now = (test_clock::clock())();
+    let reset = now + chrono::Duration::hours(2);
+
+    let core_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let entered = Arc::clone(&entered_slot);
+            let release = Arc::clone(&release_slot);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let entered_tx = entered.lock().unwrap().take();
+                if let Some(tx) = entered_tx {
+                    let _ = tx.send(());
+                }
+                let release_rx = release.lock().unwrap().take();
+                if let Some(rx) = release_rx {
+                    let _ = rx.await;
+                }
+                let reply = json!({ "ok": { "budgets": [budget(false, now, reset)] } });
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await;
+            });
+        }
+    });
+
+    let records = Arc::new(crate::records::Records::open(&cfg, test_clock::clock()).unwrap());
+    let startup_task = tokio::spawn({
+        let records = Arc::clone(&records);
+        async move { records.closed("tenant/account", None).await }
+    });
+    entered_rx.await.unwrap();
+
+    let mut concurrent_http = tokio::spawn({
+        let records = Arc::clone(&records);
+        async move { records.closed("tenant/account", None).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut concurrent_http)
+            .await
+            .is_err(),
+        "concurrent HTTP call must wait for in-flight initial Core lookup before admitting"
+    );
+
+    let _ = release_tx.send(());
+    assert!(startup_task.await.unwrap().unwrap());
+    assert!(concurrent_http.await.unwrap().unwrap());
+    core_task.abort();
+}
+
 #[path = "quota_usage_tests.rs"]
 mod quota_usage_tests;

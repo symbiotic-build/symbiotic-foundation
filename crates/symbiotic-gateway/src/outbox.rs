@@ -12,6 +12,7 @@ type Result<T> = std::result::Result<T, GatewayError>;
 type Row = Option<(i64, String)>;
 enum Command {
     Insert(String, String),
+    InsertChecked(String, String, oneshot::Sender<Result<()>>),
     SaveGate(String, String),
     LoadGates(mpsc::Sender<Result<Vec<(String, String)>>>),
     First(oneshot::Sender<Result<Row>>),
@@ -60,21 +61,11 @@ impl Outbox {
                 while let Ok(command) = receive.recv() {
                     match command {
                         Command::Insert(request_id, record) => {
-                            if conn
-                                .execute(
-                                    "INSERT INTO outbox(request_id, record) VALUES (?1, ?2)",
-                                    params![request_id, record],
-                                )
-                                .is_err()
-                            {
-                                tracing::error!(
-                                    code = "outbox_write_failed",
-                                    request_id,
-                                    "request record write failed"
-                                );
-                            } else {
-                                notify.notify_one();
-                            }
+                            let _ = insert_outbox_row(&conn, &notify, &request_id, &record);
+                        }
+                        Command::InsertChecked(request_id, record, reply) => {
+                            let _ =
+                                reply.send(insert_outbox_row(&conn, &notify, &request_id, &record));
                         }
                         Command::SaveGate(account, observations) => {
                             if conn.execute(
@@ -137,6 +128,20 @@ impl Outbox {
             );
         }
     }
+    pub async fn insert_durable(&self, request_id: String, record: String) -> Result<()> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::InsertChecked(request_id.clone(), record, reply))
+            .map_err(|_| {
+                tracing::error!(
+                    code = "outbox_write_failed",
+                    request_id,
+                    "request record write failed"
+                );
+                GatewayError::StateUnavailable
+            })?;
+        receive.await.map_err(|_| GatewayError::StateUnavailable)?
+    }
     pub fn save_gate(&self, account: &str, observations: String) {
         if self
             .commands
@@ -175,6 +180,31 @@ impl Outbox {
         receive.await.map_err(storage)
     }
 }
+fn insert_outbox_row(
+    conn: &Connection,
+    notify: &Notify,
+    request_id: &str,
+    record: &str,
+) -> Result<()> {
+    match conn.execute(
+        "INSERT INTO outbox(request_id, record) VALUES (?1, ?2)",
+        params![request_id, record],
+    ) {
+        Ok(_) => {
+            notify.notify_one();
+            Ok(())
+        }
+        Err(err) => {
+            tracing::error!(
+                code = "outbox_write_failed",
+                request_id,
+                "request record write failed"
+            );
+            Err(storage(err))
+        }
+    }
+}
+
 fn storage(_: impl std::fmt::Debug) -> GatewayError {
     GatewayError::StateUnavailable
 }

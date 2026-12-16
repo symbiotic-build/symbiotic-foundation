@@ -741,6 +741,7 @@ done
                 bearer_token: "tok".into(),
             }),
             default_model: Some("gemini-4-carbon-low".into()),
+            claude_json_schema: None,
         };
         let req = InvokeRequest {
             family: "agy".into(),

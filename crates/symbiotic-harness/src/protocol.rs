@@ -51,7 +51,11 @@ pub struct InvokeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_append: Option<String>,
     /// Optional JSON Schema enforcing structured final output.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_json_schema"
+    )]
     pub json_schema: Option<serde_json::Value>,
     /// Optional execution deadline in seconds (`1..=3600`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +63,19 @@ pub struct InvokeRequest {
     /// Advertised worker MCP tool names (informational / preflight check).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_tools: Vec<String>,
+}
+
+fn deserialize_non_null_json_schema<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: serde_json::Value = serde::Deserialize::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(serde::de::Error::custom("json_schema must not be null"));
+    }
+    Ok(Some(value))
 }
 
 impl InvokeRequest {
@@ -85,6 +102,15 @@ impl InvokeRequest {
         {
             return Err(HarnessError::InvalidInput(
                 "system_prompt_append must be <= 256 KiB and free of NUL bytes".into(),
+            ));
+        }
+        if self
+            .json_schema
+            .as_ref()
+            .is_some_and(serde_json::Value::is_null)
+        {
+            return Err(HarnessError::InvalidInput(
+                "json_schema must not be null".into(),
             ));
         }
         if let Some(secs) = self.timeout_secs
@@ -428,5 +454,18 @@ mod tests {
         let mut zero_timeout = base_invoke();
         zero_timeout.timeout_secs = Some(0);
         assert!(zero_timeout.validate().is_err());
+
+        let mut null_schema = base_invoke();
+        null_schema.json_schema = Some(serde_json::Value::Null);
+        assert!(null_schema.validate().is_err());
+
+        let wire_null = serde_json::json!({
+            "type": "invoke",
+            "family": "claude",
+            "mode": "stateless",
+            "prompt": "hello",
+            "json_schema": null
+        });
+        assert!(serde_json::from_value::<ClientFrame>(wire_null).is_err());
     }
 }
