@@ -247,7 +247,6 @@ struct AccountSlot {
 pub(crate) struct CliPool {
     slots: Arc<Vec<AccountSlot>>,
     cursor: Arc<AtomicUsize>,
-    cooldown_persist_failed: Arc<AtomicBool>,
 }
 
 /// Active lease holding a runtime semaphore permit for a selected CLI account.
@@ -255,14 +254,13 @@ pub(crate) struct CliLease {
     pub account: CliAccountConfig,
     admission: AccountAdmission,
     cooldown_guard: Arc<CooldownGuard>,
-    pool_cooldown_failed: Arc<AtomicBool>,
     permit: Option<OwnedSemaphorePermit>,
     pub claude_json_schema: Option<String>,
 }
 
 impl CliLease {
     /// Hold the account slot across durable cooldown persistence on failure and surface
-    /// storage errors so Gateway refuses further admission until storage recovers.
+    /// storage errors so Gateway refuses further admission for the affected account until recovery.
     pub async fn finish(
         mut self,
         success: bool,
@@ -279,23 +277,21 @@ impl CliLease {
                     .and_then(|delta| now.checked_add_signed(delta))
                 {
                     None => {
-                        self.pool_cooldown_failed.store(true, Ordering::Release);
                         let _ = self.admission.note_cooldown_write_failed().await;
                         tracing::error!(
                             account = %self.account.id,
                             cooldown_secs = dur.as_secs(),
-                            "cli account cooldown duration overflow; halting admission"
+                            "cli account cooldown duration overflow; halting admission for account"
                         );
                         persist_result = Err("cooldown_duration_overflow".to_string());
                     }
                     Some(target) => {
                         self.cooldown_guard.note_local_until(target);
                         if let Err(err) = self.admission.note_cooldown(target).await {
-                            self.pool_cooldown_failed.store(true, Ordering::Release);
                             tracing::error!(
                                 account = %self.account.id,
                                 error = %err,
-                                "failed to persist cli account cooldown; halting admission"
+                                "failed to persist cli account cooldown; halting admission for account"
                             );
                             persist_result = Err(err.to_string());
                         }
@@ -330,16 +326,7 @@ impl CliPool {
         Ok(Self {
             slots: Arc::new(slots),
             cursor: Arc::new(AtomicUsize::new(0)),
-            cooldown_persist_failed: Arc::new(AtomicBool::new(false)),
         })
-    }
-
-    pub(crate) fn is_cooldown_persist_failed(&self) -> bool {
-        self.cooldown_persist_failed.load(Ordering::Acquire)
-            || self
-                .slots
-                .first()
-                .is_some_and(|slot| slot.admission.is_cooldown_write_failed())
     }
 
     /// Select an eligible account slot, checking mode, schema, argv bounds, quota gate, and cooldown.
@@ -356,14 +343,6 @@ impl CliPool {
                 None,
             ));
         }
-        if self.is_cooldown_persist_failed() {
-            return Err((
-                "cooldown_persist_failed",
-                "dispatch refused: durable cooldown persistence previously failed; admission halted until gateway storage recovery"
-                    .to_string(),
-                None,
-            ));
-        }
 
         let start = self.cursor.load(Ordering::Relaxed) % len;
         let now = (records.clock)();
@@ -373,6 +352,7 @@ impl CliPool {
         let mut saw_argv_ok = false;
         let mut saw_quota_open = false;
         let mut saw_non_quota_rejection = false;
+        let mut saw_cooldown_persist_failed = false;
         let mut exhausted_account: Option<String> = None;
         let mut candidates: Vec<(u8, usize, usize, bool)> = Vec::new();
         let mut claude_schema_cache: Option<Option<String>> = None;
@@ -397,6 +377,11 @@ impl CliPool {
                 continue;
             }
             saw_argv_ok = true;
+
+            if slot.admission.is_cooldown_write_failed() {
+                saw_cooldown_persist_failed = true;
+                continue;
+            }
 
             let mut refreshed_in_rank = false;
             if requires_quota_gate(acc) {
@@ -459,15 +444,11 @@ impl CliPool {
                 }
             }
             if let Ok(_gate) = slot.admission.send_gate().await {
-                if self.is_cooldown_persist_failed() {
+                if slot.admission.is_cooldown_write_failed() {
+                    saw_cooldown_persist_failed = true;
                     drop(_gate);
                     drop(permit);
-                    return Err((
-                        "cooldown_persist_failed",
-                        "dispatch refused: durable cooldown persistence previously failed; admission halted until gateway storage recovery"
-                            .to_string(),
-                        None,
-                    ));
+                    continue;
                 }
                 let check_now = (records.clock)();
                 let on_cooldown = slot.cooldown_guard.is_active(check_now)
@@ -508,7 +489,6 @@ impl CliPool {
                 account: slot.config.clone(),
                 admission: slot.admission.clone(),
                 cooldown_guard: slot.cooldown_guard.clone(),
-                pool_cooldown_failed: self.cooldown_persist_failed.clone(),
                 permit: Some(permit),
                 claude_json_schema,
             });
@@ -546,6 +526,16 @@ impl CliPool {
                 "invalid_input",
                 format!(
                     "request exceeds command-line argument limit for family {}",
+                    req.family
+                ),
+                None,
+            ));
+        }
+        if saw_cooldown_persist_failed && !saw_non_quota_rejection && exhausted_account.is_none() {
+            return Err((
+                "cooldown_persist_failed",
+                format!(
+                    "dispatch refused: durable cooldown persistence previously failed for eligible accounts in family {}; admission halted for affected accounts until gateway storage recovery",
                     req.family
                 ),
                 None,
@@ -1233,7 +1223,8 @@ async fn run_invocation_stream(
     }
 
     if let Ok(_gate) = lease.admission.send_gate().await {
-        if state.pool.is_cooldown_persist_failed() {
+        if lease.admission.is_cooldown_write_failed() {
+            let account_id = lease.account.id.clone();
             reader_task.abort();
             cancel_monitor.abort();
             drop(_gate);
@@ -1241,8 +1232,9 @@ async fn run_invocation_stream(
             drop(lease);
             return Err((
                 "cooldown_persist_failed".to_string(),
-                "dispatch refused: durable cooldown persistence previously failed; admission halted until gateway storage recovery"
-                    .to_string(),
+                format!(
+                    "dispatch refused: durable cooldown persistence previously failed for account {account_id}; admission halted for this account until gateway storage recovery"
+                ),
             ));
         }
         let check_now = (state.records.clock)();
@@ -1393,7 +1385,7 @@ async fn run_invocation_stream(
                 return Err((
                     "cooldown_persist_failed".to_string(),
                     format!(
-                        "provider finished with status={} (request_id={request_id}), but durable cooldown persistence failed for account {account_id} ({err}); admission halted until gateway recovery",
+                        "provider finished with status={} (request_id={request_id}), but durable cooldown persistence failed for account {account_id} ({err}); admission halted for account {account_id} until gateway recovery",
                         outcome.status
                     ),
                 ));
@@ -1441,7 +1433,7 @@ async fn run_invocation_stream(
                 (true, Some(err)) => Err((
                     "cooldown_persist_failed".to_string(),
                     format!(
-                        "{}; durable cooldown persistence failed for account {account_id} (request_id={request_id}, {err}); admission halted until gateway recovery",
+                        "{}; durable cooldown persistence failed for account {account_id} (request_id={request_id}, {err}); admission halted for account {account_id} until gateway recovery",
                         failure.message
                     ),
                 )),
@@ -1699,6 +1691,58 @@ mod tests {
             .unwrap();
         assert_eq!(code, "quota_exhausted");
         assert_eq!(exhausted_acct.as_deref(), Some("default/codex-1"));
+    }
+
+    #[tokio::test]
+    async fn cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = Runtime::open(RuntimeConfig {
+            state_dir: Some(state_dir),
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+
+        let a1 = test_account("agy-1", DriverKind::AgyPrint);
+        let a2 = test_account("agy-2", DriverKind::AgyPrint);
+        let cli_cfg = CliConfig {
+            socket_path: dir.path().join("cli.sock"),
+            group_readable: false,
+            max_connections: 8,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![a1.clone(), a2.clone()],
+        };
+        let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
+        let records = Records::open(&gw_cfg, Arc::new(chrono::Utc::now)).unwrap();
+        let pool = CliPool::open(&[a1, a2], &runtime).unwrap();
+
+        pool.slots[0]
+            .admission
+            .note_cooldown_write_failed()
+            .await
+            .unwrap();
+
+        let lease = pool
+            .acquire(&test_invoke("agy", Mode::Stateless), &records)
+            .await
+            .expect("healthy sibling agy-2 must remain selectable");
+        assert_eq!(lease.account.id, "agy-2");
+        drop(lease);
+
+        pool.slots[1]
+            .admission
+            .note_cooldown_write_failed()
+            .await
+            .unwrap();
+        let (code, _, _) = pool
+            .acquire(&test_invoke("agy", Mode::Stateless), &records)
+            .await
+            .err()
+            .expect("all accounts failed cooldown persistence must return cooldown_persist_failed");
+        assert_eq!(code, "cooldown_persist_failed");
     }
 
     #[tokio::test]
@@ -4101,63 +4145,113 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         fs::write(&fake_agy, script).unwrap();
         fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let key_path = dir.path().join("pass.key");
-        fs::write(&key_path, "secret-token").unwrap();
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let fake_claude = dir.path().join("fake-claude-independent-ok.sh");
+        fs::write(
+            &fake_claude,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":5,\"num_turns\":1,\"result\":\"independent-cli-ok\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key_path_a1 = dir.path().join("pass_a1.key");
+        fs::write(&key_path_a1, "secret-token-a1").unwrap();
+        fs::set_permissions(&key_path_a1, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let key_path_a2 = dir.path().join("pass_a2.key");
+        fs::write(&key_path_a2, "secret-token-a2").unwrap();
+        fs::set_permissions(&key_path_a2, fs::Permissions::from_mode(0o600)).unwrap();
 
         let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_addr = mock_listener.local_addr().unwrap();
-        let upstream_hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = upstream_hits.clone();
+        let a1_hits = Arc::new(AtomicUsize::new(0));
+        let a2_hits = Arc::new(AtomicUsize::new(0));
+        let a1_srv = a1_hits.clone();
+        let a2_srv = a2_hits.clone();
         let mock_task = tokio::spawn(async move {
             while let Ok((mut sock, _)) = mock_listener.accept().await {
-                hits_srv.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_head = String::from_utf8_lossy(&buf[..n]);
+                if req_head.starts_with("POST /a1 ") {
+                    a1_srv.fetch_add(1, Ordering::SeqCst);
+                } else if req_head.starts_with("POST /a2 ") {
+                    a2_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let sse_body = b"data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sse_body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.write_all(sse_body).await;
                 let _ = sock.shutdown().await;
             }
         });
 
         let cli_sock = dir.path().join("harness.sock");
         let pass_sock = dir.path().join("pass.sock");
-        let mut acc = test_account("a1", DriverKind::AgyPrint);
-        acc.max_in_flight = 1;
-        acc.cooldown_secs = 60;
-        acc.binary = Some(fake_agy);
+        let health_path = dir.path().join("health.json");
+
+        let mut acc1 = test_account("a1", DriverKind::AgyPrint);
+        acc1.max_in_flight = 1;
+        acc1.cooldown_secs = 60;
+        acc1.binary = Some(fake_agy);
+
+        let mut acc2 = test_account("a2", DriverKind::Claude);
+        acc2.family = "claude".into();
+        acc2.max_in_flight = 1;
+        acc2.cooldown_secs = 60;
+        acc2.binary = Some(fake_claude);
+
         let cli_cfg = CliConfig {
             socket_path: cli_sock.clone(),
             group_readable: false,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
-            accounts: vec![acc],
+            accounts: vec![acc1, acc2],
         };
         let mut gw_cfg = base_gateway_config(dir.path(), cli_cfg);
         gw_cfg.passthrough = serde_json::from_value(serde_json::json!({
             "socket_path": pass_sock.clone(),
+            "health_path": health_path.clone(),
             "max_connections": 8,
-            "routes": [{
-                "name": "responses",
-                "tenant": "default",
-                "account": "a1",
-                "account_sharing_key": null,
-                "method": "post",
-                "path": "/v1/responses",
-                "destination": "https://provider.invalid/answer",
-                "secret": {"backend": "owner_only_file", "path": key_path},
-                "stream": "openai_responses",
-                "forward_headers": ["content-type"],
-                "max_request_bytes": 4096,
-                "max_response_bytes": 4096,
-                "max_in_flight": 1,
-                "requests_per_minute": null,
-                "idle_timeout_seconds": 1
-            }]
+            "routes": [
+                {
+                    "name": "responses_a1",
+                    "tenant": "default",
+                    "account": "a1",
+                    "account_sharing_key": null,
+                    "method": "post",
+                    "path": "/v1/responses-a1",
+                    "destination": "https://provider.invalid/a1",
+                    "secret": {"backend": "owner_only_file", "path": key_path_a1},
+                    "stream": "openai_responses",
+                    "forward_headers": ["content-type"],
+                    "max_request_bytes": 4096,
+                    "max_response_bytes": 4096,
+                    "max_in_flight": 1,
+                    "requests_per_minute": null,
+                    "idle_timeout_seconds": 1
+                },
+                {
+                    "name": "responses_a2",
+                    "tenant": "default",
+                    "account": "a2",
+                    "account_sharing_key": null,
+                    "method": "post",
+                    "path": "/v1/responses-a2",
+                    "destination": "https://provider.invalid/a2",
+                    "secret": {"backend": "owner_only_file", "path": key_path_a2},
+                    "stream": "openai_responses",
+                    "forward_headers": ["content-type"],
+                    "max_request_bytes": 4096,
+                    "max_response_bytes": 4096,
+                    "max_in_flight": 1,
+                    "requests_per_minute": null,
+                    "idle_timeout_seconds": 1
+                }
+            ]
         }))
         .unwrap();
         let mut gateway = Gateway::open(gw_cfg).unwrap();
@@ -4180,35 +4274,47 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         let cli_listener = bind(&gateway).unwrap().unwrap();
         let pass_listener = crate::passthrough::bind(&gateway).unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let pass_stop_tx = stop_tx.clone();
         let mut pass_stop_rx = stop_rx.clone();
         let pass_gw = gateway.clone();
-        let pass_task = tokio::spawn(crate::passthrough::serve_until(
-            pass_gw,
-            pass_listener,
-            async move {
-                while !*pass_stop_rx.borrow() {
-                    if pass_stop_rx.changed().await.is_err() {
-                        break;
+        let pass_task = tokio::spawn(async move {
+            let res = crate::passthrough::serve_until(
+                pass_gw,
+                pass_listener,
+                async move {
+                    while !*pass_stop_rx.borrow() {
+                        if pass_stop_rx.changed().await.is_err() {
+                            break;
+                        }
                     }
-                }
-                Ok(())
-            },
-            crate::passthrough::current_uid(),
-        ));
+                    Ok(())
+                },
+                crate::passthrough::current_uid(),
+            )
+            .await;
+            let _ = pass_stop_tx.send(true);
+            res
+        });
+        let cli_stop_tx = stop_tx.clone();
         let mut cli_stop_rx = stop_rx;
-        let cli_task = tokio::spawn(serve_until(
-            gateway,
-            cli_listener,
-            async move {
-                while !*cli_stop_rx.borrow() {
-                    if cli_stop_rx.changed().await.is_err() {
-                        break;
+        let cli_task = tokio::spawn(async move {
+            let res = serve_until(
+                gateway,
+                cli_listener,
+                async move {
+                    while !*cli_stop_rx.borrow() {
+                        if cli_stop_rx.changed().await.is_err() {
+                            break;
+                        }
                     }
-                }
-                Ok(())
-            },
-            false,
-        ));
+                    Ok(())
+                },
+                false,
+            )
+            .await;
+            let _ = cli_stop_tx.send(true);
+            res
+        });
 
         let err1 = HarnessClient::invoke(
             &cli_sock,
@@ -4248,6 +4354,44 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         assert_eq!(status_row.0, 502);
         drop(outbox_conn);
 
+        // Health snapshot must remain live ("running"), mark only responses_a1 unavailable with
+        // admission_error="cooldown_persist_failed", and both listeners must remain running.
+        let health_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut published_health: Option<serde_json::Value> = None;
+        while tokio::time::Instant::now() < health_deadline {
+            if let Ok(bytes) = fs::read(&health_path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && val["routes"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|r| r["name"] == "responses_a1"))
+                    .and_then(|r| r["admission_error"].as_str())
+                    == Some("cooldown_persist_failed")
+            {
+                published_health = Some(val);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let health = published_health.expect(
+            "health.json must mark affected route admission_error=cooldown_persist_failed without closing listeners",
+        );
+        assert_eq!(health["state"], "running");
+        let routes = health["routes"].as_array().unwrap();
+        let r_a1 = routes.iter().find(|r| r["name"] == "responses_a1").unwrap();
+        let r_a2 = routes.iter().find(|r| r["name"] == "responses_a2").unwrap();
+        assert!(
+            !r_a1["cooldown_until"].is_null(),
+            "affected route must report intended cooldown_until alongside admission_error: {r_a1}"
+        );
+        assert!(
+            r_a2.get("admission_error").is_none() && r_a2["cooldown_until"].is_null(),
+            "independent route must stay healthy: {r_a2}"
+        );
+        assert!(
+            !pass_task.is_finished() && !cli_task.is_finished(),
+            "neither listener may exit after one account's cooldown write fails"
+        );
+
         let err2 = HarnessClient::invoke(
             &cli_sock,
             &ws,
@@ -4279,30 +4423,84 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             "second dispatch must never spawn CLI after cooldown persistence failure"
         );
 
-        // Shared HTTP passthrough on the same account must also refuse admission without sending upstream.
-        let mut pass_stream = tokio::net::UnixStream::connect(&pass_sock).await.unwrap();
-        pass_stream
+        // Shared HTTP passthrough on the affected account must return HTTP 503 with cooldown_persist_failed
+        // and send zero upstream requests.
+        let mut pass_stream_a1 = tokio::net::UnixStream::connect(&pass_sock).await.unwrap();
+        pass_stream_a1
             .write_all(
-                b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"model\":\"m1\"}",
+                b"POST /v1/responses-a1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"model\":\"m1\"}",
             )
             .await
             .unwrap();
-        let mut resp_bytes = Vec::new();
-        pass_stream.read_to_end(&mut resp_bytes).await.unwrap();
-        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        let mut resp_a1 = Vec::new();
+        pass_stream_a1.read_to_end(&mut resp_a1).await.unwrap();
+        let text_a1 = String::from_utf8_lossy(&resp_a1);
         assert!(
-            !resp_text.starts_with("HTTP/1.1 200"),
-            "HTTP passthrough must not succeed on shared account after native cooldown write fails: {resp_text}"
+            text_a1.starts_with("HTTP/1.1 503 ")
+                && text_a1.contains(r#"{"error":{"code":"cooldown_persist_failed"}}"#),
+            "affected HTTP passthrough must return HTTP 503 cooldown_persist_failed, got: {text_a1}"
         );
         assert_eq!(
-            upstream_hits.load(Ordering::SeqCst),
+            a1_hits.load(Ordering::SeqCst),
             0,
-            "HTTP passthrough must send zero upstream requests on shared account after native cooldown write fails"
+            "HTTP passthrough must send zero upstream requests on affected account"
+        );
+
+        // Independent native CLI account a2 (claude) must continue working normally.
+        let ok_cli_a2 = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-independent-a2-cli"),
+            InvokeRequest {
+                family: "claude".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "independent".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .expect("independent native account a2 must still admit requests");
+        assert_eq!(ok_cli_a2.status, "success");
+        assert_eq!(ok_cli_a2.response, "independent-cli-ok");
+
+        // Independent HTTP passthrough route responses_a2 must continue reaching upstream normally.
+        let mut pass_stream_a2 = tokio::net::UnixStream::connect(&pass_sock).await.unwrap();
+        pass_stream_a2
+            .write_all(
+                b"POST /v1/responses-a2 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"model\":\"m2\"}",
+            )
+            .await
+            .unwrap();
+        let mut resp_a2 = Vec::new();
+        pass_stream_a2.read_to_end(&mut resp_a2).await.unwrap();
+        let text_a2 = String::from_utf8_lossy(&resp_a2);
+        assert!(
+            text_a2.starts_with("HTTP/1.1 200 "),
+            "independent HTTP passthrough route must succeed with 200, got: {text_a2}"
+        );
+        assert_eq!(
+            a2_hits.load(Ordering::SeqCst),
+            1,
+            "independent HTTP passthrough route must reach upstream"
         );
 
         let _ = stop_tx.send(true);
         mock_task.abort();
         pass_task.await.unwrap().unwrap();
+        let stopped_health: serde_json::Value =
+            serde_json::from_slice(&fs::read(&health_path).unwrap()).unwrap();
+        assert_eq!(stopped_health["state"], "stopping");
+        let stopped_a1 = stopped_health["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "responses_a1")
+            .unwrap();
+        assert_eq!(stopped_a1["admission_error"], "cooldown_persist_failed");
         assert!(
             matches!(cli_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
             "clean shutdown must return StateUnavailable after cooldown persistence failure"
