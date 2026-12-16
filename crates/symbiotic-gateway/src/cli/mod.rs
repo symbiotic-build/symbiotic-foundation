@@ -119,6 +119,16 @@ impl CliAccountConfig {
     pub fn record_account(&self) -> String {
         format!("{}/{}", self.tenant, self.id)
     }
+
+    /// Runtime admission identity (`cli:<family>`) for this configured account.
+    pub(crate) fn identity(&self) -> BindingIdentity {
+        BindingIdentity::new(
+            &self.tenant,
+            format!("cli:{}", self.family),
+            "cli-v1",
+            &self.id,
+        )
+    }
 }
 
 fn default_max_connections() -> usize {
@@ -185,12 +195,7 @@ pub(crate) fn validate(
         }
         // Co-hosting a native CLI account with a passthrough route sharing the same
         // unshared `(tenant, account)` is supported only when both use matching unpaced policies.
-        let cli_identity = BindingIdentity::new(
-            &acc.tenant,
-            format!("cli:{}", acc.family),
-            "cli-v1",
-            &acc.id,
-        );
+        let cli_identity = acc.identity();
         let scope = symbiotic_ai_runtime::account_scope(&cli_identity, None)
             .map_err(|_| GatewayError::InvalidRequest)?;
         if let Some(&(max_in_flight, rpm, burst)) = passthrough_policies.get(&scope)
@@ -256,12 +261,7 @@ impl CliPool {
     pub fn open(accounts: &[CliAccountConfig], runtime: &Runtime) -> Result<Self, GatewayError> {
         let mut slots = Vec::with_capacity(accounts.len());
         for acc in accounts {
-            let identity = BindingIdentity::new(
-                &acc.tenant,
-                format!("cli:{}", acc.family),
-                "cli-v1",
-                &acc.id,
-            );
+            let identity = acc.identity();
             let policy = ModelQueueConfig {
                 max_in_flight: acc.max_in_flight,
                 ..Default::default()
@@ -640,16 +640,7 @@ async fn serve_connection(
     tokio::pin!(conn);
     tokio::select! {
         _ = &mut conn => {}
-        _ = async {
-            loop {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                if shutdown_rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-        } => {
+        _ = drivers::wait_cancelled(&mut shutdown_rx) => {
             conn.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(Duration::from_secs(1), &mut conn).await;
         }
@@ -719,12 +710,6 @@ async fn handle_request(
                 "gateway_stopping",
             ));
         };
-        if *shutdown_rx.borrow() {
-            return Ok(simple_json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "gateway_stopping",
-            ));
-        }
         while set.try_join_next().is_some() {}
         let inv_state = state.clone();
         set.spawn(async move {
@@ -923,7 +908,7 @@ async fn run_invocation_stream(
                         handle.deliver_response(&id, status, body);
                     }
                 }
-                ClientFrame::Cancel => {
+                ClientFrame::Cancel {} => {
                     let _ = cancel_reader_tx.send(true);
                     return;
                 }
@@ -944,16 +929,7 @@ async fn run_invocation_stream(
             _ = tx_closed_probe.closed() => {
                 let _ = watch_tx.send(true);
             }
-            _ = async {
-                loop {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    if shutdown_rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                }
-            } => {
+            _ = drivers::wait_cancelled(&mut shutdown_rx) => {
                 let _ = watch_tx.send(true);
             }
         }
@@ -1694,6 +1670,137 @@ done
     }
 
     #[tokio::test]
+    async fn full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 9 files under 2 MiB each produce > 17 MiB total (> 16 MiB frame limit) from search_files.
+        let line_payload = format!("needle {}\n", "x".repeat(1_950_000));
+        for i in 0..9 {
+            fs::write(ws.join(format!("big-{i}.txt")), &line_payload).unwrap();
+        }
+
+        let rpc_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "search_files",
+                "arguments": {
+                    "pattern": "needle"
+                }
+            }
+        });
+        let payload_file = dir.path().join("mcp-oversized-search.json");
+        fs::write(&payload_file, serde_json::to_vec(&rpc_req).unwrap()).unwrap();
+
+        let fake_agy = dir.path().join("fake-agy-oversized.sh");
+        let resp_capture = dir.path().join("tool-resp.json");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      MCP_URL=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      TOKEN=$(printf '%s' "$line" | sed -n 's/.*"value":"Bearer \([^"]*\)".*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      curl -sS -X POST "$MCP_URL" \
+        -H "Authorization: Bearer $TOKEN" \
+        -H "Content-Type: application/json" \
+        --data-binary @"{payload}" > "{capture}"
+      printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","response":"captured-compact-error","usage":{{"inputTokens":1,"outputTokens":1,"totalTokens":2}}}}}}\n'
+      ;;
+  esac
+done
+"#,
+            payload = payload_file.display(),
+            capture = resp_capture.display(),
+        );
+        fs::write(&fake_agy, script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock_dir = dir.path().join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut acc = test_account("agy-oversized", DriverKind::AgyAcp);
+        acc.binary = Some(fake_agy);
+        acc.default_model = Some("gemini-4-carbon-low".into());
+        let cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: sock_dir.join("harness.sock"),
+                group_readable: false,
+                max_connections: 16,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![acc],
+            },
+        );
+        let gateway = Gateway::open(cfg.clone()).unwrap();
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let gw_clone = gateway.clone();
+        let srv_task = tokio::spawn(async move {
+            serve_until(
+                gw_clone,
+                listener,
+                async move {
+                    let _ = (&mut stop_rx).await;
+                    Ok(())
+                },
+                false,
+            )
+            .await
+        });
+
+        let res = HarnessClient::invoke(
+            &cfg.cli.as_ref().unwrap().socket_path,
+            &ws,
+            Some("run-oversized-reply"),
+            InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::McpBridge,
+                prompt: "trigger oversized search reply".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(20),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.response, "captured-compact-error");
+        let captured: serde_json::Value =
+            serde_json::from_slice(&fs::read(&resp_capture).unwrap()).unwrap();
+        assert_eq!(
+            captured,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "error": {
+                    "code": -32000,
+                    "message": "tool_response_too_large"
+                }
+            })
+        );
+
+        let _ = stop_tx.send(());
+        srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn gateway_cli_socket_enforces_saturation_and_cooldown_refusals() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("workspace");
@@ -1964,7 +2071,14 @@ sleep 10
         let (tx2, resp2, conn2) = open_raw("run-drain-pending").await;
         let mut reader2 = NdjsonReader::new(resp2.into_body(), MAX_NDJSON_FRAME_BYTES);
 
-        // 3. Trigger clean shutdown while stream1 is active and stream2 is accepted pre-dispatch.
+        // 3. Hold an independent SQLite write lock on outbox.sqlite before triggering shutdown so
+        // serve_until cannot return until outbox flush actually commits the cancelled record.
+        let outbox_db_path = cfg.state_dir.join("outbox.sqlite");
+        let lock_conn = rusqlite::Connection::open(&outbox_db_path).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        // Trigger clean shutdown while stream1 is active, stream2 is accepted pre-dispatch, and
+        // outbox.sqlite is write-locked.
         let _ = stop_tx.send(());
 
         // Stream1 was already dispatched -> must terminate with uncertain `driver_failed` (NOT gateway_stopping).
@@ -2022,6 +2136,16 @@ sleep 10
         .unwrap();
         assert_eq!(err2, "gateway_stopping");
 
+        // While the independent SQLite write transaction is still held, serve_until must stay open
+        // waiting on its outbox flush rather than returning early.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !srv_task.is_finished(),
+            "serve_until returned before outbox.sqlite write lock released"
+        );
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        drop(lock_conn);
+
         srv_task.await.unwrap().unwrap();
         conn1.abort();
         conn2.abort();
@@ -2045,18 +2169,20 @@ sleep 10
         .await
         .unwrap_err();
 
-        // Exactly one child spawned, and its cancelled record was persisted & flushed before stop returned.
+        // Exactly one child spawned, and its cancelled record was persisted & committed to SQLite
+        // before stop returned (verified directly via a fresh Connection, bypassing in-memory outbox).
         let spawns = fs::read_to_string(&spawns_log).unwrap();
         assert_eq!(spawns.lines().count(), 1);
-        let (_, rec_json) = gateway
-            .cli_state()
-            .unwrap()
-            .records
-            .outbox
-            .first()
-            .await
-            .unwrap()
-            .expect("shutdown must flush in-flight cancelled record before returning");
+        let verify_conn = rusqlite::Connection::open(&outbox_db_path).unwrap();
+        let rec_json: String = verify_conn
+            .query_row(
+                "SELECT record FROM outbox ORDER BY seq LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect(
+                "shutdown must commit in-flight cancelled record to outbox.sqlite before returning",
+            );
         let parsed: serde_json::Value = serde_json::from_str(&rec_json).unwrap();
         assert_eq!(parsed["status"], 499);
         assert_eq!(parsed["usage"]["normalized"]["input_tokens"], 5);
@@ -2332,11 +2458,14 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         // Bind Core later with an exhausted budget for default/codex-1.
         let core_sock = cfg.core_socket_path.clone();
         let core_listener = tokio::net::UnixListener::bind(&core_sock).unwrap();
+        let matched_lookups = Arc::new(AtomicUsize::new(0));
+        let core_matched_lookups = Arc::clone(&matched_lookups);
         let core_task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = core_listener.accept().await else {
                     break;
                 };
+                let matched_count = Arc::clone(&core_matched_lookups);
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
                     loop {
@@ -2353,6 +2482,9 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
                             == Some("budget.get")
                             && req_val.pointer("/args/account").and_then(|v| v.as_str())
                                 == Some("default/codex-1");
+                        if matched {
+                            matched_count.fetch_add(1, Ordering::Relaxed);
+                        }
                         let reset = chrono::Utc::now() + chrono::Duration::hours(2);
                         let now = chrono::Utc::now();
                         let budgets = if matched {
@@ -2450,6 +2582,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         let parsed: serde_json::Value = serde_json::from_str(&record_json).unwrap();
         assert_eq!(parsed["status"], 402);
         assert_eq!(parsed["refused"], "quota_exhausted");
+        assert_eq!(parsed["account"], "default/codex-1");
+        assert!(
+            matched_lookups.load(Ordering::Relaxed) >= 1,
+            "expected fake Core to serve at least one matched budget.get lookup"
+        );
 
         let _ = stop_tx.send(());
         srv_task.await.unwrap().unwrap();

@@ -304,22 +304,25 @@ HTTP passthrough:
 
 ### Complete Direct Setup Example
 
-1. Run both `symbiotic-gateway` and direct `symbiotic-harness` invocations as
-   the **same UID / service user** (matching the `0700` directories and `0600`
-   socket). Provision gateway directories, create a sample workspace file
-   (`/tmp/demo-workspace/hello.txt`), sign into `agy` under
-   `/var/lib/symbiotic-gateway/homes/agy-1`, and write a `0600` config:
+1. **Administrator provisioning:** Create (or choose) the dedicated service user
+   and group that own the gateway and direct worker invocations, create
+   `0750` `/etc/symbiotic` and `0700` `/var/lib/symbiotic-gateway/{state,run,runtime,homes/agy-1}`
+   owned by that service user, and install `/etc/symbiotic/gateway.json` (`0600`
+   owned by the service user, pointing `core_socket_path` at the running
+   `symbiotic-core-service` socket):
 
 ```sh
-install -d -m 0700 \
+# Run as root / host administrator
+install -d -m 0750 -o root -g symbiotic-gateway /etc/symbiotic
+install -d -m 0700 -o symbiotic-gateway -g symbiotic-gateway \
   /var/lib/symbiotic-gateway/state \
   /var/lib/symbiotic-gateway/run \
   /var/lib/symbiotic-gateway/runtime \
   /var/lib/symbiotic-gateway/homes/agy-1
-install -d -m 0750 /etc/symbiotic
-install -d -m 0755 /tmp/demo-workspace
-printf 'hello from spaceport\n' > /tmp/demo-workspace/hello.txt
+install -m 0600 -o symbiotic-gateway -g symbiotic-gateway /dev/null /etc/symbiotic/gateway.json
 ```
+
+Write `/etc/symbiotic/gateway.json`:
 
 ```json
 {
@@ -352,28 +355,53 @@ printf 'hello from spaceport\n' > /tmp/demo-workspace/hello.txt
 }
 ```
 
-2. Launch `symbiotic-gateway`, wait for the listener socket to accept
-   connections, and invoke the worker against `/tmp/demo-workspace`:
+2. **Service-user startup and invocation:** As the `symbiotic-gateway` service
+   user (same UID owning the `0700` state/run directories and `0600` socket),
+   create `/tmp/demo-workspace/hello.txt`, sign into `agy` under
+   `HOME=/var/lib/symbiotic-gateway/homes/agy-1`, start `symbiotic-gateway`,
+   verify process liveness plus a live Unix-socket `connect()` readiness probe,
+   and run `symbiotic-harness`:
 
 ```sh
+install -d -m 0755 /tmp/demo-workspace
+printf 'hello from spaceport\n' > /tmp/demo-workspace/hello.txt
+HOME=/var/lib/symbiotic-gateway/homes/agy-1 agy auth login
+
 symbiotic-gateway /etc/symbiotic/gateway.json &
+GATEWAY_PID=$!
+READY=0
 for _ in $(seq 1 50); do
-  [ -S /var/lib/symbiotic-gateway/run/harness.sock ] && break
+  kill -0 "$GATEWAY_PID" 2>/dev/null || exit 1
+  if python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.close()' \
+    /var/lib/symbiotic-gateway/run/harness.sock 2>/dev/null; then
+    READY=1
+    break
+  fi
   sleep 0.1
 done
-[ -S /var/lib/symbiotic-gateway/run/harness.sock ] || exit 1
+[ "$READY" -eq 1 ] || exit 1
 
 symbiotic-harness run \
   --socket /var/lib/symbiotic-gateway/run/harness.sock \
   --workspace /tmp/demo-workspace \
   --family agy \
   --mode mcp-bridge \
+  --run-id demo-run-1 \
   --prompt "Read hello.txt and summarize"
-# Exits 0 and prints the assistant response (or `--json` HarnessResult) after
-# enqueuing a `cli-<uuid>` RequestRecord to `outbox.sqlite`; asynchronous SQLite
-# commit and Core delivery acknowledgement follow in the background drain
-# (#request-records-and-the-quota-gate), or flush on clean gateway shutdown.
 ```
+
+Passing `--run-id demo-run-1` sets the `x-symbiotic-run` header, which
+`symbiotic-gateway` propagates onto `RequestRecord.job_id` for Core accounting
+correlation (omitting `--run-id` falls back to the validated `x-symbiotic-machine`
+header label), while each invocation assigns a restart-unique `cli-<uuid>`
+`request_id`. `symbiotic-harness run` exits `0` and prints the assistant
+response (or `--json` `HarnessResult`) right after `symbiotic-gateway` emits
+`ServerFrame::Completed` and enqueues the `RequestRecord` to the in-memory
+outbox queue. Background SQLite commit and `symbiotic-core-service` delivery
+acknowledgement proceed asynchronously in `Records::run()`
+([Request records and the quota gate](#request-records-and-the-quota-gate)), and
+clean gateway shutdown (`SIGTERM`/`SIGINT`) drains active invocations and calls
+`outbox.flush().await` to commit queued rows to `outbox.sqlite` before exiting.
 
 For Spaceport hops, provision `cli.socket_path` in a `0750`/`02750` group-shared
 directory with `group_readable: true`, point `spaceport-control`'s
@@ -395,11 +423,16 @@ directory with `group_readable: true`, point `spaceport-control`'s
     `invalid_input`: permanent for the current config/request; fix gateway config
     or caller arguments before retrying.
   - `quota_exhausted`: wait for the provider window reset, route via an
-    authorized alternate account, or submit
-    [Core `decision.answer`](../../crates/symbiotic-core-service/src/budgets.rs#L304)
-    with answer `allow_over_limit` against the open exhaustion decision (setting
-    `over_limit_allowed: true` on the budget; gateway route config edits do not
-    clear Core-owned exhaustion).
+    authorized alternate account, or query Core
+    [`budget.get`](../symbiotic-core-service/README.md#budgetget) (`{"call":"budget.get","args":{"account":"<tenant>/<account>"}}`)
+    to inspect `open_decision_ids` and answer the exhaustion decision via Core
+    [`decision.answer`](../symbiotic-core-service/README.md#decisionanswer)
+    (implementation in
+    [`budgets.rs`](../../crates/symbiotic-core-service/src/budgets.rs#L304)) with
+    `{decision_id, revision, answer: {"kind": "option", "optionId": "allow_over_limit"}, answered_by: {"id": "<operator>", "kind": "human", "displayName": "<Operator>"}}`.
+    `allow_over_limit` sets `over_limit_allowed: true` only for the active
+    exhaustion window (resetting on window reset and permitting Codex credit
+    spend); gateway route config edits do not clear Core-owned exhaustion.
   - `gateway_stopping`: emitted **only** for pre-dispatch refusals while the
     listener is shutting down (no CLI child or tool work started); wait for the
     replacement listener before resubmitting.
@@ -411,40 +444,41 @@ directory with `group_readable: true`, point `spaceport-control`'s
     inspect workspace state and Core records before starting a new invocation.
 - **Verification matrix (executable `cargo test` selectors):**
   - Wire codec & validation (`cargo test --locked -p symbiotic-harness`, also paired with `-p symbiotic-model`):
-    `protocol::tests::client_and_server_frames_match_wire_json_contract`,
-    `protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`.
+    [`protocol::tests::client_and_server_frames_match_wire_json_contract`](../symbiotic-harness/src/protocol.rs#L253),
+    [`protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`](../symbiotic-harness/src/protocol.rs#L408).
   - Worker confinement, 16 MiB bounded encoder, exact-200/201 search caps, shell bounds & seeded scrubbing / observable FIFO group kill (`cargo test --locked -p symbiotic-harness`):
-    `tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`,
-    `tests::worker_mcp_server_exercises_all_tools`,
-    `tests::encode_ndjson_line_stops_at_frame_limit_without_over_allocating`,
-    `tests::search_files_reports_incomplete_when_match_bound_reached`,
-    `tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`,
-    `tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`,
-    `tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`,
-    `tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`
-    (spawns `tests::scrub_and_pgroup_child_entrypoint`).
+    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1036),
+    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1061),
+    [`tests::encode_ndjson_line_bounds_capacity_and_stops_before_full_overflow`](../symbiotic-harness/src/lib.rs#L1321),
+    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1165),
+    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1225),
+    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1259),
+    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1286),
+    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1397)
+    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1422)).
   - Gateway config, shared-account policy & quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
-    `cli::tests::driver_kind_deserializes_canonical_documented_names`,
-    `cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`,
-    `cli::tests::cli_config_validates_shared_account_policies_with_passthrough`,
-    `cli::tests::cli_pool_classifies_unsupported_requests_and_accounts`,
-    `gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_args`.
-  - Full-duplex MCP bridge, 2 MiB escape-heavy wire write & restart-unique outbox records (`cargo test --locked -p symbiotic-gateway cli::`):
-    `cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`,
-    `cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`.
+    [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1150),
+    [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1170),
+    [`cli::tests::cli_config_validates_shared_account_policies_with_passthrough`](src/cli/mod.rs#L1492),
+    [`cli::tests::cli_pool_classifies_unsupported_requests_and_accounts`](src/cli/mod.rs#L1218),
+    [`gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_args`](tests/cli_quota.rs#L6).
+  - Full-duplex MCP bridge, 2 MiB escape-heavy wire write, oversized-reply compact error fallback & restart-unique outbox records (`cargo test --locked -p symbiotic-gateway cli::`):
+    [`cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`](src/cli/mod.rs#L1316),
+    [`cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`](src/cli/mod.rs#L1554),
+    [`cli::tests::full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit`](src/cli/mod.rs#L1673).
   - Saturation, deterministic sibling cooldown persistence, account-matched Core quota gate & closed-gate offline throttling (`cargo test --locked -p symbiotic-gateway cli::`):
-    `cli::tests::codex_cli_account_honors_quota_gate_refusal`,
-    `cli::tests::gateway_cli_socket_enforces_saturation_and_cooldown_refusals`,
-    `cli::tests::gateway_cli_codex_quota_refusal_via_core_socket_and_offline_recovery`,
-    `cli::tests::gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_restart`.
+    [`cli::tests::codex_cli_account_honors_quota_gate_refusal`](src/cli/mod.rs#L1267),
+    [`cli::tests::gateway_cli_socket_enforces_saturation_and_cooldown_refusals`](src/cli/mod.rs#L1804),
+    [`cli::tests::gateway_cli_codex_quota_refusal_via_core_socket_and_offline_recovery`](src/cli/mod.rs#L2412),
+    [`cli::tests::gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_restart`](src/cli/mod.rs#L2192).
   - Timeout error code, partial usage capture & pre-dispatch vs post-dispatch shutdown drain (`cargo test --locked -p symbiotic-gateway cli::`):
-    `cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`,
-    `cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`.
+    [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](src/cli/mod.rs#L2316),
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](src/cli/mod.rs#L1948).
   - Native drivers, ACP permissions, usage projection & relay bearer auth (`cargo test --locked -p symbiotic-gateway cli::`):
-    `cli::drivers::agy_acp::tests::evaluate_permission_only_allows_worker_mcp_and_local_worker_schemas`,
-    `cli::drivers::agy_acp::tests::acp_stdio_session_gates_permissions_and_collects_usage`,
-    `cli::drivers::agy_print::tests::parses_agy_print_ndjson_events`,
-    `cli::drivers::claude::tests::claude_driver_enforces_flags_on_launched_child_and_passes_prompt_via_stdin`,
-    `cli::drivers::codex::tests::codex_driver_disables_shell_reads_stdin_and_uses_read_only_sandbox`,
-    `cli::drivers::codex::tests::parses_codex_exec_jsonl_events`,
-    `cli::mcp_relay::tests::mcp_relay_enforces_bearer_and_routes_rpc`.
+    [`cli::drivers::agy_acp::tests::evaluate_permission_only_allows_worker_mcp_and_local_worker_schemas`](src/cli/drivers/agy_acp.rs#L628),
+    [`cli::drivers::agy_acp::tests::acp_stdio_session_gates_permissions_and_collects_usage`](src/cli/drivers/agy_acp.rs#L689),
+    [`cli::drivers::agy_print::tests::parses_agy_print_ndjson_events`](src/cli/drivers/agy_print.rs#L311),
+    [`cli::drivers::claude::tests::claude_driver_enforces_flags_on_launched_child_and_passes_prompt_via_stdin`](src/cli/drivers/claude.rs#L353),
+    [`cli::drivers::codex::tests::codex_driver_disables_shell_reads_stdin_and_uses_read_only_sandbox`](src/cli/drivers/codex.rs#L267),
+    [`cli::drivers::codex::tests::parses_codex_exec_jsonl_events`](src/cli/drivers/codex.rs#L333),
+    [`cli::mcp_relay::tests::mcp_relay_enforces_bearer_and_routes_rpc`](src/cli/mcp_relay.rs#L340).

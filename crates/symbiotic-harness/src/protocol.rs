@@ -150,7 +150,7 @@ pub enum ClientFrame {
         body: serde_json::Value,
     },
     /// Request cancellation of the running invocation.
-    Cancel,
+    Cancel {},
 }
 
 fn deserialize_opt_f64<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
@@ -276,7 +276,7 @@ mod tests {
                 }),
             },
         );
-        check(r#"{"type":"cancel"}"#, ClientFrame::Cancel);
+        check(r#"{"type":"cancel"}"#, ClientFrame::Cancel {});
 
         let check_server = |encoded_expected: &str, decoded_expected: ServerFrame| {
             let decoded: ServerFrame = serde_json::from_str(encoded_expected).unwrap();
@@ -361,7 +361,7 @@ mod tests {
             },
         );
         // `#[serde(tag = "type", deny_unknown_fields)]` rejects unknown fields on all payload variants.
-        // (`ClientFrame::Cancel` is a unit variant whose Serde derive matches `spaceport-core`.)
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"type":"cancel","extra":1}"#).is_err());
         assert!(
             serde_json::from_str::<ClientFrame>(
                 r#"{"type":"mcp_response","id":"1","status":200,"body":null,"extra":1}"#
