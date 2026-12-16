@@ -295,34 +295,44 @@ HTTP passthrough:
   `sync_all` + permission preservation + rename, and both `search_files` and
   `list_dir` track encoded
   output incrementally against `MAX_NDJSON_FRAME_BYTES - 4096` (`ResponseTooLarge`
-  -> JSON-RPC `-32000` `tool_response_too_large`). NDJSON frames on
+  -> JSON-RPC `-32000` `tool_response_too_large`).
+- **Relay body cap vs reply deadline, and concurrency bounds:** NDJSON frames on
   `/agent/streams/harness` and loopback HTTP `McpRelay` JSON-RPC bodies are both
   capped at **16 MiB** (`MAX_NDJSON_FRAME_BYTES` / `MAX_MCP_BODY_BYTES`) to
   accommodate worst-case JSON escaping of 2 MiB worker file writes. `edit_file`
   transmits both `target` and `replacement` in one 16 MiB request frame (targeted
   hunks fit cleanly; near-2 MiB full-file rewrites with heavy escaping can exceed
-  16 MiB and should use `write_file` or smaller hunks; `McpRelay` enforces
-  provisional per-run admission bounds before buffering or encoding request
-  payloads: up to **32** concurrent loopback TCP connections
-  (`MAX_RELAY_CONNECTIONS`) and up to **16** concurrent admitted authorized
-  requests/notifications (`MAX_PENDING_MCP_CALLS`) enforced via a shared
-  semaphore acquired right after method/path/Bearer checks and **before**
-  reading or JSON-decoding the body (excess requests and notifications fail fast
-  with HTTP `429 mcp_too_many_pending_calls`; accepted notifications and
-  whitespace-only empty bodies share that 16-permit admission cap and release
-  their permit immediately on HTTP `202 Accepted`; requests wait up to the
-  `16 MiB` limit, encode each
-  accepted `McpRequest` once into its validated NDJSON transport bytes, and
-  return HTTP `200` JSON-RPC `-32000` `tool_request_too_large` before
-  enqueueing when the frame wrapper pushes a near-limit call over 16 MiB, keeping
-  the Harness stream open so the session can retry smaller edits). Before
-  account admission, `agy-print` refuses a combined `prompt` +
+  16 MiB and should use `write_file` or smaller hunks). `McpRelay` separates body
+  buffering from its downstream reply deadline as follows:
+  1. **Admission and 16 MiB upload collection (first):** `McpRelay` enforces
+     provisional per-run admission bounds before reading or decoding request
+     payloads — up to **32** concurrent loopback TCP connections
+     (`MAX_RELAY_CONNECTIONS`) and up to **16** concurrent admitted authorized
+     requests/notifications (`MAX_PENDING_MCP_CALLS`), acquired right after
+     method/path/Bearer checks. Excess requests and notifications fail fast with
+     HTTP `429 mcp_too_many_pending_calls`. Accepted notifications and
+     whitespace-only empty bodies share that 16-permit admission cap and release
+     their permit immediately on HTTP `202 Accepted`. Accepted JSON-RPC calls
+     collect the HTTP request body up to **16 MiB** (`MAX_MCP_BODY_BYTES`,
+     bounded by byte size rather than a separate upload timer; the outer
+     invocation timeout bounds stalled sessions), decode JSON, encode
+     `McpRequest` once against `MAX_NDJSON_FRAME_BYTES` (**16 MiB**), and return
+     HTTP `200` JSON-RPC `-32000` `tool_request_too_large` before enqueueing if
+     the frame wrapper pushes a near-limit call over 16 MiB (keeping the Harness
+     stream open so the session can retry smaller edits).
+  2. **120 s reply timer (starts only after worker channel enqueue):** Only
+     **after** the worker outbound channel accepts the encoded request
+     (`tx_to_worker.send_encoded(...).await` succeeds) does `McpRelay` start its
+     independent **120 s** reply timeout (`DEFAULT_CALL_TIMEOUT` -> `HTTP 504
+     worker_mcp_timeout`).
+
+  Before account admission, `agy-print` refuses a combined `prompt` +
   `system_prompt_append` exceeding **64 KiB** (`MAX_ARGV_ELEMENT_BYTES`), and
   `claude-print` encodes inline `--json-schema` once at **64 KiB**
   (`invalid_input`).
-- **Relay vs worker tool deadline contract:** `McpRelay` starts its **120 s**
-  transport timeout when an MCP request is enqueued (`HTTP 504
-  worker_mcp_timeout`). On the worker side, `WorkerMcpServer` first acquires its
+- **Relay vs worker tool deadline contract:** `McpRelay`'s **120 s** transport
+  timeout starts once an encoded MCP request is accepted onto the worker
+  channel (`HTTP 504 worker_mcp_timeout`). On the worker side, `WorkerMcpServer` first acquires its
   bounded tool-task permit (up to **16** active tool tasks per invocation,
   `MAX_CONCURRENT_MCP_TASKS`) before entering
   `run_command`, where the `1..=120 s` timer (recommended `<= 110 s` or lower
@@ -353,9 +363,15 @@ HTTP passthrough:
     caller labels validated to `[A-Za-z0-9._-]` (non-ASCII or invalid values are
     rejected with HTTP `400` `machine_identity_invalid` / `run_identity_invalid`;
     absent `x-symbiotic-machine` defaults to `"local-worker"`).
-  - Spaceport-forwarded ingress (`group_readable: true`, `0750`/`02750` group dir
-    / `0660` socket) relies on OS group membership + Spaceport's control proxy to
-    strip client headers and inject verified `x-symbiotic-machine` and `x-symbiotic-run`.
+  - Spaceport-forwarded ingress (`group_readable: true`, socket mode `0660`)
+    requires the socket's group to match the parent directory's GID (verified at
+    bind time in [`src/server.rs`](src/server.rs#L60-L73), returning
+    `StateUnavailable` on mismatch) and relies on OS group membership plus
+    Spaceport's control proxy stripping caller headers and injecting verified
+    `x-symbiotic-machine` and `x-symbiotic-run`. Use mode **`02750` (setgid)**
+    on Linux whenever the directory's group differs from the gateway process's
+    primary/effective group (`0750` works only when the socket inherits the
+    directory's group without setgid, e.g. when they share a primary group).
   - A silent connection that opens `cli.socket_path` without opening an HTTP/2
     invocation stream closes after `io_timeout_seconds` with no invocation
     frame and releases its `max_connections` permit; once a `POST
@@ -604,63 +620,108 @@ Passing `--run-id "$RUN_ID"` sets `x-symbiotic-run`, which `symbiotic-gateway` p
 
 #### Receipt Lookup and Reconciliation
 
-Authoritative run-key sources: for direct invocations, retain `RUN_ID` from Step 12; for Spaceport-forwarded invocations, `control-host` replaces worker-supplied `x-symbiotic-run` / `--run-id` with the control-plane run identity (the exact retrieval command, audit source, and operator role for reading that control run ID are defined by the external `spaceport` deployment documentation outside this repository). Use **Procedure A** to reconstruct all attempts for a run, or **Procedure B** when debugging a single attempt identified by `request_id=cli-<uuid>`.
+Authoritative inputs before querying any store:
+- **Run key / attempt key:** for direct invocations, retain `RUN_ID` from Step 12; for Spaceport-forwarded invocations, `control-host` replaces worker-supplied `x-symbiotic-run` / `--run-id` with the control-plane run identity (the exact retrieval command, audit source, and operator role for reading that control run ID are defined by the external `spaceport` deployment documentation outside this repository). Use **Procedure A** to reconstruct all attempts for a run, or **Procedure B** when debugging a single attempt identified by `request_id=cli-<uuid>`.
+- **Target gateway & Core instance paths:** set `GATEWAY_STATE_DIR` to the affected gateway instance's configured `state_dir` (outbox path `"$GATEWAY_STATE_DIR/outbox.sqlite"`, `/var/lib/symbiotic-gateway/state` in the single-instance example above) and `CORE_STATE_DIR` to the Core state directory serving that gateway's configured `core_socket_path` (`/var/lib/symbiotic-core` in the example above). Never rely on hardcoded defaults when multiple gateway/Core instances coexist; both procedures fail fast if either variable is unset or if `"$GATEWAY_STATE_DIR/outbox.sqlite"` does not exist.
 
 ##### Procedure A — Operation / `job_id` lookup (all attempts of a run)
 
-1. **Collect pending rows from `outbox.sqlite` first (as `symbiotic`):** query `/var/lib/symbiotic-gateway/state/outbox.sqlite` using SQLite parameter binding for `job_id == "$RUN_ID"` so the captured `RUN_ID` from Step 12 (or the Spaceport control run ID) is bound safely without SQL literal substitution. If Step 14 exited non-zero under `set -eu` and you are recovering in a new shell, first restore `RUN_ID` before running the query (expected result: prints all pending `{seq, request_id, account, job_id}` tuples).
+1. **Print and retain one full pending snapshot from `"$GATEWAY_STATE_DIR/outbox.sqlite"` first (as `symbiotic`):** bind `"$RUN_ID"` cleanly (`WHERE json_extract(record, '$.job_id') = ?`), print every matching pending receipt with its **complete** stored `record` JSON (`seq`, `request_id`, `account`, `status`, `refused`, `usage`, `model`, `job_id`, etc.), and write that exact JSON snapshot to `"$OUTBOX_SNAPSHOT"` before contacting Core. If Step 14 exited non-zero under `set -eu` or Core is down/slow, full pending receipt details remain printed and saved on disk (expected result: prints all full pending `{seq, request_id, record}` JSON lines and saves `"$OUTBOX_SNAPSHOT"`).
 
 ```sh
-# If recovering in a new shell (for example after Step 14 exited non-zero under `set -eu`),
-# restore the value printed in Step 12 (or the Spaceport control run ID):
-# RUN_ID='demo-<uuid-from-step-12>'
+# If recovering in a new shell, set RUN_ID (Step 12 or Spaceport control run ID)
+# plus the affected gateway state_dir and a snapshot output path:
+# export RUN_ID='demo-<uuid-from-step-12>'
+# export GATEWAY_STATE_DIR='/path/to/affected-gateway/state'   # e.g. /var/lib/symbiotic-gateway/state
+# export OUTBOX_SNAPSHOT="$(mktemp)"
 set -eu
 : "${RUN_ID:?set RUN_ID to the value printed in Step 12 (or Spaceport control run ID)}"
-python3 - "$RUN_ID" <<'PY'
-import sqlite3, sys
-conn = sqlite3.connect("/var/lib/symbiotic-gateway/state/outbox.sqlite")
+: "${GATEWAY_STATE_DIR:?set GATEWAY_STATE_DIR to the affected gateway state_dir}"
+: "${OUTBOX_SNAPSHOT:?set OUTBOX_SNAPSHOT to a writable snapshot file path}"
+python3 - "$RUN_ID" "$GATEWAY_STATE_DIR" "$OUTBOX_SNAPSHOT" <<'PY'
+import json, os, sqlite3, sys
+
+run_id, gw_state_dir, snapshot_path = sys.argv[1], sys.argv[2], sys.argv[3]
+outbox_path = os.path.join(gw_state_dir, "outbox.sqlite")
+if not os.path.isfile(outbox_path):
+    print(f"error: outbox database not found at {outbox_path}", file=sys.stderr)
+    sys.exit(2)
+
+conn = sqlite3.connect(outbox_path)
 rows = conn.execute(
-    "SELECT seq, request_id, json_extract(record, '$.account'), json_extract(record, '$.job_id') "
-    "FROM outbox WHERE json_extract(record, '$.job_id') = ?",
-    (sys.argv[1],),
+    "SELECT seq, request_id, record "
+    "FROM outbox WHERE json_extract(record, '$.job_id') = ? ORDER BY seq",
+    (run_id,),
 ).fetchall()
-for row in rows:
-    print(row)
+snapshot = {}
+for seq, req_id, raw in rows:
+    entry = {"source": f"pending:seq={seq}", "record": json.loads(raw)}
+    snapshot[req_id] = entry
+    print(req_id, json.dumps(entry))
+
+with open(snapshot_path, "w", encoding="utf-8") as fh:
+    json.dump(snapshot, fh)
+print(f"snapshot_saved: {snapshot_path} ({len(snapshot)} pending row(s))")
 PY
 ```
 
-2. **Paginate Core `events.since` and deduplicate by `request_id` (as `symbiotic`):** **always** paginate Core [`events.since`](../symbiotic-core-service/README.md#eventssince) from `"after": 0` through `"events": []` (even when step 1 returned pending rows, so earlier delivered attempts and in-flight overlaps are both observed), matching `kind == "model.request"` and `payload.job_id == "$RUN_ID"` and advancing `"after"` to `"last_seq"`, then deduplicate across step 1 (`outbox.sqlite`) and Core by `request_id` (by design in PR `#232`, infrequent manual incident recovery scans `events.since` from sequence `0` rather than adding new indexed Core query APIs; indexed `job_id`/`request_id` queries remain a future Core enhancement; expected result: yields the complete set of unique `request_id` attempts).
+2. **Load `"$OUTBOX_SNAPSHOT"`, paginate Core `events.since` with bounded subprocess timeout, and deduplicate by `request_id` (as `symbiotic`):** load Step 1's saved pending snapshot first, then paginate [`events.since`](../symbiotic-core-service/README.md#eventssince) against `"$CORE_STATE_DIR"` from `"after": 0` through `"events": []` with a bounded per-call timeout (`15s` in the script below so Core startup backups or outages fail explicitly instead of hanging indefinitely), matching `kind == "model.request"` and `payload.job_id == "$RUN_ID"` and advancing `"after"` to `"last_seq"` (by design in PR `#232`, infrequent manual incident recovery scans `events.since` from sequence `0` rather than adding new indexed Core query APIs; indexed `job_id`/`request_id` queries remain a future Core enhancement). If `symbiotic-core` times out, exits non-zero, or returns invalid JSON, the script prints an explicit `INCOMPLETE:` error to `stderr` noting that Step 1's pending outbox snapshot remains valid while Core's delivered records remain unchecked, and exits `2` without discarding Step 1's output; on clean completion through `"events": []`, it deduplicates Core records over Step 1's pending snapshot by `request_id` and prints the complete sorted set.
 
 ```sh
-# Restore RUN_ID if running in a fresh shell (same RUN_ID as step 1):
+# Uses the same RUN_ID and OUTBOX_SNAPSHOT from step 1, plus the matching CORE_STATE_DIR:
+# export CORE_STATE_DIR='/path/to/matching-core-state'   # e.g. /var/lib/symbiotic-core
 set -eu
 : "${RUN_ID:?set RUN_ID to the value printed in Step 12 (or Spaceport control run ID)}"
-python3 - "$RUN_ID" <<'PY'
-import json, sqlite3, subprocess, sys
+: "${OUTBOX_SNAPSHOT:?set OUTBOX_SNAPSHOT to the Step 1 pending snapshot path}"
+: "${CORE_STATE_DIR:?set CORE_STATE_DIR to the Core state dir serving the configured core_socket_path}"
+python3 - "$RUN_ID" "$OUTBOX_SNAPSHOT" "$CORE_STATE_DIR" <<'PY'
+import json, os, subprocess, sys
 
-run_id = sys.argv[1]
-seen = {}
+run_id, snapshot_path, core_state_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.isdir(core_state_dir):
+    print(
+        f"INCOMPLETE: Core state directory not found at {core_state_dir}; "
+        f"Core delivered records remain unchecked while pending receipts in {snapshot_path} remain valid",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 
-conn = sqlite3.connect("/var/lib/symbiotic-gateway/state/outbox.sqlite")
-for seq, req_id, raw in conn.execute(
-    "SELECT seq, request_id, record FROM outbox WHERE json_extract(record, '$.job_id') = ?",
-    (run_id,),
-):
-    seen[req_id] = {"source": f"pending:seq={seq}", "record": json.loads(raw)}
+with open(snapshot_path, "r", encoding="utf-8") as fh:
+    seen = json.load(fh)
 
 after = 0
 while True:
-    out = subprocess.check_output(
-        [
-            "symbiotic-core",
-            "--state",
-            "/var/lib/symbiotic-core",
-            "events.since",
-            json.dumps({"after": after, "limit": 1000}),
-        ],
-        text=True,
-    )
-    page = json.loads(out)
+    try:
+        res = subprocess.run(
+            [
+                "symbiotic-core",
+                "--state",
+                core_state_dir,
+                "events.since",
+                json.dumps({"after": after, "limit": 1000}),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        page = json.loads(res.stdout)
+    except subprocess.TimeoutExpired:
+        print(
+            f"INCOMPLETE: timed out querying Core ({core_state_dir}) at after={after}; "
+            f"Core delivered records remain unchecked while {len(seen)} pending outbox receipt(s) in {snapshot_path} remain valid",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        print(
+            f"INCOMPLETE: Core query failed ({core_state_dir}) at after={after}: {detail}; "
+            f"Core delivered records remain unchecked while {len(seen)} pending outbox receipt(s) in {snapshot_path} remain valid",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     events = page.get("events", [])
     if not events:
         break
@@ -680,48 +741,73 @@ PY
 
 Use **Procedure B** only when an error diagnostic supplies an explicit `request_id=cli-<uuid>` (such as `receipt_persist_failed` or `cooldown_persist_failed`). Ordinary `invocation_timed_out` (when accounting succeeded), `driver_failed`, or stream disconnects without a `request_id` must use **Procedure A** with `RUN_ID` (or the control-forwarded run identity over Spaceport).
 
-1. **Query pending `outbox.sqlite` by `request_id` first (as `symbiotic`):** bind `REQUEST_ID` directly in `WHERE request_id = ?`; if a row is returned, stop here and do not proceed to step 2 (expected result: prints `pending: <seq> <request_id> <json>` if un-delivered, or nothing if absent).
+1. **Query pending `"$GATEWAY_STATE_DIR/outbox.sqlite"` by `request_id` first (as `symbiotic`):** verify `"$GATEWAY_STATE_DIR/outbox.sqlite"` exists and bind `REQUEST_ID` directly in `WHERE request_id = ?`; if a row is returned, stop here and do not proceed to step 2 (expected result: prints `pending: <seq> <request_id> <json>` if un-delivered, or nothing if absent).
 
 ```sh
 # REQUEST_ID='cli-<uuid-from-diagnostic>'
+# GATEWAY_STATE_DIR='/path/to/affected-gateway/state'
 set -eu
 : "${REQUEST_ID:?set REQUEST_ID to the exact request_id reported in the gateway error}"
-python3 - "$REQUEST_ID" <<'PY'
-import sqlite3, sys
+: "${GATEWAY_STATE_DIR:?set GATEWAY_STATE_DIR to the affected gateway state_dir}"
+python3 - "$REQUEST_ID" "$GATEWAY_STATE_DIR" <<'PY'
+import os, sqlite3, sys
 
-conn = sqlite3.connect("/var/lib/symbiotic-gateway/state/outbox.sqlite")
+req_id, gw_state_dir = sys.argv[1], sys.argv[2]
+outbox_path = os.path.join(gw_state_dir, "outbox.sqlite")
+if not os.path.isfile(outbox_path):
+    print(f"error: outbox database not found at {outbox_path}", file=sys.stderr)
+    sys.exit(2)
+
+conn = sqlite3.connect(outbox_path)
 row = conn.execute(
     "SELECT seq, request_id, record FROM outbox WHERE request_id = ?",
-    (sys.argv[1],),
+    (req_id,),
 ).fetchone()
 if row is not None:
     print("pending:", row[0], row[1], row[2])
 PY
 ```
 
-2. **If step 1 returned nothing, paginate Core `events.since` from `"after": 0` (as `symbiotic`):** advance `"after"` to `"last_seq"` until `kind == "model.request"` with `payload.request_id == "$REQUEST_ID"` is matched or `"events": []` is reached (expected result: prints `delivered: <json>` and exits `0` if found, or prints `not_found` and exits `1` if absent from Core).
+2. **If step 1 returned nothing, paginate Core `events.since` from `"after": 0` (as `symbiotic`):** query `"$CORE_STATE_DIR"` with a bounded per-call timeout (`15s`), advancing `"after"` to `"last_seq"` until `kind == "model.request"` with `payload.request_id == "$REQUEST_ID"` is matched or `"events": []` is reached (expected result: prints `delivered: <json>` and exits `0` if found, prints `not_found:` and exits `1` only after a complete scan reaches `"events": []`, or prints `INCOMPLETE:` to `stderr` and exits `2` if Core times out or fails).
 
 ```sh
-# Run only if step 1 printed no pending row (same REQUEST_ID):
+# Run only if step 1 printed no pending row (same REQUEST_ID, plus matching CORE_STATE_DIR):
 set -eu
 : "${REQUEST_ID:?set REQUEST_ID to the exact request_id reported in the gateway error}"
-python3 - "$REQUEST_ID" <<'PY'
-import json, subprocess, sys
+: "${CORE_STATE_DIR:?set CORE_STATE_DIR to the Core state dir serving the configured core_socket_path}"
+python3 - "$REQUEST_ID" "$CORE_STATE_DIR" <<'PY'
+import json, os, subprocess, sys
 
-req_id = sys.argv[1]
+req_id, core_state_dir = sys.argv[1], sys.argv[2]
+if not os.path.isdir(core_state_dir):
+    print(f"INCOMPLETE: Core state directory not found at {core_state_dir}", file=sys.stderr)
+    sys.exit(2)
+
 after = 0
 while True:
-    out = subprocess.check_output(
-        [
-            "symbiotic-core",
-            "--state",
-            "/var/lib/symbiotic-core",
-            "events.since",
-            json.dumps({"after": after, "limit": 1000}),
-        ],
-        text=True,
-    )
-    page = json.loads(out)
+    try:
+        res = subprocess.run(
+            [
+                "symbiotic-core",
+                "--state",
+                core_state_dir,
+                "events.since",
+                json.dumps({"after": after, "limit": 1000}),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        page = json.loads(res.stdout)
+    except subprocess.TimeoutExpired:
+        print(f"INCOMPLETE: timed out querying Core ({core_state_dir}) at after={after}", file=sys.stderr)
+        sys.exit(2)
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        print(f"INCOMPLETE: Core query failed ({core_state_dir}) at after={after}: {detail}", file=sys.stderr)
+        sys.exit(2)
+
     events = page.get("events", [])
     for ev in events:
         if ev.get("kind") == "model.request" and ev.get("payload", {}).get("request_id") == req_id:
@@ -734,13 +820,18 @@ while True:
 PY
 ```
 
-- **No matches in either store:** if **neither** the pending `outbox.sqlite` query (**Procedure A** step 1 / **Procedure B** step 1) nor Core `events.since` (**Procedure A** step 2 / **Procedure B** step 2) contains a record, treat the attempt as **uncertain** and inspect workspace and provider state before repeating paid work (unless a diagnostic on `receipt_persist_failed` establishes a pre-launch failure before spawning a CLI child; see [Recovery actions](#naming-conventions-failure-modes-and-acceptance-evidence)).
-- **Recovering attempts missing usage (`requests.without_usage`):** if an invocation timed out, was interrupted before decoded usage arrived, or completed a driver turn without reporting usage, Gateway commits a non-refusal `RequestRecord` with `usage: null`. Core accepts that record and daily [`reconcile`](../symbiotic-core-service/README.md#reconcile) fails (`passed: false`) listing it under `requests.without_usage`. Because Core exposes no command to retroactively patch or settle unknown usage on a recorded `request_id`, retain `request_id`, `job_id`, `account`, provider billing/activity logs, and any workspace diff for operator review.
+- **No matches in either store:** only after **both** the pending `outbox.sqlite` query (**Procedure A** step 1 / **Procedure B** step 1) and a **complete** Core `events.since` scan reaching `"events": []` (**Procedure A** step 2 / **Procedure B** step 2 exiting `0`/`1`, not `2` `INCOMPLETE`) find no matching record, treat the attempt as **uncertain** and inspect workspace and provider state before repeating paid work (unless a diagnostic on `receipt_persist_failed` establishes a pre-launch failure before spawning a CLI child; see [Recovery actions](#naming-conventions-failure-modes-and-acceptance-evidence)). If Step 2 exits `2` (`INCOMPLETE`), Core's delivered records remain unchecked; retain any pending outbox receipts printed in Step 1 and re-run Step 2 once Core recovers.
+- **Recovering attempts missing usage (`requests.without_usage`):** timed-out invocations (`invocation_timed_out`, `status: 504`) **retain** any decoded provider usage captured before the deadline (verified by [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](src/cli/mod.rs#L2914-L3008)); those receipts keep that captured usage in `usage` and do **not** appear under `requests.without_usage`. Gateway commits a non-refusal `RequestRecord` with `usage: null` — causing Core's daily [`reconcile`](../symbiotic-core-service/README.md#reconcile) to fail (`passed: false`) under `requests.without_usage` — **only** when a timed-out, interrupted, or completed driver turn captured **no** decoded provider usage (note also that empty CLI usage maps to `usage: null` rather than zeros). Because Core exposes no command to retroactively patch or settle unknown usage on a recorded `request_id`, retain `request_id`, `job_id`, `account`, provider billing/activity logs, and any workspace diff for operator review.
 
-For Spaceport hops, provision `cli.socket_path` in a `0750`/`02750` group-shared
-directory with `group_readable: true`, point `control-host`'s
-`harness_upstream` at that socket, and point workers at
-`/run/egress/harness/harness.sock` (`spaceport-agent` `harness_socket`).
+For Spaceport hops on Linux, provision `cli.socket_path` in a **`02750`**
+(setgid) group-shared directory whenever the directory's group differs from the
+gateway process's primary/effective group (plain `0750` works only when the
+socket already inherits the parent directory's GID, e.g. matching primary
+groups; see [`src/server.rs`](src/server.rs#L60-L73), which rejects GID
+mismatches at bind time with `StateUnavailable`). Enable `group_readable:
+true`, point `control-host`'s `harness_upstream` at that socket, and point
+workers at `/run/egress/harness/harness.sock` (`spaceport-agent`
+`harness_socket`).
 
 ### Naming Conventions, Failure Modes, and Acceptance Evidence
 
@@ -826,19 +917,25 @@ directory with `group_readable: true`, point `control-host`'s
     or caller arguments before retrying.
   - `quota_exhausted`: wait for the provider window reset, route via an
     authorized alternate account, or grant an exhaustion allowance in Core using
-    `symbiotic-core` (run as the `symbiotic` Core service user; CLI subcommands
-    take arguments-only JSON, without an outer `{"call":...,"args":...}`
-    wrapper):
+    `symbiotic-core` (run as the `symbiotic` Core service user, setting
+    `CORE_STATE_DIR` to the Core state directory serving the gateway's
+    `core_socket_path` — `/var/lib/symbiotic-core` in the single-instance example
+    above; CLI subcommands take arguments-only JSON, without an outer
+    `{"call":...,"args":...}` wrapper):
     1. Take the complete configured account identifier `<tenant>/<id>` (for
        example `default/codex-1` or `research/codex-1`, from your pending
        `outbox.sqlite` query `json_extract(record, '$.account')` or Core
        `model.request` event; do **not** assume `default/` for non-default
-       tenants) and inspect `open_decision_ids` for that account's open
-       `-exhausted-` decision ID (`budget-<account>-<name>-exhausted-<n>` — do
-       **not** select a `-warning-` decision) via [`budget.get`](../symbiotic-core-service/README.md#budgetget):
+       tenants) and inspect the returned `budgets` array via
+       [`budget.get`](../symbiotic-core-service/README.md#budgetget) for every
+       `codex.*` entry whose `"state": "exhausted"` and
+       `"over_limit_allowed": false` (using its `open_decision_ids`
+       `-exhausted-` ID `budget-<account>-<name>-exhausted-<n>` — do **not**
+       select a `-warning-` decision):
 
        ```sh
-       symbiotic-core --state /var/lib/symbiotic-core budget.get '{"account":"<tenant>/<id>"}'
+       CORE_STATE_DIR='/path/to/matching-core-state'   # e.g. /var/lib/symbiotic-core
+       symbiotic-core --state "$CORE_STATE_DIR" budget.get '{"account":"<tenant>/<id>"}'
        ```
 
     2. Answer that copied `-exhausted-` decision ID for that budget with
@@ -847,16 +944,26 @@ directory with `group_readable: true`, point `control-host`'s
        ([`budgets.rs`](../../crates/symbiotic-core-service/src/budgets.rs#L304)):
 
        ```sh
-       symbiotic-core --state /var/lib/symbiotic-core decision.answer '{"decision_id":"budget-<account>-<name>-exhausted-<n>","revision":1,"answer":{"kind":"option","optionId":"allow_over_limit"},"answered_by":{"id":"operator","kind":"human","displayName":"Operator"}}'
+       symbiotic-core --state "$CORE_STATE_DIR" decision.answer '{"decision_id":"budget-<account>-<name>-exhausted-<n>","revision":1,"answer":{"kind":"option","optionId":"allow_over_limit"},"answered_by":{"id":"operator","kind":"human","displayName":"Operator"}}'
        ```
 
     3. Re-run `budget.get` for that same complete `"<tenant>/<id>"` account
-       to confirm `"over_limit_allowed": true`.
-       (`allow_over_limit` applies only while the exhaustion window stays open,
-       clears on window reset, and permits spending Codex credits; if no
-       `-exhausted-` decision remains open — e.g. already answered
-       `keep_refusing` — wait for window reset or route via another account.
-       Gateway route config edits do not clear Core-owned exhaustion.)
+       and inspect **every** element in `budgets` whose `"name"` starts with
+       `"codex."` (`AccountGate::closed` in
+       [`records.rs`](src/records.rs#L264-L313) keeps the account closed
+       whenever **any** `codex.*` window stays exhausted without an active
+       allowance whose `"reading.resets_at"` is absent or in the future). An
+       allowance answers only that single window: confirm `"over_limit_allowed":
+       true` on the window you answered, and verify whether any sibling
+       `codex.*` entry still shows `"state": "exhausted"` and
+       `"over_limit_allowed": false`. If another `codex.*` window remains
+       exhausted with a `-exhausted-` ID in its `open_decision_ids`, either
+       answer that window's decision too (repeat step 2), wait for its window
+       reset, or route via an alternate account (if no `-exhausted-` decision
+       remains open — e.g. already answered `keep_refusing` — wait for window
+       reset or route via another account; `allow_over_limit` clears on window
+       reset, permits spending Codex credits, and cannot be cleared by editing
+       gateway route config).
     4. Expect cached refusals until a refreshed reading lands: while a gate is
        closed, `symbiotic-gateway` enforces a minimum **10 s interval** between
        eligible request-driven `budget.get` lookups (each lookup has up to a 2 s
