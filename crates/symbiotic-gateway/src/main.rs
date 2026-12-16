@@ -21,16 +21,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if first == "quota" {
         symbiotic_core::logging::init(None)?;
-        let binary = match args.next().as_deref().and_then(|v| v.to_str()) {
-            Some("--binary") => {
+        let binary = match args.next() {
+            None => None,
+            Some(flag) if flag == std::ffi::OsStr::new("--binary") => {
                 let p = args.next().ok_or(GatewayError::InvalidRequest)?;
                 if args.next().is_some() {
                     return Err(GatewayError::InvalidRequest.into());
                 }
                 Some(std::path::PathBuf::from(p))
             }
-            None => None,
-            _ => return Err(GatewayError::InvalidRequest.into()),
+            Some(_) => return Err(GatewayError::InvalidRequest.into()),
         };
         let report = cli::query_agy_quota(binary.as_deref()).await?;
         println!("{}", serde_json::to_string_pretty(&report)?);

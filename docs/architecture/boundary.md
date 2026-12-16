@@ -215,17 +215,27 @@ commit records are not alternative canonical accounting stores.
   Core quota-window gating (Codex), and durable post-attempt `outbox.sqlite` ->
   `symbiotic-core-service` (`RequestRecord`) accounting, with no automatic
   same-attempt replay after uncertain timeouts, disconnects, or interruptions.
-  Reconcile uncertain gateway outcomes using the ordered lookup steps below
+  Reconcile uncertain gateway outcomes using the rules below
   ([Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation)):
-  1. **Check `outbox.sqlite` first** for pending rows matching the transport key
-     below so background Core delivery and local deletion cannot race between an
-     empty Core check and a later outbox check.
-  2. **Paginate Core `events.since` from `"after": 0`** matching
-     `kind == "model.request"` and the transport key on each page, advancing
-     `"after"` to each page's `"last_seq"` until finding the event or receiving
-     `"events": []`.
-  3. **If neither store contains a record**, treat the outcome as **uncertain**
-     and inspect workspace and provider state before repeating paid work.
+  - **By `job_id` (all attempts of an operation or retried HTTP request):**
+    1. **Check `outbox.sqlite` first** and collect all matching pending rows.
+    2. **Always paginate Core `events.since` from `"after": 0` through the empty
+       page (`"events": []`)** — even when pending rows exist — matching
+       `kind == "model.request"` and `payload.job_id`, advancing `"after"` to
+       each page's `"last_seq"`.
+    3. **Deduplicate by `request_id`** across both stores so every attempt
+       (already delivered or still pending) is counted once.
+  - **By exact `request_id` (single attempt lookup):** check pending
+    `outbox.sqlite` first (stop if found); otherwise paginate Core
+    `events.since` from `"after": 0` and stop at the matching
+    `payload.request_id` or `"events": []`.
+  - **If neither store contains a record**, treat the outcome as **uncertain**
+    and inspect workspace and provider state before repeating paid work.
+
+  Native `codex-exec` emits token usage without weekly quota-window headers;
+  Core weekly quota gating for `<tenant>/<id>` is driven by a shared-account
+  meter producer (such as a co-hosted unpaced `passthrough` route writing
+  `codex.*` readings for that exact `<tenant>/<id>`).
 
   Transport lookup keys (`job_id` groups all attempts of an operation; `request_id`
   identifies individual provider attempts):
