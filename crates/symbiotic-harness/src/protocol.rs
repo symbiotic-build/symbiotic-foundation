@@ -180,9 +180,13 @@ pub enum ClientFrame {
     McpResponse {
         /// Correlation ID copied from `McpRequest::id`.
         id: String,
-        /// HTTP status code from the worker MCP handler (200 or 202).
+        /// HTTP status code from the worker MCP handler (`200`, `202`, or `429` when all
+        /// `16` worker MCP permits (`MAX_CONCURRENT_MCP_TASKS`) are saturated; `McpRelay`
+        /// forwards `429` and its JSON-RPC `-32000` `worker_too_many_pending_mcp_calls`
+        /// body).
         status: u16,
-        /// JSON-RPC response payload (or `null` for 202 Accepted).
+        /// JSON-RPC response payload (or `null` for `202 Accepted`; JSON-RPC `-32000`
+        /// `worker_too_many_pending_mcp_calls` error object on worker `429` overload).
         body: serde_json::Value,
     },
     /// Request cancellation of the running invocation.

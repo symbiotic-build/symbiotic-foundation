@@ -289,8 +289,8 @@ async fn harness_binary_sigint_kills_running_shell_process_group_before_exit() {
 }
 
 #[cfg(unix)]
-#[test]
-fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non_utf8_text_flags() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non_utf8_text_flags() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     let dir = tempfile::tempdir().unwrap();
@@ -358,11 +358,32 @@ fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non_utf8_
 
     #[cfg(target_os = "linux")]
     {
+        use bytes::Bytes;
+        use futures_util::stream::poll_fn;
+        use http_body_util::StreamBody;
+        use hyper::{
+            Request, Response, StatusCode,
+            body::{Frame, Incoming},
+            service::service_fn,
+        };
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+        use symbiotic_harness::{
+            encode_ndjson_line,
+            ndjson::NdjsonReader,
+            protocol::{ClientFrame, MAX_NDJSON_FRAME_BYTES, ServerFrame},
+        };
+        use tokio::{net::UnixListener, sync::mpsc};
+
         let real_non_utf8_ws = dir.path().join(OsStr::from_bytes(b"ws-\xff"));
         std::fs::create_dir_all(&real_non_utf8_ws).unwrap();
         let real_non_utf8_schema = real_non_utf8_ws.join(OsStr::from_bytes(b"schema-\xfe.json"));
         std::fs::write(&real_non_utf8_schema, "null\n").unwrap();
-        let out_linux = Command::new(bin)
+        let out_linux_schema = Command::new(bin)
             .args([
                 OsStr::new("run"),
                 OsStr::new("--socket"),
@@ -378,12 +399,141 @@ fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non_utf8_
             ])
             .output()
             .unwrap();
-        assert!(!out_linux.status.success());
-        let stderr_linux = String::from_utf8_lossy(&out_linux.stderr);
+        assert!(!out_linux_schema.status.success());
+        let stderr_linux = String::from_utf8_lossy(&out_linux_schema.stderr);
         assert!(!stderr_linux.contains("panicked"), "got: {stderr_linux}");
         assert!(
             stderr_linux.contains("json_schema must not be null"),
             "expected Linux non-UTF-8 workspace/schema paths to reach schema validation, got: {stderr_linux}"
         );
+
+        std::fs::write(real_non_utf8_ws.join("hello.txt"), "non-utf8-ws-ok\n").unwrap();
+        let real_non_utf8_sock = dir.path().join(OsStr::from_bytes(b"sock-\xfe.sock"));
+        let listener = UnixListener::bind(&real_non_utf8_sock).unwrap();
+        let verified_read = Arc::new(AtomicBool::new(false));
+        let verified_read_srv = Arc::clone(&verified_read);
+
+        let server_task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let verified_read_req = Arc::clone(&verified_read_srv);
+                async move {
+                    let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+                    let mut reader = NdjsonReader::new(req.into_body(), MAX_NDJSON_FRAME_BYTES);
+                    tokio::spawn(async move {
+                        let Some(line) = reader.next_line().await.ok().flatten() else {
+                            return;
+                        };
+                        let frame: ClientFrame = serde_json::from_str(&line).unwrap();
+                        assert!(matches!(frame, ClientFrame::Invoke(_)));
+
+                        let started = encode_ndjson_line(&ServerFrame::Started {
+                            run_id: "run-linux-non-utf8".into(),
+                            family: "agy".into(),
+                            account_id: "default/agy-1".into(),
+                            driver: "agy-acp".into(),
+                        })
+                        .unwrap();
+                        let _ = tx.send(started).await;
+
+                        let mcp = encode_ndjson_line(&ServerFrame::McpRequest {
+                            id: "mcp-1".into(),
+                            body: serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "read_file",
+                                    "arguments": { "path": "hello.txt" }
+                                }
+                            }),
+                        })
+                        .unwrap();
+                        let _ = tx.send(mcp).await;
+
+                        let resp_line = reader
+                            .next_line()
+                            .await
+                            .unwrap()
+                            .expect("expected McpResponse from worker");
+                        let resp_frame: ClientFrame = serde_json::from_str(&resp_line).unwrap();
+                        match resp_frame {
+                            ClientFrame::McpResponse { id, status, body } => {
+                                assert_eq!(id, "mcp-1");
+                                assert_eq!(status, 200);
+                                assert!(
+                                    body.to_string().contains("non-utf8-ws-ok"),
+                                    "expected read_file content from non-UTF-8 workspace, got: {body}"
+                                );
+                                verified_read_req.store(true, Ordering::SeqCst);
+                            }
+                            other => panic!("expected ClientFrame::McpResponse, got: {other:?}"),
+                        }
+
+                        let done = encode_ndjson_line(&ServerFrame::Completed {
+                            status: "success".into(),
+                            response: "linux-non-utf8-ok".into(),
+                            structured_output: None,
+                            usage: Default::default(),
+                        })
+                        .unwrap();
+                        let _ = tx.send(done).await;
+                    });
+
+                    let body = poll_fn(move |cx| match rx.poll_recv(cx) {
+                        std::task::Poll::Ready(Some(b)) => {
+                            std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(b))))
+                        }
+                        std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    });
+                    let mut resp = Response::new(StreamBody::new(body));
+                    *resp.status_mut() = StatusCode::OK;
+                    Ok::<_, hyper::Error>(resp)
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        });
+
+        let out_e2e = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new(bin)
+                .args([
+                    OsStr::new("run"),
+                    OsStr::new("--socket"),
+                    real_non_utf8_sock.as_os_str(),
+                    OsStr::new("--workspace"),
+                    real_non_utf8_ws.as_os_str(),
+                    OsStr::new("--family"),
+                    OsStr::new("agy"),
+                    OsStr::new("--mode"),
+                    OsStr::new("mcp-bridge"),
+                    OsStr::new("--prompt"),
+                    OsStr::new("read hello"),
+                ])
+                .output(),
+        )
+        .await
+        .expect("symbiotic-harness must complete within 10s over non-UTF-8 socket")
+        .unwrap();
+        assert!(
+            out_e2e.status.success(),
+            "symbiotic-harness failed over non-UTF-8 socket/workspace: {}",
+            String::from_utf8_lossy(&out_e2e.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_e2e.stdout).trim(),
+            "linux-non-utf8-ok"
+        );
+        assert!(
+            verified_read.load(Ordering::SeqCst),
+            "server must observe successful read_file from non-UTF-8 workspace"
+        );
+        server_task.abort();
     }
 }
