@@ -484,54 +484,44 @@ impl WorkerMcpServer {
         }
         let raw = parse_optional_path(args, "search_files")?;
         let base = self.jail.resolve_existing(raw)?;
-        let mut output = String::new();
-        let mut stats = SearchStats::default();
+        let mut output = String::from("{\"matches\":[");
+        let mut stats = SearchStats {
+            encoded_bytes: json_escaped_len(&output),
+            ..SearchStats::default()
+        };
         self.search_walk(&base, pattern, &mut output, &mut stats)?;
-        if stats.hit_match_limit
+        let suffix = if stats.hit_match_limit
             || stats.hit_file_limit
             || stats.hit_dir_entry_limit
             || stats.skipped_files > 0
         {
-            let dir_entry_note = if stats.hit_dir_entry_limit {
-                ", hit_dir_entry_limit=true"
-            } else {
-                ""
-            };
-            let footer = format!(
-                "[search incomplete: matches={}, files_scanned={}, hit_match_limit={}, hit_file_limit={}, skipped_files={}, excluded_dirs_skipped={}{dir_entry_note}]",
-                stats.match_count,
-                stats.scanned_files,
-                stats.hit_match_limit,
-                stats.hit_file_limit,
-                stats.skipped_files,
-                stats.skipped_excluded_dirs
-            );
-            let add_encoded = (if output.is_empty() { 0 } else { 2 }) + json_escaped_len(&footer);
-            if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
-                return Err(HarnessError::ResponseTooLarge);
-            }
-            let add_raw = (if output.is_empty() { 0 } else { 1 }) + footer.len();
-            reserve_bounded_str(&mut output, add_raw, MAX_SEARCH_ENCODED_BYTES);
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(&footer);
+            let meta = json!({
+                "matches": stats.match_count,
+                "files_scanned": stats.scanned_files,
+                "hit_match_limit": stats.hit_match_limit,
+                "hit_file_limit": stats.hit_file_limit,
+                "hit_dir_entry_limit": stats.hit_dir_entry_limit,
+                "skipped_files": stats.skipped_files,
+                "excluded_dirs_skipped": stats.skipped_excluded_dirs,
+            });
+            format!("],\"incomplete\":{meta}}}")
         } else if stats.skipped_excluded_dirs > 0 {
-            let footer = format!(
-                "[search scope note: excluded_dirs_skipped={} (.git, target)]",
-                stats.skipped_excluded_dirs
-            );
-            let add_encoded = (if output.is_empty() { 0 } else { 2 }) + json_escaped_len(&footer);
-            if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
-                return Err(HarnessError::ResponseTooLarge);
-            }
-            let add_raw = (if output.is_empty() { 0 } else { 1 }) + footer.len();
-            reserve_bounded_str(&mut output, add_raw, MAX_SEARCH_ENCODED_BYTES);
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(&footer);
+            let note = json!({
+                "excluded_dirs_skipped": stats.skipped_excluded_dirs,
+                "excluded_dirs": [".git", "target"],
+            });
+            format!("],\"scope_note\":{note}}}")
+        } else {
+            "]}".to_string()
+        };
+        let add_encoded = json_escaped_len(&suffix);
+        if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
+            return Err(HarnessError::ResponseTooLarge);
         }
+        reserve_bounded_str(&mut output, suffix.len(), MAX_SEARCH_ENCODED_BYTES);
+        output.push_str(&suffix);
+        stats.encoded_bytes += add_encoded;
+        debug_assert_eq!(stats.encoded_bytes, json_escaped_len(&output));
         Ok(output)
     }
 
@@ -599,30 +589,35 @@ impl WorkerMcpServer {
                 let rel = path.strip_prefix(&self.jail.root).unwrap_or(&path);
                 let rel_str = rel.display().to_string();
                 if pattern.contains(['\n', '\r']) {
+                    let mut search_from = 0usize;
                     let mut cur_pos = 0usize;
                     let mut cur_line = 1usize;
                     let mut last_reported_line = 0usize;
-                    for (byte_idx, _) in text.match_indices(pattern) {
+                    while let Some(rel_idx) = text[search_from..].find(pattern) {
+                        let byte_idx = search_from + rel_idx;
                         cur_line += text[cur_pos..byte_idx]
                             .bytes()
                             .filter(|&b| b == b'\n')
                             .count();
                         cur_pos = byte_idx;
-                        if cur_line == last_reported_line {
-                            continue;
+                        if cur_line != last_reported_line {
+                            let line_start = text[..byte_idx].rfind('\n').map_or(0, |p| p + 1);
+                            let line_end = text[line_start..]
+                                .find('\n')
+                                .map_or(text.len(), |p| line_start + p);
+                            let line_text = text[line_start..line_end]
+                                .strip_suffix('\r')
+                                .unwrap_or(&text[line_start..line_end]);
+                            if !append_search_match(output, stats, &rel_str, cur_line, line_text)? {
+                                stats.hit_match_limit = true;
+                                return Ok(());
+                            }
+                            last_reported_line = cur_line;
                         }
-                        let line_start = text[..byte_idx].rfind('\n').map_or(0, |p| p + 1);
-                        let line_end = text[line_start..]
-                            .find('\n')
-                            .map_or(text.len(), |p| line_start + p);
-                        let line_text = text[line_start..line_end]
-                            .strip_suffix('\r')
-                            .unwrap_or(&text[line_start..line_end]);
-                        if !append_search_match(output, stats, &rel_str, cur_line, line_text)? {
-                            stats.hit_match_limit = true;
-                            return Ok(());
+                        match text[byte_idx..].find('\n') {
+                            Some(nl_rel) => search_from = byte_idx + nl_rel + 1,
+                            None => break,
                         }
-                        last_reported_line = cur_line;
                     }
                 } else {
                     for (idx, line) in text.lines().enumerate() {
@@ -855,6 +850,58 @@ fn json_escaped_len(s: &str) -> usize {
     len
 }
 
+fn double_json_escaped_str_len(s: &str) -> usize {
+    let mut len = 4usize; // Outer JSON escaping of inner `"` + `"` -> `\"` + `\"`.
+    for b in s.bytes() {
+        len += match b {
+            b'"' | b'\\' => 4,
+            0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 3,
+            0x00..=0x1f => 7,
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                out.push_str(&s[last..i]);
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                // SAFETY: `buf` contains only ASCII bytes.
+                out.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
+                last = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+    out.push('"');
+}
+
 fn reserve_bounded_str(buf: &mut String, additional: usize, max_cap: usize) {
     let required = buf.len().saturating_add(additional);
     if required > buf.capacity() {
@@ -874,19 +921,38 @@ fn append_search_match(
     if stats.match_count >= MAX_SEARCH_MATCHES {
         return Ok(false);
     }
-    let prefix = format!("{rel_str}:{line_no}:");
-    let sep_encoded = if output.is_empty() { 0 } else { 2 };
-    let add_encoded = sep_encoded + json_escaped_len(&prefix) + json_escaped_len(line_text);
-    if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
+    let line_no_str = line_no.to_string();
+    let sep_bytes = usize::from(stats.match_count > 0);
+    // Match object template: `{"path":<json>,"line":<n>,"text":<json>}` (25 raw bytes, 31 outer-JSON bytes).
+    let add_raw = sep_bytes
+        + 25
+        + (2 + json_escaped_len(rel_str))
+        + line_no_str.len()
+        + (2 + json_escaped_len(line_text));
+    let add_encoded = sep_bytes
+        + 31
+        + double_json_escaped_str_len(rel_str)
+        + line_no_str.len()
+        + double_json_escaped_str_len(line_text);
+    if stats
+        .encoded_bytes
+        .saturating_add(add_encoded)
+        .saturating_add(2)
+        > MAX_SEARCH_ENCODED_BYTES
+    {
         return Err(HarnessError::ResponseTooLarge);
     }
-    let add_raw = (if output.is_empty() { 0 } else { 1 }) + prefix.len() + line_text.len();
     reserve_bounded_str(output, add_raw, MAX_SEARCH_ENCODED_BYTES);
-    if !output.is_empty() {
-        output.push('\n');
+    if stats.match_count > 0 {
+        output.push(',');
     }
-    output.push_str(&prefix);
-    output.push_str(line_text);
+    output.push_str("{\"path\":");
+    push_json_str(output, rel_str);
+    output.push_str(",\"line\":");
+    output.push_str(&line_no_str);
+    output.push_str(",\"text\":");
+    push_json_str(output, line_text);
+    output.push('}');
     stats.match_count += 1;
     stats.encoded_bytes += add_encoded;
     Ok(true)
@@ -1014,7 +1080,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "search_files",
-            "description": "Search workspace text files for an exact substring pattern. Recursive discovery skips `.git/` and `target/` directories (while still searching regular files of those names), whereas an explicit `path` selection searches the chosen directory or subtree directly; omitted directories, skipped files, or cap truncation are reported explicitly.",
+            "description": "Search workspace text files for an exact single-line or overlapping multiline literal substring pattern, returning a JSON object {\"matches\":[{\"path\",\"line\",\"text\"},...]} (plus optional \"incomplete\" or \"scope_note\" metadata). Recursive discovery skips `.git/` and `target/` directories (while still searching regular files of those names), whereas an explicit `path` selection searches the chosen directory or subtree directly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1369,9 +1435,15 @@ mod tests {
                 "params": {"name": "search_files", "arguments": {"pattern": "updated line one"}}
             }))
             .await;
+        let search_json: Value = serde_json::from_str(
+            search_resp.1["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            search_resp.1["result"]["content"][0]["text"].as_str(),
-            Some("seed.txt:1:updated line one")
+            search_json,
+            json!({"matches":[{"path":"seed.txt","line":1,"text":"updated line one"}]})
         );
 
         let empty_search = srv
@@ -1447,7 +1519,11 @@ mod tests {
         let mut expected_exact = Vec::with_capacity(200);
         for i in 0..200 {
             exact_lines.push_str(&format!("exact line {i}\n"));
-            expected_exact.push(format!("exact_dir/exact.txt:{}:exact line {i}", i + 1));
+            expected_exact.push(json!({
+                "path": "exact_dir/exact.txt",
+                "line": i + 1,
+                "text": format!("exact line {i}"),
+            }));
         }
         fs::write(exact_dir.join("exact.txt"), exact_lines).unwrap();
 
@@ -1458,7 +1534,11 @@ mod tests {
         for i in 0..201 {
             over_lines.push_str(&format!("needle line {i}\n"));
             if i < 200 {
-                expected_over_prefix.push(format!("over_dir/many.txt:{}:needle line {i}", i + 1));
+                expected_over_prefix.push(json!({
+                    "path": "over_dir/many.txt",
+                    "line": i + 1,
+                    "text": format!("needle line {i}"),
+                }));
             }
         }
         fs::write(over_dir.join("many.txt"), over_lines).unwrap();
@@ -1471,10 +1551,13 @@ mod tests {
             }))
             .await;
         assert_eq!(exact_resp.1["result"]["isError"], json!(false));
-        let exact_text = exact_resp.1["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap();
-        assert_eq!(exact_text, expected_exact.join("\n"));
+        let exact_json: Value = serde_json::from_str(
+            exact_resp.1["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exact_json, json!({ "matches": expected_exact }));
 
         let resp = srv
             .handle_rpc(&json!({
@@ -1484,17 +1567,19 @@ mod tests {
             .await;
         assert_eq!(resp.1["result"]["isError"], json!(false));
         let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
-        let lines: Vec<&str> = text.lines().collect();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["matches"], Value::Array(expected_over_prefix));
         assert_eq!(
-            lines.len(),
-            201,
-            "expected 200 matches + 1 incomplete footer: {text}"
-        );
-        let expected_refs: Vec<&str> = expected_over_prefix.iter().map(String::as_str).collect();
-        assert_eq!(&lines[..200], expected_refs.as_slice());
-        assert_eq!(
-            lines[200],
-            "[search incomplete: matches=200, files_scanned=1, hit_match_limit=true, hit_file_limit=false, skipped_files=0, excluded_dirs_skipped=0]"
+            parsed["incomplete"],
+            json!({
+                "matches": 200,
+                "files_scanned": 1,
+                "hit_match_limit": true,
+                "hit_file_limit": false,
+                "hit_dir_entry_limit": false,
+                "skipped_files": 0,
+                "excluded_dirs_skipped": 0
+            })
         );
     }
 
@@ -1521,15 +1606,21 @@ mod tests {
             }))
             .await;
         let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(
-            text.contains("nested/target:1:needle inside regular file"),
-            "regular file named target was skipped: {text}"
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "matches": [{
+                    "path": "nested/target",
+                    "line": 1,
+                    "text": "needle inside regular file"
+                }],
+                "scope_note": {
+                    "excluded_dirs_skipped": 1,
+                    "excluded_dirs": [".git", "target"]
+                }
+            })
         );
-        assert!(
-            text.contains("excluded_dirs_skipped=1"),
-            "excluded target dir omission should be reported: {text}"
-        );
-        assert!(!text.contains("generated.rs"));
     }
 
     #[tokio::test]
@@ -1860,9 +1951,21 @@ mod tests {
             .await;
         assert_eq!(resp.1["result"]["isError"], json!(false));
         let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(
-            text,
-            "[search incomplete: matches=0, files_scanned=0, hit_match_limit=false, hit_file_limit=false, skipped_files=0, excluded_dirs_skipped=0, hit_dir_entry_limit=true]"
+            parsed,
+            json!({
+                "matches": [],
+                "incomplete": {
+                    "matches": 0,
+                    "files_scanned": 0,
+                    "hit_match_limit": false,
+                    "hit_file_limit": false,
+                    "hit_dir_entry_limit": true,
+                    "skipped_files": 0,
+                    "excluded_dirs_skipped": 0
+                }
+            })
         );
     }
 
@@ -2331,11 +2434,19 @@ mod tests {
     #[tokio::test]
     async fn search_files_matches_multiline_literal_patterns_and_reports_start_line() {
         let dir = tempfile::tempdir().unwrap();
+        let multi_dir = dir.path().join("multi");
+        let overlap_dir = dir.path().join("overlap");
+        let crlf_dir = dir.path().join("crlf");
+        fs::create_dir_all(&multi_dir).unwrap();
+        fs::create_dir_all(&overlap_dir).unwrap();
+        fs::create_dir_all(&crlf_dir).unwrap();
         fs::write(
-            dir.path().join("multi.txt"),
+            multi_dir.join("multi.txt"),
             "header\nalpha\nbeta\ngamma\nalpha\nbeta\n",
         )
         .unwrap();
+        fs::write(overlap_dir.join("overlap.txt"), "a\na\na\n").unwrap();
+        fs::write(crlf_dir.join("crlf.txt"), "a\r\na\r\na\r\n").unwrap();
         let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
 
         let (_, resp) = srv
@@ -2345,12 +2456,213 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "search_files",
-                    "arguments": { "pattern": "alpha\nbeta" }
+                    "arguments": { "pattern": "alpha\nbeta", "path": "multi" }
                 }
             }))
             .await;
         assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(text, "multi.txt:2:alpha\nmulti.txt:5:alpha");
+        let parsed: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "matches": [
+                    {"path": "multi/multi.txt", "line": 2, "text": "alpha"},
+                    {"path": "multi/multi.txt", "line": 5, "text": "alpha"}
+                ]
+            })
+        );
+
+        let (_, overlap_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_files",
+                    "arguments": { "pattern": "a\na", "path": "overlap" }
+                }
+            }))
+            .await;
+        assert_eq!(
+            overlap_resp["result"]["isError"],
+            json!(false),
+            "{overlap_resp}"
+        );
+        let overlap_json: Value = serde_json::from_str(
+            overlap_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            overlap_json,
+            json!({
+                "matches": [
+                    {"path": "overlap/overlap.txt", "line": 1, "text": "a"},
+                    {"path": "overlap/overlap.txt", "line": 2, "text": "a"}
+                ]
+            })
+        );
+
+        let (_, crlf_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_files",
+                    "arguments": { "pattern": "a\r\na", "path": "crlf" }
+                }
+            }))
+            .await;
+        assert_eq!(crlf_resp["result"]["isError"], json!(false), "{crlf_resp}");
+        let crlf_json: Value =
+            serde_json::from_str(crlf_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            crlf_json,
+            json!({
+                "matches": [
+                    {"path": "crlf/crlf.txt", "line": 1, "text": "a"},
+                    {"path": "crlf/crlf.txt", "line": 2, "text": "a"}
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn search_files_encodes_newline_and_colon_paths_unambiguously() {
+        for b in 0u8..=127u8 {
+            let s = String::from(char::from(b));
+            let expected_raw = serde_json::to_string(&s).unwrap();
+            let mut pushed = String::new();
+            push_json_str(&mut pushed, &s);
+            assert_eq!(
+                pushed, expected_raw,
+                "push_json_str mismatch for byte {b:#x}"
+            );
+            assert_eq!(
+                double_json_escaped_str_len(&s),
+                json_escaped_len(&expected_raw),
+                "double_json_escaped_str_len mismatch for byte {b:#x}"
+            );
+        }
+        let multi = "αβγ\"\\\n\r\t\x00\x1f🚀";
+        let mut pushed_multi = String::new();
+        push_json_str(&mut pushed_multi, multi);
+        let expected_multi = serde_json::to_string(multi).unwrap();
+        assert_eq!(pushed_multi, expected_multi);
+        assert_eq!(
+            double_json_escaped_str_len(multi),
+            json_escaped_len(&expected_multi)
+        );
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let dir3 = tempfile::tempdir().unwrap();
+        let dir4 = tempfile::tempdir().unwrap();
+        let srv1 = WorkerMcpServer::new(WorkspaceJail::new(dir1.path()).unwrap());
+        let srv2 = WorkerMcpServer::new(WorkspaceJail::new(dir2.path()).unwrap());
+        let srv3 = WorkerMcpServer::new(WorkspaceJail::new(dir3.path()).unwrap());
+        let srv4 = WorkerMcpServer::new(WorkspaceJail::new(dir4.path()).unwrap());
+
+        async fn write_and_search(
+            srv: &WorkerMcpServer,
+            files: &[(&str, &str)],
+            pattern: &str,
+        ) -> (String, Value) {
+            for (rel, body) in files {
+                let (_, w) = srv
+                    .handle_rpc(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "write_file",
+                            "arguments": { "path": rel, "content": body }
+                        }
+                    }))
+                    .await;
+                assert_eq!(w["result"]["isError"], json!(false), "{w}");
+            }
+            let (_, resp) = srv
+                .handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_files",
+                        "arguments": { "pattern": pattern }
+                    }
+                }))
+                .await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            (text, parsed)
+        }
+
+        let (nl1_raw, nl1_json) = write_and_search(&srv1, &[("a:1:q\nb", "q\n")], "q").await;
+        let (nl2_raw, nl2_json) = write_and_search(&srv2, &[("a", "q\n"), ("b", "q\n")], "q").await;
+        assert_ne!(nl1_raw, nl2_raw);
+        assert_eq!(
+            nl1_json,
+            json!({"matches": [{"path": "a:1:q\nb", "line": 1, "text": "q"}]})
+        );
+        assert_eq!(
+            nl2_json,
+            json!({"matches": [
+                {"path": "a", "line": 1, "text": "q"},
+                {"path": "b", "line": 1, "text": "q"}
+            ]})
+        );
+
+        let recovered_nl = nl1_json["matches"][0]["path"].as_str().unwrap();
+        let (_, read_nl) = srv1
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "read_file", "arguments": { "path": recovered_nl } }
+            }))
+            .await;
+        assert_eq!(read_nl["result"]["isError"], json!(false));
+        assert_eq!(
+            read_nl["result"]["content"][0]["text"].as_str(),
+            Some("q\n")
+        );
+
+        let (c1_raw, c1_json) =
+            write_and_search(&srv3, &[("draft:1:notes.txt", "needle\n")], "needle").await;
+        let (c2_raw, c2_json) =
+            write_and_search(&srv4, &[("draft", "notes.txt:1:needle\n")], "needle").await;
+        assert_ne!(c1_raw, c2_raw);
+        assert_eq!(
+            c1_json,
+            json!({"matches": [{"path": "draft:1:notes.txt", "line": 1, "text": "needle"}]})
+        );
+        assert_eq!(
+            c2_json,
+            json!({"matches": [{"path": "draft", "line": 1, "text": "notes.txt:1:needle"}]})
+        );
+
+        let recovered_colon = c1_json["matches"][0]["path"].as_str().unwrap();
+        let (_, read_colon) = srv3
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "read_file", "arguments": { "path": recovered_colon } }
+            }))
+            .await;
+        assert_eq!(read_colon["result"]["isError"], json!(false));
+        assert_eq!(
+            read_colon["result"]["content"][0]["text"].as_str(),
+            Some("needle\n")
+        );
     }
 }

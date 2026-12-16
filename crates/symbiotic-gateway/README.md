@@ -279,9 +279,12 @@ HTTP passthrough:
   `start_line <= end_line`), validates optional `path` in `list_dir` and
   `search_files` strictly as a string (defaulting to `.` only when omitted),
   encodes `list_dir` entries as a JSON array of strings (trailing `/` on
-  directories, avoiding newline-filename ambiguity), supports multiline literal
-  substring patterns in `search_files` (reporting each match's 1-based starting
-  line), serializes `write_file` and `edit_file` mutations under a shared worker
+  directories, avoiding newline-filename ambiguity), encodes `search_files`
+  results as a JSON object (`{"matches":[{"path","line","text"},...]}` with
+  optional `"incomplete"` or `"scope_note"` metadata, avoiding newline/colon
+  path collisions) while supporting single-line and overlapping multiline
+  literal substring patterns (reporting each match's 1-based starting line),
+  serializes `write_file` and `edit_file` mutations under a shared worker
   file lock, rejects non-regular files in `edit_file` (`not_a_file`), replaces
   files in `write_file` and `edit_file` atomically via same-directory temp file +
   `sync_all` + permission preservation + rename, and both `search_files` and
@@ -305,13 +308,15 @@ HTTP passthrough:
 - **Relay vs worker tool deadline contract:** `McpRelay` starts its **120 s**
   transport timeout when an MCP request is enqueued (`HTTP 504
   worker_mcp_timeout`). On the worker side, `WorkerMcpServer` first acquires its
-  bounded tool-task permit (`MAX_IN_FLIGHT_TOOL_TASKS`) before entering
+  bounded tool-task permit (up to **16** active tool tasks per invocation,
+  `MAX_CONCURRENT_MCP_TASKS`) before entering
   `run_command`, where the `1..=120 s` timer (recommended `<= 110 s` or lower
   under concurrent tool load for headroom) starts and bounds **both**
   shell-lock queueing and child execution, refusing stale launches once that
   budget expires. When the stream stays open and `McpRelay`'s independent 120 s
-  timer expires ahead of the worker budget (due to tool-task permit queueing or
-  IPC skew), `worker_mcp_timeout` takes caller-facing precedence on the MCP
+  timer expires ahead of the worker budget (due to waiting behind 16 active
+  tool-task permits or IPC skew), `worker_mcp_timeout` takes caller-facing
+  precedence on the MCP
   channel and the worker task retains its tool-task permit until its own
   deadline finishes (with its reply discarded by the relay) or the stream
   closes/cancels (which kills the worker process group immediately).
@@ -693,16 +698,18 @@ directory with `group_readable: true`, point `spaceport-control`'s
       included in the error message) to `outbox.sqlite` failed; no provider
       activity occurred for that `request_id` — fix `outbox.sqlite` storage
       before retrying.
-    - **Combined receipt and cooldown write failure (`durable outbox persistence failed ... and durable cooldown persistence failed ...`):**
+    - **Combined receipt and cooldown write failure (`durable outbox persistence failed` together with `durable cooldown persistence also failed for account ...` or `and durable cooldown persistence failed for account ...`):**
       both `outbox.sqlite` receipt persistence and `state_dir/queue.sqlite`
-      cooldown persistence failed (for example on a full filesystem). First
-      inspect the accompanying driver diagnostic to determine whether launch
-      occurred before child spawn; if dispatch remains uncertain, reconcile
-      (`outbox.sqlite` / Core `events.since` by `REQUEST_ID` or `RUN_ID`, plus
-      workspace and provider logs/billing), repair both `outbox.sqlite` and
-      `queue.sqlite` storage, and **restart the gateway** before retrying the
-      affected account (the cooldown write failure latches admission halted
-      for that account until gateway restart).
+      cooldown persistence failed (for example on a full filesystem), on either
+      the completed-outcome path (`provider completed request_id=... but durable outbox persistence failed; durable cooldown persistence also failed for account ...`)
+      or the driver-error path (`...; durable outbox persistence failed for request_id=... and durable cooldown persistence failed for account ...`).
+      In either branch, if dispatch or turn completion is uncertain (or already
+      completed on the provider side), inspect the accompanying diagnostic and
+      reconcile (`outbox.sqlite` / Core `events.since` by `REQUEST_ID` or
+      `RUN_ID`, plus workspace and provider logs/billing), repair both
+      `outbox.sqlite` and `queue.sqlite` storage, and **restart the gateway**
+      before retrying the affected account (the cooldown write failure latches
+      admission halted for that account until gateway restart).
     - **Non-refusal outbox commit failure (all other `receipt_persist_failed`
       messages):** committing the `RequestRecord` (with `request_id` in the
       error message) to `outbox.sqlite` failed. Inspect the accompanying
@@ -796,30 +803,31 @@ directory with `group_readable: true`, point `spaceport-control`'s
     [`protocol::tests::client_and_server_frames_match_wire_json_contract`](../symbiotic-harness/src/protocol.rs#L279-L432),
     [`protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`](../symbiotic-harness/src/protocol.rs#L434-L470),
     [`harness_binary_rejects_oversized_files_and_null_schema_before_socket_connect`](../symbiotic-harness/tests/cli_admission.rs#L4-L99).
-  - Worker confinement, strict `read_file` line & directory `path` bounds, `list_dir` JSON array filename encoding, multiline `search_files`, serialized atomic file replacement (`not_a_file` refusal on non-regular files), overlapping-edit rejection, 16 MiB bounded encoder & incremental `search_files` / `list_dir` frame/dir bounds, exact-200/201 search caps, strict shell timeout & queue-wait bounds & seeded scrubbing / FIFO group kill (`cargo test --locked -p symbiotic-harness` and `--test encoder_bounds`):
-    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1312-L1335),
-    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1337-L1439),
-    [`tests::list_dir_encodes_newline_filenames_unambiguously`](../symbiotic-harness/src/lib.rs#L2246-L2329),
-    [`tests::search_files_matches_multiline_literal_patterns_and_reports_start_line`](../symbiotic-harness/src/lib.rs#L2331-L2355),
-    [`tests::read_file_validates_line_bounds_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1869-L1914),
-    [`tests::directory_tools_reject_non_string_path_and_default_only_when_omitted`](../symbiotic-harness/src/lib.rs#L1916-L1998),
-    [`tests::write_and_edit_file_replace_atomically_and_preserve_permissions`](../symbiotic-harness/src/lib.rs#L2000-L2126),
-    [`tests::parallel_edits_on_same_file_preserve_both_mutations`](../symbiotic-harness/src/lib.rs#L2178-L2244),
-    [`tests::edit_file_rejects_overlapping_target_ambiguity`](../symbiotic-harness/src/lib.rs#L1745-L1793),
+  - Worker confinement, strict `read_file` line & directory `path` bounds, `list_dir` JSON array filename encoding, JSON `search_files` encoding (eliminating newline/colon delimiter collisions) & overlapping multiline search, serialized atomic file replacement (`not_a_file` refusal on non-regular files), overlapping-edit rejection, 16 MiB bounded encoder & incremental `search_files` / `list_dir` frame/dir bounds, exact-200/201 search caps, strict shell timeout & queue-wait bounds & seeded scrubbing / FIFO group kill (`cargo test --locked -p symbiotic-harness` and `--test encoder_bounds`):
+    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1378-L1401),
+    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1403-L1511),
+    [`tests::list_dir_encodes_newline_filenames_unambiguously`](../symbiotic-harness/src/lib.rs#L2349-L2432),
+    [`tests::search_files_matches_multiline_literal_patterns_and_reports_start_line`](../symbiotic-harness/src/lib.rs#L2434-L2532),
+    [`tests::search_files_encodes_newline_and_colon_paths_unambiguously`](../symbiotic-harness/src/lib.rs#L2534-L2667),
+    [`tests::read_file_validates_line_bounds_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1972-L2017),
+    [`tests::directory_tools_reject_non_string_path_and_default_only_when_omitted`](../symbiotic-harness/src/lib.rs#L2019-L2101),
+    [`tests::write_and_edit_file_replace_atomically_and_preserve_permissions`](../symbiotic-harness/src/lib.rs#L2103-L2229),
+    [`tests::parallel_edits_on_same_file_preserve_both_mutations`](../symbiotic-harness/src/lib.rs#L2281-L2347),
+    [`tests::edit_file_rejects_overlapping_target_ambiguity`](../symbiotic-harness/src/lib.rs#L1836-L1884),
     [`encode_ndjson_line_accepted_limit_stays_within_frame_plus_newline_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L8-L59),
     [`encode_ndjson_line_overflow_stops_before_allocating_past_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L61-L87),
     [`search_files_oversized_reply_stays_within_allocation_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L89-L129),
     [`list_dir_oversized_directory_stops_within_allocation_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L131-L171),
-    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1441-L1499),
-    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1501-L1533),
-    [`tests::search_files_aborts_early_when_reply_exceeds_frame_budget`](../symbiotic-harness/src/lib.rs#L1710-L1743),
-    [`tests::search_files_bounds_large_directory_enumeration`](../symbiotic-harness/src/lib.rs#L1846-L1867),
-    [`tests::parse_run_command_args_rejects_invalid_and_out_of_range_timeouts`](../symbiotic-harness/src/lib.rs#L1795-L1844),
-    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1535-L1560),
-    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1562-L1595),
-    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1597-L1620)
-    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1622-L1708)),
-    [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2128-L2176).
+    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1513-L1584),
+    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1586-L1624),
+    [`tests::search_files_aborts_early_when_reply_exceeds_frame_budget`](../symbiotic-harness/src/lib.rs#L1801-L1834),
+    [`tests::search_files_bounds_large_directory_enumeration`](../symbiotic-harness/src/lib.rs#L1937-L1970),
+    [`tests::parse_run_command_args_rejects_invalid_and_out_of_range_timeouts`](../symbiotic-harness/src/lib.rs#L1886-L1935),
+    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1626-L1651),
+    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1653-L1686),
+    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1688-L1711)
+    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1713-L1799)),
+    [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2231-L2279).
   - Gateway config, `health_path` route requirement, header validation, silent-socket & stalled initial upload `io_timeout`, shared-account policy, Claude `--json-schema` launch-boundary delivery & single-encode reuse, and quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
     [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1610-L1628),
     [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1630-L1676),
@@ -842,7 +850,7 @@ directory with `group_readable: true`, point `spaceport-control`'s
     [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](src/cli/mod.rs#L4090-L4232),
     [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](src/cli/mod.rs#L4234-L4730),
     [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](src/cli/mod.rs#L1800-L1851).
-  - Saturation, deterministic sibling cooldown persistence, single-lookup acquisition, ungated startup-lookup skip, SQLite-confirmed gate persistence & identical-gate retry/dedup, HTTP open-gate fast path & initial lookup wait, post-acquire TOCTOU recheck, account-matched Core quota gate & real-Core allowance / reset / below-limit reopening, `job_id` & exact `request_id` recovery + reconciliation (including missing-usage `reconcile` failure) (`cargo test --locked -p symbiotic-gateway cli::`, `request_record_tests`, `request_records_cli_empty_usage_maps_to_none`, and `--test cli_real_core`):
+  - Saturation, deterministic sibling cooldown persistence, single-lookup acquisition, ungated startup-lookup skip, SQLite-confirmed gate persistence & identical-gate retry/dedup, HTTP open-gate fast path & initial lookup wait, post-acquire TOCTOU recheck, direct native-Core quota allowance / missing-usage `reconcile` + indirect shared-gate passthrough fixtures (`window_reset` / `below_limit`, while native CLI boundary checks for those two reopenings remain unverified and Core reconciliation after legitimate reopening is tracked in `#229`), and Rust storage-interface `job_id` / exact `request_id` recovery fixtures over real `outbox.sqlite` and Core `events.since` (Steps 15–17 shell/Python commands are operator templates over those interfaces) (`cargo test --locked -p symbiotic-gateway cli::`, `request_record_tests`, `request_records_cli_empty_usage_maps_to_none`, and `--test cli_real_core`):
     [`cli::tests::codex_cli_account_honors_quota_gate_refusal`](src/cli/mod.rs#L1751-L1798),
     [`cli::tests::gateway_cli_socket_enforces_saturation_and_cooldown_refusals`](src/cli/mod.rs#L2350-L2492),
     [`cli::tests::cli_pool_rechecks_quota_and_cooldown_after_selection_delay`](src/cli/mod.rs#L3164-L3363),

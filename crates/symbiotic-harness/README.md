@@ -23,15 +23,18 @@
   trailing `/` on directories, encoding filenames with newlines unambiguously)
   incrementally against `MAX_SEARCH_ENCODED_BYTES` (`16 MiB - 4096`, returning
   JSON-RPC `-32000` `tool_response_too_large` before retaining oversized
-  listings), supports exact single-line and multiline literal substring matching
-  in `search_files` (reporting the 1-based starting line of each match), and skips
-  `.git/` and `target/` directories during recursive `search_files` discovery
-  (regular files with those names are still searched, and explicit `path`
-  selections search the chosen subtree directly) while reporting omitted
-  directories, search truncation (`MAX_SEARCH_MATCHES = 200`,
+  listings), supports exact single-line and overlapping multiline literal
+  substring matching in `search_files` (returning a JSON object
+  `{"matches":[{"path","line","text"},...]}`, encoding filenames with newlines
+  or colons unambiguously and reporting the 1-based starting line of each
+  matching line, with optional `"incomplete"` or `"scope_note"` metadata), and
+  skips `.git/` and `target/` directories during recursive `search_files`
+  discovery (regular files with those names are still searched, and explicit
+  `path` selections search the chosen subtree directly) while reporting
+  omitted directories, search truncation (`MAX_SEARCH_MATCHES = 200`,
   `MAX_SEARCH_FILES = 2000`, `MAX_SEARCH_DIR_ENTRIES = 2000` stopping
   deterministically before sorting/scanning an oversized directory), or skipped
-  files explicitly.
+  files in those metadata fields.
 - **Scoped shell execution (`run_command`, opt-in via `--allow-shell`):**
   Validates explicit `timeout_secs` strictly as integers in `1..=120`
   (defaulting to `30s` only when omitted), scrubs provider/vault environment
@@ -41,18 +44,19 @@
 - **Gateway relay vs worker command deadline contract:** Gateway's `McpRelay`
   enforces a hard **120 s** per-call HTTP timeout (`HTTP 504 worker_mcp_timeout`)
   starting when the JSON-RPC request enters the relay queue. On the worker side,
-  `WorkerMcpServer` first acquires a bounded in-flight tool-task permit
-  (`MAX_IN_FLIGHT_TOOL_TASKS`) before entering `run_command`, where the
-  `1..=120 s` timer (recommended `<= 110 s` or lower when running concurrent
-  tool calls to leave headroom for both permit queueing and IPC) starts and
-  bounds **both** waiting for the worker shell lock and child execution,
-  preventing stale commands from spawning after their `run_command` budget
-  expires. If `McpRelay`'s independent 120 s enqueue timer still expires ahead
-  of the worker budget (due to tool-task permit queueing or IPC skew) while the
-  stream remains open, `worker_mcp_timeout` takes caller-facing precedence on
-  the MCP channel and the worker task retains its tool-task permit until its own
-  `run_command` deadline completes (with its reply discarded by the relay) or the
-  stream closes/cancels (which kills the worker's process group immediately).
+  `WorkerMcpServer` first acquires a bounded in-flight tool-task permit (up to
+  **16** active tool tasks per invocation, `MAX_CONCURRENT_MCP_TASKS`) before
+  entering `run_command`, where the `1..=120 s` timer (recommended `<= 110 s`
+  or lower when running concurrent tool calls to leave headroom for both permit
+  queueing and IPC) starts and bounds **both** waiting for the worker shell lock
+  and child execution, preventing stale commands from spawning after their
+  `run_command` budget expires. If `McpRelay`'s independent 120 s enqueue timer
+  still expires ahead of the worker budget (due to waiting behind 16 active
+  tool-task permits or IPC skew) while the stream remains open,
+  `worker_mcp_timeout` takes caller-facing precedence on the MCP channel and the
+  worker task retains its tool-task permit until its own `run_command` deadline
+  completes (with its reply discarded by the relay) or the stream closes/cancels
+  (which kills the worker's process group immediately).
 - **Dependency boundary & frame limits (`protocol`, `ndjson`, CLI admission):** Uses Hyper's HTTP/2 client only for local Unix socket framing with zero outbound provider clients, TLS stacks, credentials, or SQLite state. CLI admission bounds `--prompt-file` reads at 4 MiB (`MAX_PROMPT_BYTES`) and raw `--json-schema` reads at 16 MiB (`MAX_NDJSON_FRAME_BYTES`) and rejects explicit JSON `null` schemas before parsing or transport. Both encoded client invocations and individual NDJSON lines (excluding newline) are capped at 16 MiB (`MAX_NDJSON_FRAME_BYTES`) so worst-case 6x JSON escaping of 2 MiB file writes fits with room for envelope overhead. `edit_file` sends both `target` and `replacement` inside one 16 MiB frame (suitable for targeted hunks; near-2 MiB full-file rewrites with heavy escaping can exceed 16 MiB and should use `write_file` or smaller hunks). `search_files` and `list_dir` track encoded output incrementally against the 16 MiB frame budget (`MAX_NDJSON_FRAME_BYTES - 4096`) and stop early with JSON-RPC `-32000` `tool_response_too_large` rather than retaining oversized replies.
 
 ## CLI
