@@ -268,14 +268,16 @@ commit records are not alternative canonical accounting stores.
   **Gateway accounting requirements and verification basis (reciprocal links):**
   - `GW-ACC-1` (**Active** · *Code & socket test*): Every native CLI/MCP
     invocation commits its post-attempt `RequestRecord` to `outbox.sqlite`
-    (`insert_durable`) before returning `ServerFrame::Completed` or terminal
-    driver/timeout/shutdown failures, returning `receipt_persist_failed` with
-    the generated `request_id` (and propagating `StateUnavailable` from clean
-    shutdown drain) if persistence fails — verified by
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3319-L3431),
-    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3434-L3556),
+    (`insert_durable`) before returning `ServerFrame::Completed`, native quota
+    refusals, or terminal driver/timeout/shutdown failures, returning
+    `receipt_persist_failed` with the generated `request_id` (and propagating
+    `StateUnavailable` from clean shutdown drain) if persistence fails —
+    verified by
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3343-L3455),
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3458-L3580),
+    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3700-L3800),
     and
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2187-L2448).
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2211-L2472).
   - `GW-ACC-2` (**Active** · *Fixture integration against `symbiotic-core-service`*):
     Codex native accounts check Core weekly quota-window gating, enforce
     `402 quota_exhausted` refusals until `allow_over_limit` is answered in Core,
