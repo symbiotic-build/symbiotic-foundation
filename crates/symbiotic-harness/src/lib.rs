@@ -1250,7 +1250,28 @@ impl HarnessClient {
         workspace_root: &Path,
         run_id_header: Option<&str>,
         allow_shell: bool,
+        request: InvokeRequest,
+    ) -> Result<HarnessResult> {
+        Self::invoke_with_shell_until(
+            socket_path,
+            workspace_root,
+            run_id_header,
+            allow_shell,
+            request,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    /// Execute one invocation end-to-end, cancelling active worker tasks and killing spawned
+    /// shell process groups before returning if `cancel` completes.
+    pub async fn invoke_with_shell_until<F: std::future::Future<Output = ()>>(
+        socket_path: &Path,
+        workspace_root: &Path,
+        run_id_header: Option<&str>,
+        allow_shell: bool,
         mut request: InvokeRequest,
+        cancel: F,
     ) -> Result<HarnessResult> {
         if request.mcp_tools.is_empty() && request.mode == Mode::McpBridge {
             request.mcp_tools = WorkerMcpServer::tool_names_for(allow_shell);
@@ -1290,14 +1311,24 @@ impl HarnessClient {
             .body(StreamBody::new(body_stream))
             .map_err(|e| HarnessError::Protocol(format!("build_request: {e}")))?;
 
+        tokio::pin!(cancel);
+
         tx.send(invoke_line)
             .await
             .map_err(|_| HarnessError::Protocol("send_invoke_failed".into()))?;
 
-        let response = sender
-            .send_request(http_req)
-            .await
-            .map_err(|e| HarnessError::Protocol(format!("send_request_failed: {e}")))?;
+        let response = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                drop(tx);
+                conn_task.abort();
+                let _ = conn_task.await;
+                return Err(HarnessError::Protocol("cancelled".into()));
+            }
+            res = sender.send_request(http_req) => {
+                res.map_err(|e| HarnessError::Protocol(format!("send_request_failed: {e}")))?
+            }
+        };
         if response.status() != StatusCode::OK {
             let reason = response
                 .headers()
@@ -1321,8 +1352,15 @@ impl HarnessClient {
 
         let final_outcome = loop {
             while mcp_tasks.try_join_next().is_some() {}
-            let Some(line) = reader.next_line().await? else {
-                return Err(HarnessError::Protocol(
+            let next_line = tokio::select! {
+                biased;
+                _ = &mut cancel => {
+                    break Err(HarnessError::Protocol("cancelled".into()));
+                }
+                line = reader.next_line() => line?,
+            };
+            let Some(line) = next_line else {
+                break Err(HarnessError::Protocol(
                     "stream_closed_before_completed".into(),
                 ));
             };
@@ -1425,8 +1463,10 @@ impl HarnessClient {
         };
 
         mcp_tasks.abort_all();
+        while mcp_tasks.join_next().await.is_some() {}
         drop(tx);
         conn_task.abort();
+        let _ = conn_task.await;
         final_outcome
     }
 }

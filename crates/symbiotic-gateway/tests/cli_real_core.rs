@@ -1040,3 +1040,172 @@ async fn gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_
 
     core_task.abort();
 }
+
+/// Verifies `GW-ACC-3` (docs/architecture/boundary.md): documented Procedures A and B scripts retain the initial pending count across later-page Core failures (exit `2` `INCOMPLETE:`), deduplicate complete scans, and report exact `not_found` (exit `1`).
+#[test]
+fn gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let readme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
+    let readme = std::fs::read_to_string(&readme_path).unwrap();
+    let sec_start = readme
+        .find("#### Receipt Lookup and Reconciliation")
+        .expect("Receipt Lookup and Reconciliation section must exist in README.md");
+    let sec_end = readme[sec_start..]
+        .find("- **No matches in either store:**")
+        .expect("No matches bullet must close Procedure A/B script section");
+    let sec = &readme[sec_start..sec_start + sec_end];
+
+    let mut scripts = Vec::new();
+    let mut cursor = sec;
+    while let Some(open) = cursor.find("```sh\n") {
+        let after_open = &cursor[open + 6..];
+        let close = after_open
+            .find("\n```")
+            .expect("recovery script fence must close");
+        scripts.push(after_open[..close].to_string());
+        cursor = &after_open[close + 4..];
+    }
+    assert_eq!(
+        scripts.len(),
+        4,
+        "expected exactly 4 recovery scripts (A1, A2, B1, B2) in README.md"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let gw_state = dir.path().join("gw-state");
+    let core_state = dir.path().join("core-state");
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&gw_state).unwrap();
+    std::fs::create_dir_all(&core_state).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let fake_core = bin_dir.join("symbiotic-core");
+    std::fs::write(
+        &fake_core,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+mode = os.environ.get("FAKE_CORE_MODE", "ok")
+req = json.loads(sys.argv[4])
+after = req["after"]
+if mode == "fail_page2" and after > 0:
+    print("mock page 2 failure", file=sys.stderr)
+    sys.exit(1)
+if after == 0:
+    print(json.dumps({
+        "events": [
+            {"seq": 1, "kind": "model.request", "payload": {"request_id": "cli-111", "job_id": "run-1", "account": "default/codex-1", "status": 200}},
+            {"seq": 2, "kind": "model.request", "payload": {"request_id": "cli-222", "job_id": "run-1", "account": "default/codex-1", "status": 504}},
+        ],
+        "last_seq": 2,
+    }))
+else:
+    print(json.dumps({"events": [], "last_seq": 2}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_core, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let outbox_path = gw_state.join("outbox.sqlite");
+    let conn = rusqlite::Connection::open(&outbox_path).unwrap();
+    conn.execute(
+        "CREATE TABLE outbox (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL, record TEXT NOT NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO outbox (seq, request_id, record) VALUES (?1, ?2, ?3)",
+        (
+            1i64,
+            "cli-111",
+            serde_json::json!({"request_id": "cli-111", "job_id": "run-1", "account": "default/codex-1", "status": 200}).to_string(),
+        ),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO outbox (seq, request_id, record) VALUES (?1, ?2, ?3)",
+        (
+            2i64,
+            "cli-333",
+            serde_json::json!({"request_id": "cli-333", "job_id": "run-1", "account": "default/codex-1", "status": 402, "refused": "quota_exhausted"}).to_string(),
+        ),
+    )
+    .unwrap();
+    drop(conn);
+
+    let snap_path = dir.path().join("snap.json");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let run_script = |script: &str, req_id: &str, fake_mode: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .env("PATH", &path_env)
+            .env("RUN_ID", "run-1")
+            .env("REQUEST_ID", req_id)
+            .env("GATEWAY_STATE_DIR", &gw_state)
+            .env("CORE_STATE_DIR", &core_state)
+            .env("OUTBOX_SNAPSHOT", &snap_path)
+            .env("FAKE_CORE_MODE", fake_mode)
+            .output()
+            .unwrap()
+    };
+
+    // Procedure A Step 1 saves 2 pending receipts to OUTBOX_SNAPSHOT.
+    let out_a1 = run_script(&scripts[0], "", "ok");
+    assert!(
+        out_a1.status.success(),
+        "A1 failed: {}",
+        String::from_utf8_lossy(&out_a1.stderr)
+    );
+    let snap_raw = std::fs::read_to_string(&snap_path).unwrap();
+    let snap_json: Value = serde_json::from_str(&snap_raw).unwrap();
+    assert_eq!(snap_json.as_object().unwrap().len(), 2);
+
+    // Procedure A Step 2 failing on page 2 after page 1 added cli-222 must still exit 2 and report 2 pending receipts.
+    let out_a2_p2 = run_script(&scripts[1], "", "fail_page2");
+    assert_eq!(out_a2_p2.status.code(), Some(2));
+    let err_a2_p2 = String::from_utf8_lossy(&out_a2_p2.stderr);
+    assert!(
+        err_a2_p2.contains("INCOMPLETE:") && err_a2_p2.contains("2 pending outbox receipt(s)"),
+        "expected INCOMPLETE with 2 pending outbox receipt(s), got: {err_a2_p2}"
+    );
+    let snap_after_fail: Value =
+        serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
+    assert_eq!(snap_after_fail, snap_json);
+
+    // Procedure A Step 2 completing cleanly deduplicates cli-111 and retains cli-222 + cli-333.
+    let out_a2_ok = run_script(&scripts[1], "", "ok");
+    assert!(
+        out_a2_ok.status.success(),
+        "A2 ok failed: {}",
+        String::from_utf8_lossy(&out_a2_ok.stderr)
+    );
+    let std_a2_ok = String::from_utf8_lossy(&out_a2_ok.stdout);
+    assert!(
+        std_a2_ok.contains("cli-111")
+            && std_a2_ok.contains("cli-222")
+            && std_a2_ok.contains("cli-333"),
+        "expected deduplicated cli-111/222/333 in stdout, got: {std_a2_ok}"
+    );
+
+    // Procedure B Step 1 pending hit, Step 2 delivered hit (0), miss (1), and page-2 failure (2).
+    let out_b1 = run_script(&scripts[2], "cli-333", "ok");
+    assert!(out_b1.status.success());
+    assert!(String::from_utf8_lossy(&out_b1.stdout).contains("pending: 2 cli-333"));
+
+    let out_b2_hit = run_script(&scripts[3], "cli-222", "ok");
+    assert!(out_b2_hit.status.success());
+    assert!(String::from_utf8_lossy(&out_b2_hit.stdout).contains("delivered:"));
+
+    let out_b2_miss = run_script(&scripts[3], "cli-999", "ok");
+    assert_eq!(out_b2_miss.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_b2_miss.stdout).contains("not_found: cli-999"));
+
+    let out_b2_p2 = run_script(&scripts[3], "cli-999", "fail_page2");
+    assert_eq!(out_b2_p2.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out_b2_p2.stderr).contains("INCOMPLETE:"));
+}
