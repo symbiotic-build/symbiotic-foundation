@@ -118,6 +118,14 @@ impl WorkspaceJail {
     /// Resolve a target path for write/create, rejecting `..` traversal or symlink escapes.
     pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf> {
         let joined = self.join_checked(raw)?;
+        if raw.ends_with('/')
+            || raw.ends_with(std::path::MAIN_SEPARATOR)
+            || raw == "."
+            || raw.ends_with("/.")
+            || Path::new(raw).file_name().is_none()
+        {
+            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
+        }
         if joined.exists() {
             return self.resolve_existing(raw);
         }
@@ -680,6 +688,52 @@ impl WorkerMcpServer {
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
 
+        #[cfg(unix)]
+        enum WaitMode {
+            NoReap(u32),
+            WaitChild,
+        }
+        #[cfg(unix)]
+        let wait_mode = match pid {
+            Some(p) => WaitMode::NoReap(p),
+            None => WaitMode::WaitChild,
+        };
+
+        #[cfg(unix)]
+        let wait_fut = async {
+            match wait_mode {
+                WaitMode::NoReap(raw_pid) => {
+                    let (stdout_res, stderr_res, exit_res) = tokio::join!(
+                        read_bounded_stream(&mut stdout_pipe, MAX_CMD_OUTPUT_BYTES),
+                        read_bounded_stream(&mut stderr_pipe, MAX_CMD_OUTPUT_BYTES),
+                        wait_child_exited_no_reap(raw_pid),
+                    );
+                    exit_res?;
+                    let (out_bytes, out_trunc) = stdout_res?;
+                    let (err_bytes, err_trunc) = stderr_res?;
+                    Ok::<_, std::io::Error>((None, out_bytes, out_trunc, err_bytes, err_trunc))
+                }
+                WaitMode::WaitChild => {
+                    let (stdout_res, stderr_res, status_res) = tokio::join!(
+                        read_bounded_stream(&mut stdout_pipe, MAX_CMD_OUTPUT_BYTES),
+                        read_bounded_stream(&mut stderr_pipe, MAX_CMD_OUTPUT_BYTES),
+                        child.wait(),
+                    );
+                    let status = status_res?;
+                    let (out_bytes, out_trunc) = stdout_res?;
+                    let (err_bytes, err_trunc) = stderr_res?;
+                    Ok::<_, std::io::Error>((
+                        Some(status),
+                        out_bytes,
+                        out_trunc,
+                        err_bytes,
+                        err_trunc,
+                    ))
+                }
+            }
+        };
+
+        #[cfg(not(unix))]
         let wait_fut = async {
             let (stdout_res, stderr_res, status_res) = tokio::join!(
                 read_bounded_stream(&mut stdout_pipe, MAX_CMD_OUTPUT_BYTES),
@@ -689,13 +743,19 @@ impl WorkerMcpServer {
             let status = status_res?;
             let (out_bytes, out_trunc) = stdout_res?;
             let (err_bytes, err_trunc) = stderr_res?;
-            Ok::<_, std::io::Error>((status, out_bytes, out_trunc, err_bytes, err_trunc))
+            Ok::<_, std::io::Error>((Some(status), out_bytes, out_trunc, err_bytes, err_trunc))
         };
 
         let result = tokio::time::timeout_at(deadline, wait_fut).await;
         match result {
-            Ok(Ok((status, out_bytes, out_trunc, err_bytes, err_trunc))) => {
-                pg_guard.disarm();
+            Ok(Ok((maybe_status, out_bytes, out_trunc, err_bytes, err_trunc))) => {
+                // Kill any remaining processes in `-pgid` BEFORE reaping `child`, so `pgid`
+                // cannot be recycled between `wait` and `killpg`.
+                pg_guard.kill_and_drain_before_reap().await;
+                let status = match maybe_status {
+                    Some(status) => status,
+                    None => child.wait().await?,
+                };
                 let stdout = format_capped_utf8(&out_bytes, out_trunc);
                 let stderr = format_capped_utf8(&err_bytes, err_trunc);
                 let code = status.code().unwrap_or(-1);
@@ -704,12 +764,12 @@ impl WorkerMcpServer {
                 ))
             }
             Ok(Err(e)) => {
-                pg_guard.kill_now();
+                pg_guard.kill_and_drain_before_reap().await;
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 Err(e.into())
             }
             Err(_) => {
-                pg_guard.kill_now();
+                pg_guard.kill_and_drain_before_reap().await;
                 let _ = tokio::time::timeout(Duration::from_secs(2), async {
                     let _ = tokio::join!(
                         child.wait(),
@@ -1054,6 +1114,31 @@ fn append_search_match(
     Ok(true)
 }
 
+#[cfg(unix)]
+async fn wait_child_exited_no_reap(pid: u32) -> std::io::Result<()> {
+    let id = pid as libc::id_t;
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is valid writable storage for `siginfo_t`; `WEXITED | WNOWAIT`
+            // waits for child `pid` to exit without reaping it so its PGID cannot be recycled
+            // before `ProcessGroupGuard::kill_now` signals `-pgid`.
+            let rc =
+                unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("waitid task failed: {e}")))?
+}
+
 struct ProcessGroupGuard {
     pid: Option<u32>,
 }
@@ -1063,22 +1148,53 @@ impl ProcessGroupGuard {
         Self { pid }
     }
 
-    fn disarm(&mut self) {
-        self.pid = None;
-    }
-
     fn kill_now(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.pid.take()
             && let Ok(pgid) = i32::try_from(pid)
             && pgid > 0
         {
-            // SAFETY: `pgid` came from a live child spawned with `process_group(0)`
-            // that has not yet been reaped; sending `SIGKILL` to `-pgid` kills its group.
+            // SAFETY: `pgid` came from a child spawned with `process_group(0)` that has
+            // not yet been reaped (`waitid(..., WNOWAIT)` leaves it un-reaped until after
+            // this call), so sending `SIGKILL` to `-pgid` kills its process group cleanly.
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
         }
+    }
+
+    async fn kill_and_drain_before_reap(&mut self) {
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            if let Some(pid) = self.pid.take()
+                && let Ok(pgid) = i32::try_from(pid)
+                && pgid > 0
+            {
+                let mut saw_live = false;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                while tokio::time::Instant::now() < deadline {
+                    // SAFETY: `pgid` came from a child spawned with `process_group(0)` that has
+                    // not yet been reaped (`waitid(..., WNOWAIT)` keeps it un-reaped until this
+                    // method returns), so `pgid` cannot be recycled during this drain loop.
+                    let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    if rc == 0 {
+                        saw_live = true;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    } else if saw_live {
+                        // Brief grace check in case a descendant was mid-fork (`SIDL`) on XNU/BSD.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+                            continue;
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(unix, not(target_os = "linux"))))]
+        self.kill_now();
     }
 }
 
@@ -3120,5 +3236,101 @@ mod tests {
             json!([{ "path": "small.txt", "line": 1, "text": "needle" }])
         );
         assert_eq!(parsed["incomplete"]["skipped_files"], json!(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_kills_detached_background_child_after_shell_exit() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("bg_alive.fifo");
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let mut fifo_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path)
+            .unwrap();
+
+        let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+        let (_, resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_command",
+                    "arguments": {
+                        "command": "exec 3>bg_alive.fifo; printf 'R' >&3; ( exec </dev/null >/dev/null 2>&1; sleep 5 ) &"
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("exit_code=0"), "{text}");
+
+        // Wait briefly for kernel process teardown; EOF on the FIFO proves the detached
+        // background child holding FD 3 was killed before run_command returned.
+        let mut saw_ready = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut buf = [0u8; 8];
+        loop {
+            match fifo_file.read(&mut buf) {
+                Ok(0) => {
+                    assert!(saw_ready, "FIFO closed before readiness byte was read");
+                    break;
+                }
+                Ok(n) => {
+                    assert!(buf[..n].iter().all(|&b| b == b'R'));
+                    saw_ready = true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected FIFO read error: {err}"),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached background child holding FIFO FD remained alive after run_command exit"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_directory_form_path_without_overwriting_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes");
+        std::fs::write(&notes, "original").unwrap();
+
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        for bad_path in ["notes/", "notes/."] {
+            let (_, resp) = srv
+                .handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "write_file",
+                        "arguments": { "path": bad_path, "content": "overwritten" }
+                    }
+                }))
+                .await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "expected directory-form write_file({bad_path:?}) to fail: {resp}"
+            );
+            let msg = resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                msg.contains("not_a_file"),
+                "expected not_a_file error for {bad_path:?}, got: {msg}"
+            );
+        }
+
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "original");
     }
 }
