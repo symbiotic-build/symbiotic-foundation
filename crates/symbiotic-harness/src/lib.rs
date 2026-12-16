@@ -1340,13 +1340,34 @@ impl HarnessClient {
                     driver = d;
                 }
                 ServerFrame::McpRequest { id, body } => {
+                    let Ok(permit) = mcp_sem.clone().try_acquire_owned() else {
+                        let rpc_id = match body.get("id") {
+                            Some(Value::Number(n)) => Value::Number(n.clone()),
+                            Some(Value::String(s)) if s.len() <= 256 => Value::String(s.clone()),
+                            _ => Value::Null,
+                        };
+                        drop(body);
+                        let overload = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": -32000,
+                                "message": "worker_too_many_pending_mcp_calls"
+                            }
+                        });
+                        if let Ok(line) = encode_ndjson_line(&ClientFrame::McpResponse {
+                            id,
+                            status: 429,
+                            body: overload,
+                        }) {
+                            let _ = tx.try_send(line);
+                        }
+                        continue;
+                    };
                     let srv = mcp_server.clone();
                     let reply_tx = tx.clone();
-                    let sem = mcp_sem.clone();
                     mcp_tasks.spawn(async move {
-                        let Ok(_permit) = sem.acquire_owned().await else {
-                            return;
-                        };
+                        let _permit = permit;
                         let rpc_id = body.get("id").cloned();
                         let (status, resp_body) = srv.handle_rpc(&body).await;
                         let line = match encode_ndjson_line(&ClientFrame::McpResponse {

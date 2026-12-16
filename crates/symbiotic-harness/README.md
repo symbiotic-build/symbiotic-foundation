@@ -46,28 +46,35 @@
   variables, bounds stdout/stderr retention to 64 KiB each without buffering
   unbounded child output, runs in an isolated process group, and kills the
   entire group on timeout or cancellation.
-- **Gateway relay vs worker command deadline contract:** Gateway's `McpRelay`
+- **Gateway relay vs worker pre-spawn admission & deadline contract:** Gateway's `McpRelay`
   separates body collection from its reply timeout: first it reads and decodes
   up to **16 MiB** (`MAX_MCP_BODY_BYTES` / `MAX_NDJSON_FRAME_BYTES`) for the
-  request body and outgoing frame without a per-upload deadline (bounded by byte
-  size and the outer invocation timeout); only **after** the encoded JSON-RPC
-  request is accepted onto the worker outbound channel does `McpRelay` start its
-  independent **120 s** reply timer (`HTTP 504 worker_mcp_timeout`). On the worker side,
-  `WorkerMcpServer` first acquires a bounded in-flight tool-task permit (up to
-  **16** active tool tasks per invocation, `MAX_CONCURRENT_MCP_TASKS`) before
-  entering `run_command`, where the `1..=120 s` timer (recommended `<= 110 s`
-  or lower when running concurrent tool calls to leave headroom for both permit
-  queueing and IPC) starts and bounds **both** waiting for the worker shell lock
-  and child execution, preventing stale commands from spawning after their
-  `run_command` budget expires. If `McpRelay`'s independent 120 s reply timer
-  still expires ahead of the worker budget (due to waiting behind 16 active
-  tool-task permits or IPC skew) while the stream remains open,
-  `worker_mcp_timeout` takes caller-facing precedence on the MCP channel;
-  `McpRelay` drops its reply waiter (discarding any later reply), while on the
-  worker side any already-running task continues until its own `run_command`
-  deadline completes and any queued tool call still waiting on the 16-permit
-  `MAX_CONCURRENT_MCP_TASKS` semaphore or worker shell lock can still acquire it
-  and execute later while the stream stays open (so workspace side effects
+  request body and outgoing frame without a per-upload or enqueue deadline (the
+  outer invocation deadline applies **only** when the caller sets
+  `--timeout-secs`; omitting `--timeout-secs` awaits the driver without an outer
+  invocation timeout); only **after** the encoded JSON-RPC request is accepted
+  onto the worker outbound channel does `McpRelay` start its independent
+  **120 s** reply timer (`HTTP 504 worker_mcp_timeout`). On the worker side,
+  `HarnessClient` acquires a bounded tool-task permit (up to **16** concurrent
+  active tasks per invocation, `MAX_CONCURRENT_MCP_TASKS`) via
+  `try_acquire_owned()` **before** spawning a task or retaining the request
+  body: when all 16 permits are busy, it drops the body immediately (keeping
+  only a bounded scalar `rpc_id`) and returns compact `ClientFrame::McpResponse
+  { status: 429 }` JSON-RPC `-32000` `worker_too_many_pending_mcp_calls` via
+  non-blocking `try_send`, keeping the stream reader free for terminal frames
+  (`Completed`/`Error`) rather than buffering waiting requests in spawned tasks.
+  For admitted `run_command` tasks, the `1..=120 s` timer (recommended
+  `<= 110 s` or lower when running concurrent shell calls for headroom) starts
+  upon entering `run_command` and bounds **both** waiting for the worker shell
+  lock and child execution, refusing stale commands after their `run_command`
+  budget expires. If `McpRelay`'s independent 120 s reply timer expires ahead
+  of an admitted worker task's budget (due to active shell-lock queueing or IPC
+  skew) while the stream remains open, `worker_mcp_timeout` takes caller-facing
+  precedence on the MCP channel; `McpRelay` drops its reply waiter (discarding
+  any later reply and releasing its relay admission permit), while on the worker
+  side any already-admitted task — whether executing or waiting on the worker
+  shell lock inside `run_command` — continues until its own `run_command`
+  deadline completes while the stream stays open (so workspace side effects
   remain uncertain until inspected or the stream closes/cancels, which kills
   running process groups and aborts worker handlers).
 - **Dependency boundary & frame limits (`protocol`, `ndjson`, CLI admission):** Uses Hyper's HTTP/2 client only for local Unix socket framing with zero outbound provider clients, TLS stacks, credentials, or SQLite state. CLI admission bounds `--prompt-file` reads at 4 MiB (`MAX_PROMPT_BYTES`) and raw `--json-schema` reads at 16 MiB (`MAX_NDJSON_FRAME_BYTES`) and rejects explicit JSON `null` schemas before parsing or transport. Both encoded client invocations and individual NDJSON lines (excluding newline) are capped at 16 MiB (`MAX_NDJSON_FRAME_BYTES`) so worst-case 6x JSON escaping of 2 MiB file writes fits with room for envelope overhead. `edit_file` sends both `target` and `replacement` inside one 16 MiB frame (suitable for targeted hunks; near-2 MiB full-file rewrites with heavy escaping can exceed 16 MiB and should use `write_file` or smaller hunks). `search_files` and `list_dir` track encoded output incrementally against the 16 MiB frame budget (`MAX_NDJSON_FRAME_BYTES - 4096`) and stop early with JSON-RPC `-32000` `tool_response_too_large` rather than retaining oversized replies.
@@ -77,16 +84,25 @@
 ```sh
 # Direct against symbiotic-gateway's CLI socket (prerequisites: running gateway with
 # cli.socket_path, configured family/account login on control, and workspace dir).
-# Capture a unique --run-id before dispatch so dropped runs stay reconcilable:
+# Capture a unique --run-id before dispatch so dropped runs stay reconcilable, and
+# register it in the receiving Core instance when daily reconciliation is enabled
+# so Core does not flag receipts under requests.unknown_job (passed: false);
+# captured provider usage satisfies requests.without_usage.
+# (--timeout-secs is optional and enables the outer invocation_timed_out deadline.)
 set -eu
 RUN_ID=$(python3 -c 'import uuid; print(f"run-{uuid.uuid4()}")')
 printf 'RUN_ID=%s\n' "$RUN_ID"
+# Optional/conditional when Core daily reconciliation runs against CORE_STATE_DIR:
+# CORE_STATE_DIR='/path/to/matching-core-state'
+# symbiotic-core --state "$CORE_STATE_DIR" job.create \
+#   "{\"id\":\"$RUN_ID\",\"kind\":\"harness_run\",\"product\":\"cli\",\"model_route\":\"cli:agy\"}"
 symbiotic-harness run \
   --socket /var/lib/symbiotic-gateway/run/harness.sock \
   --workspace /path/to/workspace \
   --family agy \
   --mode mcp-bridge \
   --run-id "$RUN_ID" \
+  --timeout-secs 300 \
   --prompt "Read hello.txt and summarize"
 
 # Over Spaceport's worker socket inside an isolated sandbox (control-host

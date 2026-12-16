@@ -313,13 +313,16 @@ HTTP passthrough:
      HTTP `429 mcp_too_many_pending_calls`. Accepted notifications and
      whitespace-only empty bodies share that 16-permit admission cap and release
      their permit immediately on HTTP `202 Accepted`. Accepted JSON-RPC calls
-     collect the HTTP request body up to **16 MiB** (`MAX_MCP_BODY_BYTES`,
-     bounded by byte size rather than a separate upload timer; the outer
-     invocation timeout bounds stalled sessions), decode JSON, encode
-     `McpRequest` once against `MAX_NDJSON_FRAME_BYTES` (**16 MiB**), and return
-     HTTP `200` JSON-RPC `-32000` `tool_request_too_large` before enqueueing if
-     the frame wrapper pushes a near-limit call over 16 MiB (keeping the Harness
-     stream open so the session can retry smaller edits).
+     collect the HTTP request body up to **16 MiB** (`MAX_MCP_BODY_BYTES`),
+     decode JSON, encode `McpRequest` once against `MAX_NDJSON_FRAME_BYTES`
+     (**16 MiB**), and enqueue onto the worker outbound channel (return HTTP
+     `200` JSON-RPC `-32000` `tool_request_too_large` before enqueueing if the
+     frame wrapper pushes a near-limit call over 16 MiB, keeping the Harness
+     stream open so the session can retry smaller edits). Body collection and
+     worker-channel enqueue have **no separate per-upload or enqueue timer**:
+     when the caller passes `--timeout-secs`, the outer invocation deadline
+     (`invocation_timed_out`) bounds the full session; runs omitting
+     `--timeout-secs` await the driver without an outer invocation timeout.
   2. **120 s reply timer (starts only after worker channel enqueue):** Only
      **after** the worker outbound channel accepts the encoded request
      (`tx_to_worker.send_encoded(...).await` succeeds) does `McpRelay` start its
@@ -330,25 +333,31 @@ HTTP passthrough:
   `system_prompt_append` exceeding **64 KiB** (`MAX_ARGV_ELEMENT_BYTES`), and
   `claude-print` encodes inline `--json-schema` once at **64 KiB**
   (`invalid_input`).
-- **Relay vs worker tool deadline contract:** `McpRelay`'s **120 s** transport
+- **Relay vs worker tool deadline & pre-spawn admission contract:** `McpRelay`'s **120 s** transport
   timeout starts once an encoded MCP request is accepted onto the worker
-  channel (`HTTP 504 worker_mcp_timeout`). On the worker side, `WorkerMcpServer` first acquires its
-  bounded tool-task permit (up to **16** active tool tasks per invocation,
-  `MAX_CONCURRENT_MCP_TASKS`) before entering
-  `run_command`, where the `1..=120 s` timer (recommended `<= 110 s` or lower
-  under concurrent tool load for headroom) starts and bounds **both**
-  shell-lock queueing and child execution, refusing stale launches once that
-  budget expires. When the stream stays open and `McpRelay`'s independent 120 s
-  timer expires ahead of the worker budget (due to waiting behind 16 active
-  tool-task permits or IPC skew), `worker_mcp_timeout` takes caller-facing
-  precedence on the MCP
-  channel; `McpRelay` drops its reply waiter (discarding any later reply and
-  releasing its relay admission permit), while on the worker side both
-  already-running tasks (until their own deadline finishes) and queued tool
-  calls still waiting behind the 16-permit `MAX_CONCURRENT_MCP_TASKS` semaphore
-  or worker shell lock can still acquire them and execute later while the stream
-  remains open, leaving workspace effects uncertain until inspected or the
-  stream closes/cancels (which kills running worker process groups immediately).
+  channel (`HTTP 504 worker_mcp_timeout`). On the worker side, `HarnessClient`
+  acquires a bounded tool-task permit (up to **16** concurrent active tasks per
+  invocation, `MAX_CONCURRENT_MCP_TASKS`) via `try_acquire_owned()` **before**
+  spawning a task or retaining the request body: if all 16 permits are busy, it
+  drops the body immediately (preserving only a bounded scalar `rpc_id`), emits
+  `ClientFrame::McpResponse { status: 429 }` with JSON-RPC `-32000`
+  `worker_too_many_pending_mcp_calls` via non-blocking `try_send`, and continues
+  reading the stream without queueing extra waiting requests or stalling
+  terminal frames (`Completed` / `Error`). For already-admitted `run_command`
+  calls, the `1..=120 s` timer (recommended `<= 110 s` or lower under
+  concurrent tool load for headroom) starts upon entering `run_command` and
+  bounds **both** waiting on the worker shell lock and child execution, refusing
+  stale launches once that budget expires. When the stream stays open and
+  `McpRelay`'s independent 120 s timer expires ahead of an admitted worker
+  task's budget (due to waiting behind active shell-lock work or IPC skew),
+  `worker_mcp_timeout` takes caller-facing precedence on the MCP channel;
+  `McpRelay` drops its reply waiter (discarding any later reply and releasing
+  its relay admission permit), while on the worker side any already-admitted
+  task — whether already running or waiting on the worker shell lock inside
+  `run_command` — continues until its own `run_command` deadline completes while
+  the stream stays open, leaving workspace effects uncertain until inspected or
+  the stream closes/cancels (which kills running worker process groups
+  immediately).
 - **Credential custody & trust boundary:** accounts authenticate under per-account
   `home_dir` or owner-only `api_key_file` (`SecretSource::OwnerOnlyFile`) on the
   control side behind optional `egress_proxy` (`HTTP_PROXY`/`HTTPS_PROXY`);
@@ -398,9 +407,18 @@ HTTP passthrough:
     another Foundation producer) emitting `codex.*` readings for that exact
     `<tenant>/<id>`. On a fresh native-only deployment (`passthrough.routes: []`)
     with no external meter producer for `<tenant>/<id>`, Core `budget.get`
-    returns `[]` and Codex accounts run without automatic weekly exhaustion
-    gating; verify whether a meter producer is populating Core via
-    `symbiotic-core --state /var/lib/symbiotic-core budget.get '{"account":"<tenant>/<id>"}'`.
+    returns `"budgets": []` and Codex accounts run without automatic weekly
+    exhaustion gating. To verify whether the Core instance serving the affected
+    gateway's configured `core_socket_path` has a quota meter for
+    `<tenant>/<id>`, set `CORE_STATE_DIR` to that Core instance's state
+    directory (`/var/lib/symbiotic-core` in the single-instance example below)
+    and inspect `"budgets"` via
+    `CORE_STATE_DIR='/path/to/matching-core-state'; symbiotic-core --state "$CORE_STATE_DIR" budget.get '{"account":"<tenant>/<id>"}'`:
+    look for entries whose `"name"` starts with `"codex."` (`state`, `spent`,
+    `limit`, `over_limit_allowed`, and `reading.resets_at`); an empty `"budgets":
+    []` array (or no `codex.*` entry) means Core currently holds no quota meter
+    for `<tenant>/<id>` and that gateway will not apply weekly exhaustion
+    gating to it.
   - When metered, Codex native accounts refresh open budgets from Core on dispatch
     (`Records::closed_native`, capturing exhaustion recorded by a separate meter
     producer while preserving cached open state if Core is offline), whereas open
@@ -603,7 +621,7 @@ symbiotic-core --state /var/lib/symbiotic-core job.create \
   "{\"id\":\"$RUN_ID\",\"kind\":\"harness_run\",\"product\":\"cli\",\"model_route\":\"cli:agy\"}"
 ```
 
-14. **Invoke `symbiotic-harness` with `"$RUN_ID"` (as `symbiotic`):** execute the bridged CLI run against `/var/lib/symbiotic-gateway/run/harness.sock` (expected result: exits `0` and prints the assistant response or `--json` `HarnessResult`).
+14. **Invoke `symbiotic-harness` with `"$RUN_ID"` (as `symbiotic`):** execute the bridged CLI run against `/var/lib/symbiotic-gateway/run/harness.sock` (`--timeout-secs` is optional and sets the outer `invocation_timed_out` deadline; omitting it awaits the driver without an outer invocation timeout; expected result: exits `0` and prints the assistant response or `--json` `HarnessResult`).
 
 ```sh
 set -eu
@@ -613,6 +631,7 @@ symbiotic-harness run \
   --family agy \
   --mode mcp-bridge \
   --run-id "$RUN_ID" \
+  --timeout-secs 300 \
   --prompt "Read hello.txt and summarize"
 ```
 
@@ -626,7 +645,7 @@ Authoritative inputs before querying any store:
 
 ##### Procedure A — Operation / `job_id` lookup (all attempts of a run)
 
-1. **Print and retain one full pending snapshot from `"$GATEWAY_STATE_DIR/outbox.sqlite"` first (as `symbiotic`):** bind `"$RUN_ID"` cleanly (`WHERE json_extract(record, '$.job_id') = ?`), print every matching pending receipt with its **complete** stored `record` JSON (`seq`, `request_id`, `account`, `status`, `refused`, `usage`, `model`, `job_id`, etc.), and write that exact JSON snapshot to `"$OUTBOX_SNAPSHOT"` before contacting Core. If Step 14 exited non-zero under `set -eu` or Core is down/slow, full pending receipt details remain printed and saved on disk (expected result: prints all full pending `{seq, request_id, record}` JSON lines and saves `"$OUTBOX_SNAPSHOT"`).
+1. **Print and retain one full pending snapshot from `"$GATEWAY_STATE_DIR/outbox.sqlite"` first (as `symbiotic`):** bind `"$RUN_ID"` cleanly (`WHERE json_extract(record, '$.job_id') = ?`), print each pending receipt to `stdout` as `<request_id> {"source": "pending:seq=<seq>", "record": <full RequestRecord JSON>}` followed by `snapshot_saved: <path> (<N> pending row(s))`, and write `"$OUTBOX_SNAPSHOT"` as a single JSON object keyed by `request_id` (`{"<request_id>": {"source": "pending:seq=<seq>", "record": <full RequestRecord JSON>}}`) before contacting Core. If Step 14 exited non-zero under `set -eu` or Core is down/slow, full pending receipt details remain printed and saved on disk.
 
 ```sh
 # If recovering in a new shell, set RUN_ID (Step 12 or Spaceport control run ID)
@@ -665,7 +684,7 @@ print(f"snapshot_saved: {snapshot_path} ({len(snapshot)} pending row(s))")
 PY
 ```
 
-2. **Load `"$OUTBOX_SNAPSHOT"`, paginate Core `events.since` with bounded subprocess timeout, and deduplicate by `request_id` (as `symbiotic`):** load Step 1's saved pending snapshot first, then paginate [`events.since`](../symbiotic-core-service/README.md#eventssince) against `"$CORE_STATE_DIR"` from `"after": 0` through `"events": []` with a bounded per-call timeout (`15s` in the script below so Core startup backups or outages fail explicitly instead of hanging indefinitely), matching `kind == "model.request"` and `payload.job_id == "$RUN_ID"` and advancing `"after"` to `"last_seq"` (by design in PR `#232`, infrequent manual incident recovery scans `events.since` from sequence `0` rather than adding new indexed Core query APIs; indexed `job_id`/`request_id` queries remain a future Core enhancement). If `symbiotic-core` times out, exits non-zero, or returns invalid JSON, the script prints an explicit `INCOMPLETE:` error to `stderr` noting that Step 1's pending outbox snapshot remains valid while Core's delivered records remain unchecked, and exits `2` without discarding Step 1's output; on clean completion through `"events": []`, it deduplicates Core records over Step 1's pending snapshot by `request_id` and prints the complete sorted set.
+2. **Load `"$OUTBOX_SNAPSHOT"` from Step 1, paginate Core `events.since` with bounded subprocess timeout, and deduplicate by `request_id` (as `symbiotic`):** read Step 1's saved JSON snapshot object from `"$OUTBOX_SNAPSHOT"`, then paginate [`events.since`](../symbiotic-core-service/README.md#eventssince) against `"$CORE_STATE_DIR"` from `"after": 0` through `"events": []` with a bounded per-call timeout (`15s` in the script below so Core startup backups or outages fail explicitly instead of hanging indefinitely), matching `kind == "model.request"` and `payload.job_id == "$RUN_ID"` and advancing `"after"` to `"last_seq"` (by design in PR `#232`, infrequent manual incident recovery scans `events.since` from sequence `0` rather than adding new indexed Core query APIs; indexed `job_id`/`request_id` queries remain a future Core enhancement). If `symbiotic-core` times out, exits non-zero, or returns invalid JSON, the script prints an explicit `INCOMPLETE:` error to `stderr` noting that Step 1's pending outbox snapshot remains valid while Core's delivered records remain unchecked, and exits `2` without discarding Step 1's output; on clean completion through `"events": []`, it deduplicates Core records over Step 1's pending snapshot by `request_id` and prints the complete sorted set.
 
 ```sh
 # Uses the same RUN_ID and OUTBOX_SNAPSHOT from step 1, plus the matching CORE_STATE_DIR:
@@ -678,16 +697,17 @@ python3 - "$RUN_ID" "$OUTBOX_SNAPSHOT" "$CORE_STATE_DIR" <<'PY'
 import json, os, subprocess, sys
 
 run_id, snapshot_path, core_state_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(snapshot_path, "r", encoding="utf-8") as fh:
+    seen = json.load(fh)
+pending_count = len(seen)
+
 if not os.path.isdir(core_state_dir):
     print(
         f"INCOMPLETE: Core state directory not found at {core_state_dir}; "
-        f"Core delivered records remain unchecked while pending receipts in {snapshot_path} remain valid",
+        f"Core delivered records remain unchecked while {pending_count} pending outbox receipt(s) in {snapshot_path} remain valid",
         file=sys.stderr,
     )
     sys.exit(2)
-
-with open(snapshot_path, "r", encoding="utf-8") as fh:
-    seen = json.load(fh)
 
 after = 0
 while True:
@@ -709,7 +729,7 @@ while True:
     except subprocess.TimeoutExpired:
         print(
             f"INCOMPLETE: timed out querying Core ({core_state_dir}) at after={after}; "
-            f"Core delivered records remain unchecked while {len(seen)} pending outbox receipt(s) in {snapshot_path} remain valid",
+            f"Core delivered records remain unchecked while {pending_count} pending outbox receipt(s) in {snapshot_path} remain valid",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -717,7 +737,7 @@ while True:
         detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
         print(
             f"INCOMPLETE: Core query failed ({core_state_dir}) at after={after}: {detail}; "
-            f"Core delivered records remain unchecked while {len(seen)} pending outbox receipt(s) in {snapshot_path} remain valid",
+            f"Core delivered records remain unchecked while {pending_count} pending outbox receipt(s) in {snapshot_path} remain valid",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -929,19 +949,29 @@ workers at `/run/egress/harness/harness.sock` (`spaceport-agent`
        tenants) and inspect the returned `budgets` array via
        [`budget.get`](../symbiotic-core-service/README.md#budgetget) for every
        `codex.*` entry whose `"state": "exhausted"` and
-       `"over_limit_allowed": false` (using its `open_decision_ids`
+       `"over_limit_allowed": false`, checking its `"reading.resets_at"`
+       against current UTC time **before** selecting or answering any decision.
+       (`AccountGate::closed` in [`records.rs`](src/records.rs#L264-L280)
+       already reopens any window whose `reading.resets_at <= now` as
+       `window_reset` — only consider windows whose `"reading.resets_at"` is
+       absent or still in the future, then copy its `open_decision_ids`
        `-exhausted-` ID `budget-<account>-<name>-exhausted-<n>` — do **not**
        select a `-warning-` decision):
 
        ```sh
        CORE_STATE_DIR='/path/to/matching-core-state'   # e.g. /var/lib/symbiotic-core
+       date -u +"%Y-%m-%dT%H:%M:%SZ"
        symbiotic-core --state "$CORE_STATE_DIR" budget.get '{"account":"<tenant>/<id>"}'
        ```
 
-    2. Answer that copied `-exhausted-` decision ID for that budget with
-       `revision: 1` and `"optionId": "allow_over_limit"` via
+    2. Answer that copied `-exhausted-` decision ID **only** for a window whose
+       `"reading.resets_at"` is absent or still in the future (`> now` UTC),
+       with `revision: 1` and `"optionId": "allow_over_limit"` via
        [`decision.answer`](../symbiotic-core-service/README.md#decisionanswer)
-       ([`budgets.rs`](../../crates/symbiotic-core-service/src/budgets.rs#L304)):
+       ([`budgets.rs`](../../crates/symbiotic-core-service/src/budgets.rs#L304))
+       (do **not** authorize `allow_over_limit` on a stale exhausted window
+       whose `reading.resets_at` has already passed; wait for a fresh reading /
+       gateway refresh instead):
 
        ```sh
        symbiotic-core --state "$CORE_STATE_DIR" decision.answer '{"decision_id":"budget-<account>-<name>-exhausted-<n>","revision":1,"answer":{"kind":"option","optionId":"allow_over_limit"},"answered_by":{"id":"operator","kind":"human","displayName":"Operator"}}'
@@ -952,18 +982,19 @@ workers at `/run/egress/harness/harness.sock` (`spaceport-agent`
        `"codex."` (`AccountGate::closed` in
        [`records.rs`](src/records.rs#L264-L313) keeps the account closed
        whenever **any** `codex.*` window stays exhausted without an active
-       allowance whose `"reading.resets_at"` is absent or in the future). An
-       allowance answers only that single window: confirm `"over_limit_allowed":
-       true` on the window you answered, and verify whether any sibling
-       `codex.*` entry still shows `"state": "exhausted"` and
-       `"over_limit_allowed": false`. If another `codex.*` window remains
-       exhausted with a `-exhausted-` ID in its `open_decision_ids`, either
-       answer that window's decision too (repeat step 2), wait for its window
-       reset, or route via an alternate account (if no `-exhausted-` decision
-       remains open — e.g. already answered `keep_refusing` — wait for window
-       reset or route via another account; `allow_over_limit` clears on window
-       reset, permits spending Codex credits, and cannot be cleared by editing
-       gateway route config).
+       allowance whose `"reading.resets_at"` is absent or still in the future).
+       An allowance answers only that single window: confirm
+       `"over_limit_allowed": true` on the window you answered, and verify
+       whether any sibling `codex.*` entry still shows `"state": "exhausted"`,
+       `"over_limit_allowed": false`, **and** a `"reading.resets_at"` that is
+       absent or still in the future (`> now` UTC). If another unelapsed
+       `codex.*` window remains exhausted with a `-exhausted-` ID in its
+       `open_decision_ids`, either answer that window's decision too (repeat
+       step 2), wait for its window reset, or route via an alternate account
+       (if no `-exhausted-` decision remains open — e.g. already answered
+       `keep_refusing` — wait for window reset or route via another account;
+       `allow_over_limit` clears on window reset, permits spending Codex
+       credits, and cannot be cleared by editing gateway route config).
     4. Expect cached refusals until a refreshed reading lands: while a gate is
        closed, `symbiotic-gateway` enforces a minimum **10 s interval** between
        eligible request-driven `budget.get` lookups (each lookup has up to a 2 s
@@ -998,31 +1029,31 @@ workers at `/run/egress/harness/harness.sock` (`spaceport-agent`
     [`protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`](../symbiotic-harness/src/protocol.rs#L434-L470),
     [`harness_binary_rejects_oversized_files_and_null_schema_before_socket_connect`](../symbiotic-harness/tests/cli_admission.rs#L4-L99).
   - Worker confinement, checked UTF-8 workspace discovery (`non_utf8_filename` / `skipped_non_utf8_paths`), strict `read_file` line & directory `path` bounds, `list_dir` JSON array filename encoding, bounded `serde_json` `search_files` encoding (eliminating newline/colon delimiter collisions & unterminated `\r` stripping) & overlapping multiline search, serialized atomic file replacement (`not_a_file` refusal on non-regular files), overlapping-edit rejection, 16 MiB bounded encoder & incremental `search_files` / `list_dir` frame/dir bounds, exact-200/201 search caps, strict shell timeout & queue-wait bounds & seeded scrubbing / FIFO group kill (`cargo test --locked -p symbiotic-harness` and `--test encoder_bounds`; plus Linux-only `#[cfg(target_os = "linux")]` non-UTF-8 test on Linux CI):
-    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1417-L1440),
-    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1442-L1550),
-    [`tests::list_dir_encodes_newline_filenames_unambiguously`](../symbiotic-harness/src/lib.rs#L2390-L2473),
-    [`tests::search_files_matches_multiline_literal_patterns_and_reports_start_line`](../symbiotic-harness/src/lib.rs#L2475-L2609),
-    [`tests::search_files_encodes_newline_and_colon_paths_unambiguously`](../symbiotic-harness/src/lib.rs#L2611-L2758),
-    [`tests::list_dir_and_search_files_report_non_utf8_filenames_explicitly`](../symbiotic-harness/src/lib.rs#L2761-L2847),
-    [`tests::read_file_validates_line_bounds_through_tool_handler`](../symbiotic-harness/src/lib.rs#L2013-L2058),
-    [`tests::directory_tools_reject_non_string_path_and_default_only_when_omitted`](../symbiotic-harness/src/lib.rs#L2060-L2142),
-    [`tests::write_and_edit_file_replace_atomically_and_preserve_permissions`](../symbiotic-harness/src/lib.rs#L2144-L2270),
-    [`tests::parallel_edits_on_same_file_preserve_both_mutations`](../symbiotic-harness/src/lib.rs#L2322-L2388),
-    [`tests::edit_file_rejects_overlapping_target_ambiguity`](../symbiotic-harness/src/lib.rs#L1876-L1924),
+    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1438-L1461),
+    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1463-L1571),
+    [`tests::list_dir_encodes_newline_filenames_unambiguously`](../symbiotic-harness/src/lib.rs#L2411-L2494),
+    [`tests::search_files_matches_multiline_literal_patterns_and_reports_start_line`](../symbiotic-harness/src/lib.rs#L2496-L2630),
+    [`tests::search_files_encodes_newline_and_colon_paths_unambiguously`](../symbiotic-harness/src/lib.rs#L2632-L2779),
+    [`tests::list_dir_and_search_files_report_non_utf8_filenames_explicitly`](../symbiotic-harness/src/lib.rs#L2781-L2868),
+    [`tests::read_file_validates_line_bounds_through_tool_handler`](../symbiotic-harness/src/lib.rs#L2034-L2079),
+    [`tests::directory_tools_reject_non_string_path_and_default_only_when_omitted`](../symbiotic-harness/src/lib.rs#L2081-L2163),
+    [`tests::write_and_edit_file_replace_atomically_and_preserve_permissions`](../symbiotic-harness/src/lib.rs#L2165-L2291),
+    [`tests::parallel_edits_on_same_file_preserve_both_mutations`](../symbiotic-harness/src/lib.rs#L2343-L2409),
+    [`tests::edit_file_rejects_overlapping_target_ambiguity`](../symbiotic-harness/src/lib.rs#L1897-L1945),
     [`encode_ndjson_line_accepted_limit_stays_within_frame_plus_newline_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L8-L59),
     [`encode_ndjson_line_overflow_stops_before_allocating_past_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L61-L87),
     [`search_files_oversized_reply_stays_within_allocation_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L89-L129),
     [`list_dir_oversized_directory_stops_within_allocation_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L131-L171),
-    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1552-L1624),
-    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1626-L1664),
-    [`tests::search_files_aborts_early_when_reply_exceeds_frame_budget`](../symbiotic-harness/src/lib.rs#L1841-L1874),
-    [`tests::search_files_bounds_large_directory_enumeration`](../symbiotic-harness/src/lib.rs#L1977-L2011),
-    [`tests::parse_run_command_args_rejects_invalid_and_out_of_range_timeouts`](../symbiotic-harness/src/lib.rs#L1926-L1975),
-    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1666-L1691),
-    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1693-L1726),
-    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1728-L1751)
-    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1753-L1839)),
-    [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2272-L2320).
+    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1573-L1645),
+    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1647-L1685),
+    [`tests::search_files_aborts_early_when_reply_exceeds_frame_budget`](../symbiotic-harness/src/lib.rs#L1862-L1895),
+    [`tests::search_files_bounds_large_directory_enumeration`](../symbiotic-harness/src/lib.rs#L1998-L2032),
+    [`tests::parse_run_command_args_rejects_invalid_and_out_of_range_timeouts`](../symbiotic-harness/src/lib.rs#L1947-L1996),
+    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1687-L1712),
+    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1714-L1747),
+    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1749-L1772)
+    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1774-L1860)),
+    [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2293-L2341).
   - Gateway config, `health_path` route requirement, header validation, silent-socket & stalled initial upload `io_timeout`, shared-account policy, Claude `--json-schema` launch-boundary delivery & single-encode reuse, and quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
     [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1635-L1653),
     [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1655-L1701),
@@ -1038,6 +1069,7 @@ workers at `/run/egress/harness/harness.sock` (`spaceport-agent`
     [`cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`](src/cli/mod.rs#L1884-L2058),
     [`cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`](src/cli/mod.rs#L2122-L2239),
     [`cli::tests::full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit`](src/cli/mod.rs#L2241-L2379),
+    [`cli::tests::full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blocking_stream`](src/cli/mod.rs#L5108-L5239),
     [`cli::mcp_relay::tests::mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream`](src/cli/mcp_relay.rs#L419-L489),
     [`cli::mcp_relay::tests::mcp_relay_rejects_17th_request_before_reading_body_and_applies_to_notifications`](src/cli/mcp_relay.rs#L491-L621),
     [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](src/cli/mod.rs#L3658-L3772),
