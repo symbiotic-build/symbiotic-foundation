@@ -558,15 +558,20 @@ symbiotic-harness run \
   --prompt "Read hello.txt and summarize"
 ```
 
-Passing `--run-id "$RUN_ID"` sets `x-symbiotic-run`, which `symbiotic-gateway` propagates onto `RequestRecord.job_id` while assigning each attempt a restart-unique `cli-<uuid>` `request_id` (if `--run-id` is omitted, gateway falls back to validated `x-symbiotic-machine`, default `local-worker`, which filters candidate records only rather than uniquely identifying one attempt). Gateway awaits `outbox.insert_durable(...)` to commit the `RequestRecord` into `/var/lib/symbiotic-gateway/state/outbox.sqlite` **before** emitting `ServerFrame::Completed` (for driver outcomes `"success"`, `"end_turn"`, or `"cancelled"`) **and** before emitting native quota refusals, terminal driver failures, timeouts, or shutdown cancellations; SQLite failures such as `SQLITE_FULL` log [`outbox_write_failed`](src/outbox.rs#L216), return `receipt_persist_failed` containing the generated `request_id`, and retain a sticky persistence-failure flag across task reaping so clean shutdown drain returns `StateUnavailable` instead of silently succeeding. Independently of wire frame emission and receipt durability, `symbiotic-harness run` exits `0` **only** for `ServerFrame::Completed` with `status` `"success"` or `"end_turn"` (and exits non-zero for `status == "cancelled"` or `ServerFrame::Error`). Clean gateway shutdown (`SIGTERM`/`SIGINT`) drains active invocations and waits for the outbox writer (`outbox.flush().await`). Background delivery to `symbiotic-core-service` proceeds asynchronously in `Records::run()` ([Request records and the quota gate](#request-records-and-the-quota-gate)).
+Passing `--run-id "$RUN_ID"` sets `x-symbiotic-run`, which `symbiotic-gateway` propagates onto `RequestRecord.job_id` while assigning each attempt a restart-unique `cli-<uuid>` `request_id` (if `--run-id` is omitted, gateway falls back to validated `x-symbiotic-machine`, default `local-worker`, which filters candidate records only rather than uniquely identifying one attempt). Gateway awaits `outbox.insert_durable(...)` to commit the `RequestRecord` into `/var/lib/symbiotic-gateway/state/outbox.sqlite` **before** emitting `ServerFrame::Completed` (for driver outcomes `"success"`, `"end_turn"`, or `"cancelled"`) **and** before emitting native quota refusals, terminal driver failures, timeouts, or shutdown cancellations; SQLite failures such as `SQLITE_FULL` log [`outbox_write_failed`](src/outbox.rs#L216), return `receipt_persist_failed` containing the generated `request_id`, and retain a sticky persistence-failure flag across task reaping so clean shutdown drain returns `StateUnavailable` instead of silently succeeding. Similarly, on failed or cancelled native invocations with cooldown enabled, Gateway holds the account slot across the `state_dir/queue.sqlite` cooldown write: if cooldown persistence fails, Gateway returns `cooldown_persist_failed`, halts subsequent native admission until gateway storage recovery, and latches clean shutdown drain to return `StateUnavailable`. Independently of wire frame emission and receipt durability, `symbiotic-harness run` exits `0` **only** for `ServerFrame::Completed` with `status` `"success"` or `"end_turn"` (and exits non-zero for `status == "cancelled"` or `ServerFrame::Error`). Clean gateway shutdown (`SIGTERM`/`SIGINT`) drains active invocations and waits for the outbox writer (`outbox.flush().await`). Background delivery to `symbiotic-core-service` proceeds asynchronously in `Records::run()` ([Request records and the quota gate](#request-records-and-the-quota-gate)).
 
 #### Receipt Lookup and Reconciliation
 
 Authoritative run-key sources: for direct invocations, retain `RUN_ID` from Step 12; for Spaceport-forwarded invocations, read the forwarded control run/job identity from `spaceport-control`'s run registry / dispatch audit log because `spaceport-control` replaces worker-supplied `x-symbiotic-run` / `--run-id`.
 
-15. **Collect pending rows from `outbox.sqlite` first (as `symbiotic`):** query `/var/lib/symbiotic-gateway/state/outbox.sqlite` using SQLite parameter binding for `job_id == "$RUN_ID"` (or `WHERE request_id = ?` for single-attempt lookup) so the captured `RUN_ID` from Step 12 is bound safely without SQL literal substitution (expected result: prints all pending `{seq, request_id, account, job_id}` tuples).
+15. **Collect pending rows from `outbox.sqlite` first (as `symbiotic`):** query `/var/lib/symbiotic-gateway/state/outbox.sqlite` using SQLite parameter binding for `job_id == "$RUN_ID"` (or `WHERE request_id = ?` for single-attempt lookup) so the captured `RUN_ID` from Step 12 is bound safely without SQL literal substitution. If Step 14 exited non-zero under `set -eu` and you are recovering in a new shell, first restore `RUN_ID` to the value printed in Step 12 (or the Spaceport control run ID) before running the query (expected result: prints all pending `{seq, request_id, account, job_id}` tuples).
 
 ```sh
+# If recovering in a new shell (for example after Step 14 exited non-zero under `set -eu`),
+# restore the value printed in Step 12 (or the Spaceport control run ID):
+# RUN_ID='demo-<uuid-from-step-12>'
+set -eu
+: "${RUN_ID:?set RUN_ID to the value printed in Step 12 (or Spaceport control run ID)}"
 python3 - "$RUN_ID" <<'PY'
 import sqlite3, sys
 conn = sqlite3.connect("/var/lib/symbiotic-gateway/state/outbox.sqlite")
@@ -586,7 +591,7 @@ PY
 symbiotic-core --state /var/lib/symbiotic-core events.since '{"after":0,"limit":1000}'
 ```
 
-- **No matches in either store:** if **neither** Step 15 (`outbox.sqlite`) nor Step 16 (`events.since`) contains a record (or if `receipt_persist_failed` was returned), treat the attempt as **uncertain** and inspect workspace and provider state before repeating paid work.
+- **No matches in either store:** if **neither** Step 15 (`outbox.sqlite`) nor Step 16 (`events.since`) contains a record (or if a post-dispatch `receipt_persist_failed` without `"dispatch refused"` was returned), treat the attempt as **uncertain** and inspect workspace and provider state before repeating paid work.
 - **Recovering timed-out / interrupted attempts missing usage (`requests.without_usage`):** if an invocation timed out or was interrupted before decoded usage arrived, Gateway commits a non-refusal `RequestRecord` with `usage: null`. Core accepts that record and daily [`reconcile`](../symbiotic-core-service/README.md#reconcile) fails (`passed: false`) listing it under `requests.without_usage`. Because Core exposes no command to retroactively patch or settle unknown usage on a recorded `request_id`, retain `request_id`, `job_id`, `account`, provider billing/activity logs, and any workspace diff for operator review.
 
 For Spaceport hops, provision `cli.socket_path` in a `0750`/`02750` group-shared
@@ -605,17 +610,38 @@ directory with `group_readable: true`, point `spaceport-control`'s
     - `<subject>_<state>` for admission, lifecycle, and I/O failures (subject
       noun leads: `family_not_configured`, `account_unavailable`,
       `quota_exhausted`, `gateway_stopping`, `driver_failed`,
-      `invocation_timed_out`, `receipt_persist_failed`, `worker_mcp_timeout`).
+      `invocation_timed_out`, `receipt_persist_failed`,
+      `cooldown_persist_failed`, `worker_mcp_timeout`).
     - `unsupported_<feature>` when a configured account set cannot satisfy an
       optional capability (`unsupported_mode`, `unsupported_json_schema`).
     - `invalid_<noun>` when caller input fails validation (`invalid_input`), and
       JSON-RPC `-32000` `tool_<direction>_too_large` for frame-budgeted MCP
       request/reply truncation.
 - **Recovery actions:**
-  - `receipt_persist_failed`: provider invocation finished on control, but the
-    durable `outbox.sqlite` write failed (`request_id` is included in the error
-    message); outcome is uncertain — do **not** blind-retry without inspecting
-    the workspace and provider logs/billing for that `request_id`.
+  - `receipt_persist_failed`:
+    - **Pre-dispatch refusal (`dispatch refused (...)`):** Gateway refused the
+      invocation before starting provider CLI or tool work (for example on
+      `quota_exhausted`), and writing the refusal record (`request_id` is
+      included in the error message) to `outbox.sqlite` failed; no provider
+      activity occurred for that `request_id` — fix `outbox.sqlite` storage
+      before retrying.
+    - **Post-dispatch failure (all other `receipt_persist_failed` messages):**
+      provider invocation already ran on control (completed, failed, timed out,
+      or cancelled), and committing its `RequestRecord` (`request_id` is included
+      in the error message) to `outbox.sqlite` failed; outcome is uncertain — do
+      **not** blind-retry without inspecting the workspace and provider
+      logs/billing for that `request_id` (reconcile before retrying).
+  - `cooldown_persist_failed`:
+    - **Pre-dispatch refusal (`dispatch refused:`):** Gateway refused the
+      request before starting provider CLI or tool work because durable
+      cooldown persistence failed on an earlier invocation; repair
+      `state_dir/queue.sqlite` storage and restart gateway before retrying.
+    - **Post-dispatch failure (all other `cooldown_persist_failed` messages):**
+      provider invocation ended unsuccessfully on control (`request_id` is
+      included in the error message), and persisting the account cooldown to
+      `state_dir/queue.sqlite` failed; subsequent native admission is halted —
+      inspect workspace and provider state for that `request_id`, repair
+      `state_dir/queue.sqlite` storage, and restart gateway.
   - `account_unavailable`: temporary busy or cooldown refusal; retry with backoff.
   - `family_not_configured`, `unsupported_mode`, `unsupported_json_schema`,
     `invalid_input`: permanent for the current config/request; fix gateway config
@@ -702,29 +728,31 @@ directory with `group_readable: true`, point `spaceport-control`'s
     (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1584-L1669)),
     [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2090-L2137).
   - Gateway config, shared-account policy, Claude `--json-schema` launch-boundary delivery & single-encode reuse, and quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
-    [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1404-L1421),
-    [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1424-L1469),
-    [`cli::tests::cli_config_validates_shared_account_policies_with_passthrough`](src/cli/mod.rs#L1746-L1805),
-    [`cli::tests::cli_pool_classifies_unsupported_requests_and_accounts`](src/cli/mod.rs#L1472-L1518),
-    [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](src/cli/mod.rs#L3583-L3697)
-    (covering launch-boundary behavior of single pre-encoding & reuse in [`CliPool::acquire`](src/cli/mod.rs#L285-L360) and [`drivers::claude::build_command`](src/cli/drivers/claude.rs#L18-L80)),
+    [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1534-L1551),
+    [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1554-L1599),
+    [`cli::tests::cli_config_validates_shared_account_policies_with_passthrough`](src/cli/mod.rs#L1876-L1935),
+    [`cli::tests::cli_pool_classifies_unsupported_requests_and_accounts`](src/cli/mod.rs#L1602-L1648),
+    [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](src/cli/mod.rs#L3713-L3827)
+    (covering launch-boundary behavior of single pre-encoding & reuse in [`CliPool::acquire`](src/cli/mod.rs#L341-L561) and [`drivers::claude::build_command`](src/cli/drivers/claude.rs#L18-L80)),
     [`gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_args`](tests/cli_quota.rs#L40-L101).
-  - Full-duplex MCP bridge, 2 MiB escape-heavy wire write, single-encode oversized request/reply HTTP 200 JSON-RPC fallback, sticky SQLite receipt-failure classification across reaping (completion, quota refusal, timeout & shutdown) & restart-unique outbox records (`cargo test --locked -p symbiotic-gateway cli::`):
-    [`cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`](src/cli/mod.rs#L1570-L1743),
-    [`cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`](src/cli/mod.rs#L1808-L1924),
-    [`cli::tests::full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit`](src/cli/mod.rs#L1927-L2064),
+  - Full-duplex MCP bridge, 2 MiB escape-heavy wire write, single-encode oversized request/reply HTTP 200 JSON-RPC fallback, sticky SQLite receipt-failure & cooldown-persistence hardening (slot held across write, fail-closed halted admission, completion/quota-refusal/failure/timeout & shutdown propagation) & restart-unique outbox records (`cargo test --locked -p symbiotic-gateway cli::`):
+    [`cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`](src/cli/mod.rs#L1700-L1873),
+    [`cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`](src/cli/mod.rs#L1938-L2054),
+    [`cli::tests::full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit`](src/cli/mod.rs#L2057-L2194),
     [`cli::mcp_relay::tests::mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream`](src/cli/mcp_relay.rs#L402-L471),
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](src/cli/mod.rs#L3343-L3455),
-    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](src/cli/mod.rs#L3458-L3580),
-    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](src/cli/mod.rs#L3700-L3800).
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](src/cli/mod.rs#L3473-L3585),
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](src/cli/mod.rs#L3588-L3710),
+    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](src/cli/mod.rs#L3830-L3930),
+    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](src/cli/mod.rs#L3933-L4073),
+    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](src/cli/mod.rs#L4076-L4213).
   - Saturation, deterministic sibling cooldown persistence, single-lookup acquisition, ungated startup-lookup skip, SQLite-confirmed gate persistence & identical-gate retry/dedup, HTTP open-gate fast path & initial lookup wait, post-acquire TOCTOU recheck, account-matched Core quota gate & real-Core allowance, dedup recovery + reconciliation (`cargo test --locked -p symbiotic-gateway cli::`, `request_record_tests`, and `--test cli_real_core`):
-    [`cli::tests::codex_cli_account_honors_quota_gate_refusal`](src/cli/mod.rs#L1521-L1567),
-    [`cli::tests::gateway_cli_socket_enforces_saturation_and_cooldown_refusals`](src/cli/mod.rs#L2067-L2208),
-    [`cli::tests::cli_pool_rechecks_quota_and_cooldown_after_selection_delay`](src/cli/mod.rs#L2880-L3078),
-    [`cli::tests::cli_pool_fetches_open_codex_budget_once_per_acquire`](src/cli/mod.rs#L3081-L3238),
-    [`cli::tests::records_run_skips_startup_quota_lookup_for_ungated_native_accounts`](src/cli/mod.rs#L3241-L3340),
-    [`cli::tests::gateway_cli_codex_quota_refusal_via_core_socket_and_offline_recovery`](src/cli/mod.rs#L2695-L2877),
-    [`cli::tests::gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_restart`](src/cli/mod.rs#L2475-L2596),
+    [`cli::tests::codex_cli_account_honors_quota_gate_refusal`](src/cli/mod.rs#L1651-L1697),
+    [`cli::tests::gateway_cli_socket_enforces_saturation_and_cooldown_refusals`](src/cli/mod.rs#L2197-L2338),
+    [`cli::tests::cli_pool_rechecks_quota_and_cooldown_after_selection_delay`](src/cli/mod.rs#L3010-L3208),
+    [`cli::tests::cli_pool_fetches_open_codex_budget_once_per_acquire`](src/cli/mod.rs#L3211-L3368),
+    [`cli::tests::records_run_skips_startup_quota_lookup_for_ungated_native_accounts`](src/cli/mod.rs#L3371-L3470),
+    [`cli::tests::gateway_cli_codex_quota_refusal_via_core_socket_and_offline_recovery`](src/cli/mod.rs#L2825-L3007),
+    [`cli::tests::gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_restart`](src/cli/mod.rs#L2605-L2726),
     [`identical_budget_observation_skips_sqlite_upsert_and_persists_allowance_change`](src/request_record_tests.rs#L1275-L1360),
     [`failed_gate_write_recovers_on_identical_core_reading_and_survives_offline_restart`](src/request_record_tests.rs#L1517-L1606),
     [`open_http_gate_returns_without_waiting_on_native_refresh_lock`](src/request_record_tests.rs#L1363-L1440),
@@ -732,8 +760,8 @@ directory with `group_readable: true`, point `spaceport-control`'s
     [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](tests/cli_real_core.rs#L70-L452),
     [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](tests/cli_real_core.rs#L455-L626).
   - Timeout error code, partial usage capture & connection-drained SQLite flush shutdown barrier (`cargo test --locked -p symbiotic-gateway cli::`):
-    [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](src/cli/mod.rs#L2599-L2692),
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](src/cli/mod.rs#L2211-L2472).
+    [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](src/cli/mod.rs#L2729-L2822),
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](src/cli/mod.rs#L2341-L2602).
   - Native drivers, ACP permissions, usage projection & relay bearer auth (`cargo test --locked -p symbiotic-gateway cli::`):
     [`cli::drivers::agy_acp::tests::evaluate_permission_only_allows_worker_mcp_and_local_worker_schemas`](src/cli/drivers/agy_acp.rs#L635-L685),
     [`cli::drivers::agy_acp::tests::acp_stdio_session_gates_permissions_and_collects_usage`](src/cli/drivers/agy_acp.rs#L760-L782),
