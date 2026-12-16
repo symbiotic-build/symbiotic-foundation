@@ -10,15 +10,21 @@
 
 ```sh
 # Direct against symbiotic-gateway's CLI socket (prerequisites: running gateway with
-# cli.socket_path, configured family/account login on control, and workspace dir):
+# cli.socket_path, configured family/account login on control, and workspace dir).
+# Capture a unique --run-id before dispatch so dropped runs stay reconcilable:
+set -eu
+RUN_ID=$(python3 -c 'import uuid; print(f"run-{uuid.uuid4()}")')
+printf 'RUN_ID=%s\n' "$RUN_ID"
 symbiotic-harness run \
   --socket /var/lib/symbiotic-gateway/run/harness.sock \
   --workspace /path/to/workspace \
   --family agy \
   --mode mcp-bridge \
+  --run-id "$RUN_ID" \
   --prompt "Read hello.txt and summarize"
 
-# Over Spaceport's worker socket inside an isolated sandbox:
+# Over Spaceport's worker socket inside an isolated sandbox (spaceport-control
+# replaces x-symbiotic-run with its verified control run identity for Core/outbox):
 symbiotic-harness run \
   --socket /run/spaceport/harness/harness.sock \
   --workspace /workspace \
@@ -30,4 +36,5 @@ symbiotic-harness run \
   --prompt "Run tests and fix failures"
 ```
 
+- **Receipt attribution (`--run-id` vs fallback):** Direct callers should always generate and capture a unique `--run-id` before dispatch so dropped/timed-out runs can be reconciled in `outbox.sqlite` / Core (`job_id`). Omitting `--run-id` falls back to `x-symbiotic-machine` (default `local-worker`), which filters candidate records only rather than uniquely identifying one attempt. Over Spaceport, reconcile by the run identity forwarded by `spaceport-control`.
 - **Exit codes & failures:** Exits `0` only when the remote driver status is `success` or `end_turn` (after printing response or `--json` output); exits non-zero on non-success status (`error`, `cancelled`), stream errors (`family_not_configured`, `account_unavailable`, `unsupported_mode`, `unsupported_json_schema`, `invalid_input`, `quota_exhausted`, `gateway_stopping`, `driver_failed`, `invocation_timed_out`), or local validation/IO failures.

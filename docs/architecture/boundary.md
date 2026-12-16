@@ -215,19 +215,38 @@ commit records are not alternative canonical accounting stores.
   Core quota-window gating (Codex), and durable post-attempt `outbox.sqlite` ->
   `symbiotic-core-service` (`RequestRecord`) accounting, with no automatic
   same-attempt replay after uncertain timeouts, disconnects, or interruptions.
-  Reconcile uncertain gateway outcomes per transport in Core/outbox:
+  Reconcile uncertain gateway outcomes using the ordered lookup steps below
+  ([Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation)):
+  1. **Check `outbox.sqlite` first** for pending rows matching the transport key
+     below so background Core delivery and local deletion cannot race between an
+     empty Core check and a later outbox check.
+  2. **Paginate Core `events.since` from `"after": 0`** matching
+     `kind == "model.request"` and the transport key on each page, advancing
+     `"after"` to each page's `"last_seq"` until finding the event or receiving
+     `"events": []`.
+  3. **If neither store contains a record**, treat the outcome as **uncertain**
+     and inspect workspace and provider state before repeating paid work.
+
+  Transport lookup keys (`job_id` groups all attempts of an operation; `request_id`
+  identifies individual provider attempts):
   - HTTP passthrough (owner socket): see
-    [Request records and the quota gate](../../crates/symbiotic-gateway/README.md#request-records-and-the-quota-gate)
-    and match `request_id` (caller `x-symbiotic-request-id`, `<request_id>.<n>`, or
-    generated local UUID) or its derived `job_id`.
+    [Request records and the quota gate](../../crates/symbiotic-gateway/README.md#request-records-and-the-quota-gate);
+    match `job_id` across all attempts, or individual attempt `request_id`
+    (caller `x-symbiotic-request-id` or generated local UUID for attempt 1,
+    `<request_id>.<n>` for retries `>= 2`).
   - HTTP passthrough (forwarder socket): see
-    [Forwarder socket](../../crates/symbiotic-gateway/README.md#forwarder-socket)
-    and match the connection's `run <identity>` as `job_id` (and
-    `<identity>-<32-hex-uuid>` as `request_id`).
+    [Forwarder socket](../../crates/symbiotic-gateway/README.md#forwarder-socket);
+    match the connection's `run <identity>` as `job_id` across all attempts, and
+    `<identity>-<32-hex-uuid>` (attempt 1) or `<identity>-<32-hex-uuid>.<n>`
+    (attempts `>= 2`, for example `.2`) as individual attempt `request_id`s.
   - Native CLI/MCP sessions (`cli`): see
-    [Native CLI recovery actions](../../crates/symbiotic-gateway/README.md#naming-conventions-failure-modes-and-acceptance-evidence)
-    and match `--run-id` (`x-symbiotic-run`, or validated `x-symbiotic-machine`
-    fallback) as `job_id` (and `cli-<uuid>` as `request_id`).
+    [Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation);
+    for direct calls, capture a unique `--run-id` before dispatch and match it
+    as `job_id` (and `cli-<uuid>` as `request_id`; omitting `--run-id` falls back
+    to `x-symbiotic-machine` / `local-worker`, which filters candidate records
+    only). For Spaceport-forwarded calls, obtain and match the **control-forwarded
+    run identity** because `spaceport-control` replaces any worker-supplied
+    `x-symbiotic-run` / `--run-id`.
   A durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss
   recovery is tracked in
   [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
