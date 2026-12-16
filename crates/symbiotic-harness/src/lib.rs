@@ -189,6 +189,7 @@ impl WorkspaceJail {
 #[derive(Clone)]
 pub struct WorkerMcpServer {
     jail: WorkspaceJail,
+    file_lock: Arc<Mutex<()>>,
     cmd_lock: Arc<Mutex<()>>,
     allow_shell: bool,
 }
@@ -203,6 +204,7 @@ impl WorkerMcpServer {
     pub fn with_shell(jail: WorkspaceJail, allow_shell: bool) -> Self {
         Self {
             jail,
+            file_lock: Arc::new(Mutex::new(())),
             cmd_lock: Arc::new(Mutex::new(())),
             allow_shell,
         }
@@ -285,8 +287,8 @@ impl WorkerMcpServer {
     async fn call_tool(&self, name: &str, args: &Value) -> Result<String> {
         match name {
             "read_file" => self.tool_read_file(args),
-            "write_file" => self.tool_write_file(args),
-            "edit_file" => self.tool_edit_file(args),
+            "write_file" => self.tool_write_file(args).await,
+            "edit_file" => self.tool_edit_file(args).await,
             "list_dir" => self.tool_list_dir(args),
             "search_files" => self.tool_search_files(args),
             "run_command" => self.tool_run_command(args).await,
@@ -333,7 +335,7 @@ impl WorkerMcpServer {
         Ok(sliced.join("\n"))
     }
 
-    fn tool_write_file(&self, args: &Value) -> Result<String> {
+    async fn tool_write_file(&self, args: &Value) -> Result<String> {
         let raw = args
             .get("path")
             .and_then(Value::as_str)
@@ -347,15 +349,22 @@ impl WorkerMcpServer {
                 "write_file exceeds 2 MiB cap".into(),
             ));
         }
+        let _lock = self.file_lock.lock().await;
         let path = self.jail.resolve_for_write(raw)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_file_atomically(&path, content.as_bytes())?;
-        Ok(format!("wrote {} bytes to {raw}", content.len()))
+        let len = content.len();
+        let write_bytes = content.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write_file_atomically(&path, &write_bytes)
+        })
+        .await
+        .map_err(|e| HarnessError::Workspace(format!("write_task_failed: {e}")))??;
+        Ok(format!("wrote {len} bytes to {raw}"))
     }
 
-    fn tool_edit_file(&self, args: &Value) -> Result<String> {
+    async fn tool_edit_file(&self, args: &Value) -> Result<String> {
         let raw = args
             .get("path")
             .and_then(Value::as_str)
@@ -373,12 +382,24 @@ impl WorkerMcpServer {
             .get("replacement")
             .and_then(Value::as_str)
             .ok_or_else(|| HarnessError::Workspace("edit_file requires 'replacement'".into()))?;
+        let _lock = self.file_lock.lock().await;
         let path = self.jail.resolve_existing(raw)?;
-        let meta = fs::metadata(&path)?;
-        if meta.len() > MAX_FILE_READ_BYTES {
-            return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
-        }
-        let content = fs::read_to_string(&path)?;
+        let read_path = path.clone();
+        let raw_name = raw.to_string();
+        let content = tokio::task::spawn_blocking(move || -> Result<String> {
+            let meta = fs::metadata(&read_path)?;
+            if !meta.is_file() {
+                return Err(HarnessError::Workspace(format!("not_a_file: {raw_name}")));
+            }
+            if meta.len() > MAX_FILE_READ_BYTES {
+                return Err(HarnessError::Workspace(format!(
+                    "file_too_large: {raw_name}"
+                )));
+            }
+            Ok(fs::read_to_string(&read_path)?)
+        })
+        .await
+        .map_err(|e| HarnessError::Workspace(format!("edit_task_failed: {e}")))??;
         let Some(first_idx) = content.find(target) else {
             return Err(HarnessError::Workspace(format!(
                 "target_not_found in {raw}"
@@ -405,7 +426,10 @@ impl WorkerMcpServer {
                 "edit_file exceeds 2 MiB cap".into(),
             ));
         }
-        write_file_atomically(&path, updated.as_bytes())?;
+        let write_bytes = updated.into_bytes();
+        tokio::task::spawn_blocking(move || write_file_atomically(&path, &write_bytes))
+            .await
+            .map_err(|e| HarnessError::Workspace(format!("edit_task_failed: {e}")))??;
         Ok(format!("edited {raw}"))
     }
 
@@ -2110,5 +2134,73 @@ mod tests {
             !sentinel.exists(),
             "timed-out queued command must not spawn after its worker budget expired"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_edits_on_same_file_preserve_both_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shared.txt");
+        let initial = format!("HEADER_A\n{}\nFOOTER_B\n", "x".repeat(256 * 1024));
+        let srv = Arc::new(WorkerMcpServer::new(
+            WorkspaceJail::new(dir.path()).unwrap(),
+        ));
+
+        for round in 0..15 {
+            fs::write(&file, &initial).unwrap();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let s1 = Arc::clone(&srv);
+            let b1 = Arc::clone(&barrier);
+            let t1 = tokio::spawn(async move {
+                b1.wait().await;
+                s1.handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "edit_file",
+                        "arguments": {
+                            "path": "shared.txt",
+                            "target": "HEADER_A",
+                            "replacement": "HEADER_A_DONE"
+                        }
+                    }
+                }))
+                .await
+            });
+            let s2 = Arc::clone(&srv);
+            let b2 = Arc::clone(&barrier);
+            let t2 = tokio::spawn(async move {
+                b2.wait().await;
+                s2.handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "edit_file",
+                        "arguments": {
+                            "path": "shared.txt",
+                            "target": "FOOTER_B",
+                            "replacement": "FOOTER_B_DONE"
+                        }
+                    }
+                }))
+                .await
+            });
+            let (j1, j2) = tokio::join!(t1, t2);
+            let (_, r1) = j1.unwrap();
+            let (_, r2) = j2.unwrap();
+            assert_eq!(r1["result"]["isError"], json!(false), "round {round}: {r1}");
+            assert_eq!(r2["result"]["isError"], json!(false), "round {round}: {r2}");
+
+            let final_text = fs::read_to_string(&file).unwrap();
+            assert!(
+                final_text.contains("HEADER_A_DONE"),
+                "round {round} lost first edit"
+            );
+            assert!(
+                final_text.contains("FOOTER_B_DONE"),
+                "round {round} lost second edit"
+            );
+        }
     }
 }

@@ -3,7 +3,11 @@ use crate::GatewayError;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     path::Path,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread::JoinHandle,
 };
 use tokio::sync::{Notify, oneshot};
@@ -13,7 +17,7 @@ type Row = Option<(i64, String)>;
 enum Command {
     Insert(String, String),
     InsertChecked(String, String, oneshot::Sender<Result<()>>),
-    SaveGate(String, String),
+    SaveGate(String, String, u64, Arc<AtomicU64>),
     LoadGates(mpsc::Sender<Result<Vec<(String, String)>>>),
     First(oneshot::Sender<Result<Row>>),
     Delete(i64, oneshot::Sender<Result<()>>),
@@ -67,11 +71,13 @@ impl Outbox {
                             let _ =
                                 reply.send(insert_outbox_row(&conn, &notify, &request_id, &record));
                         }
-                        Command::SaveGate(account, observations) => {
+                        Command::SaveGate(account, observations, version, persisted) => {
                             if conn.execute(
                                 "INSERT INTO gate(account, observations) VALUES (?1, ?2) ON CONFLICT(account) DO UPDATE SET observations=excluded.observations",
                                 params![account, observations],
-                            ).is_err() {
+                            ).is_ok() {
+                                persisted.fetch_max(version, Ordering::Release);
+                            } else {
                                 tracing::error!(code = "gate_write_failed", account, "quota gate write failed");
                             }
                         }
@@ -142,10 +148,21 @@ impl Outbox {
             })?;
         receive.await.map_err(|_| GatewayError::StateUnavailable)?
     }
-    pub fn save_gate(&self, account: &str, observations: String) {
+    pub fn save_gate(
+        &self,
+        account: &str,
+        observations: String,
+        version: u64,
+        persisted: Arc<AtomicU64>,
+    ) {
         if self
             .commands
-            .send(Command::SaveGate(account.to_owned(), observations))
+            .send(Command::SaveGate(
+                account.to_owned(),
+                observations,
+                version,
+                persisted,
+            ))
             .is_err()
         {
             tracing::error!(

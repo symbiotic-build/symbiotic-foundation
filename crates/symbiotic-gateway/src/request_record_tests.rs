@@ -1513,5 +1513,97 @@ async fn http_gate_waits_for_in_flight_initial_core_lookup_before_admitting() {
     core_task.abort();
 }
 
+#[tokio::test]
+async fn failed_gate_write_recovers_on_identical_core_reading_and_survives_offline_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let outbox_path = cfg.state_dir.join("outbox.sqlite");
+    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+
+    let at = chrono::Utc::now();
+    let reset = at + chrono::Duration::hours(2);
+    let open = json!([{
+        "id": "tenant/account/codex.secondary",
+        "account": "tenant/account",
+        "name": "codex.secondary",
+        "unit": "percent",
+        "limit": 100.0,
+        "spent": 10.0,
+        "warn_at": 0.9,
+        "state": "open",
+        "over_limit_allowed": false,
+        "open_decision_ids": [],
+        "reading": {
+            "name": "codex.secondary",
+            "unit": "percent",
+            "used": 10.0,
+            "limit": 100.0,
+            "window_minutes": 10080,
+            "read_at": at,
+            "resets_at": reset
+        },
+        "updated": at
+    }]);
+    records.budgets(&open).unwrap();
+    records.outbox.flush().await.unwrap();
+
+    let conn = rusqlite::Connection::open(&outbox_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_gate_insert BEFORE INSERT ON gate BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;
+         CREATE TRIGGER fail_gate_update BEFORE UPDATE ON gate BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;",
+    )
+    .unwrap();
+
+    let exhausted_at = at + chrono::Duration::seconds(5);
+    let exhausted = json!([{
+        "id": "tenant/account/codex.secondary",
+        "account": "tenant/account",
+        "name": "codex.secondary",
+        "unit": "percent",
+        "limit": 100.0,
+        "spent": 100.0,
+        "warn_at": 0.9,
+        "state": "exhausted",
+        "over_limit_allowed": false,
+        "open_decision_ids": [],
+        "reading": {
+            "name": "codex.secondary",
+            "unit": "percent",
+            "used": 100.0,
+            "limit": 100.0,
+            "window_minutes": 10080,
+            "read_at": exhausted_at,
+            "resets_at": reset
+        },
+        "updated": exhausted_at
+    }]);
+
+    records.budgets(&exhausted).unwrap();
+    records.outbox.flush().await.unwrap();
+    assert!(records.is_closed("tenant/account").unwrap());
+
+    // Recover storage and send the exact same exhausted Core reading again.
+    conn.execute_batch("DROP TRIGGER fail_gate_insert; DROP TRIGGER fail_gate_update;")
+        .unwrap();
+    drop(conn);
+
+    records.budgets(&exhausted).unwrap();
+    records.outbox.flush().await.unwrap();
+    drop(records);
+
+    let reopened = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    assert!(
+        reopened.is_closed("tenant/account").unwrap(),
+        "identical Core reading after storage recovery must persist exhaustion across offline restart"
+    );
+    assert!(reopened.closed_native("tenant/account").await.unwrap());
+}
+
 #[path = "quota_usage_tests.rs"]
 mod quota_usage_tests;

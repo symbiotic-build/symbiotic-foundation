@@ -8,7 +8,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -275,6 +278,8 @@ struct AccountGate {
     initial_refresh_done: bool,
     last_refresh: Option<Instant>,
     last_usage_read: Option<Instant>,
+    gate_version: u64,
+    persisted_version: Arc<AtomicU64>,
 }
 impl AccountGate {
     fn closed(&mut self, account: &str, now: DateTime<Utc>) -> bool {
@@ -318,6 +323,8 @@ impl Records {
                     initial_refresh_done: false,
                     last_refresh: None,
                     last_usage_read: None,
+                    gate_version: 0,
+                    persisted_version: Arc::new(AtomicU64::new(0)),
                 }),
                 refresh: tokio::sync::Mutex::new(()),
             })
@@ -381,13 +388,21 @@ impl Records {
             }
         }
         if updated {
+            gate.gate_version = gate.gate_version.saturating_add(1);
+        }
+        if updated || gate.persisted_version.load(Ordering::Acquire) < gate.gate_version {
             self.save_gate(account, &gate);
         }
         gate.closed(account, (self.clock)());
     }
     fn save_gate(&self, account: &str, gate: &AccountGate) {
         match serde_json::to_string(&gate.readings) {
-            Ok(body) => self.outbox.save_gate(account, body),
+            Ok(body) => self.outbox.save_gate(
+                account,
+                body,
+                gate.gate_version,
+                gate.persisted_version.clone(),
+            ),
             Err(_) => tracing::error!(
                 code = "gate_write_failed",
                 account,
@@ -443,8 +458,12 @@ impl Records {
                 .core
                 .as_ref()
                 .is_none_or(|old| (observation.at(), observation.time) >= (old.at(), old.time));
-            if accept && sources.core.as_ref() != Some(&observation) {
+            let changed = accept && sources.core.as_ref() != Some(&observation);
+            if changed {
                 sources.core = Some(observation);
+                gate.gate_version = gate.gate_version.saturating_add(1);
+            }
+            if changed || gate.persisted_version.load(Ordering::Acquire) < gate.gate_version {
                 self.save_gate(&budget.account, &gate);
             }
             gate.closed(&budget.account, (self.clock)());
