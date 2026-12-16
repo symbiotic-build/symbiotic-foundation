@@ -300,30 +300,3 @@ pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    /// Verifies [`GW-ACC-8`](../../../../../docs/architecture/boundary.md#req-gw-acc-8): fallback structured-output extraction treats JSON `null` (raw or fenced) as absent (`None`) while extracting non-null JSON values.
-    #[test]
-    fn try_extract_structured_output_ignores_json_null_and_extracts_non_null_json() {
-        let schema = json!({"type": "object"});
-        assert_eq!(
-            try_extract_structured_output(Some(&schema), "null"),
-            None,
-            "raw JSON null must be treated as absent structured_output"
-        );
-        assert_eq!(
-            try_extract_structured_output(Some(&schema), "```json\nnull\n```"),
-            None,
-            "fenced JSON null must be treated as absent structured_output"
-        );
-        assert_eq!(
-            try_extract_structured_output(Some(&schema), "```json\n{\"ok\":true}\n```"),
-            Some(json!({"ok": true}))
-        );
-        assert_eq!(try_extract_structured_output(None, "{\"ok\":true}"), None);
-    }
-}

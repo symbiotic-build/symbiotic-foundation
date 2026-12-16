@@ -29,17 +29,29 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
-    use std::{env, path::PathBuf};
+    use std::{env, ffi::OsString, path::PathBuf};
     use symbiotic_harness::{
         HarnessClient, HarnessError,
         protocol::{InvokeRequest, MAX_NDJSON_FRAME_BYTES, MAX_PROMPT_BYTES, Mode},
     };
 
-    let mut args = env::args().skip(1);
-    let Some(cmd) = args.next() else {
+    let to_utf8 = |label: &str, raw: OsString| {
+        raw.into_string()
+            .map_err(|_| HarnessError::InvalidInput(format!("{label} must be valid UTF-8")))
+    };
+    let next_os = |flag: &str, it: &mut dyn Iterator<Item = OsString>| {
+        it.next()
+            .ok_or_else(|| HarnessError::InvalidInput(format!("{flag} requires a value")))
+    };
+    let next_str =
+        |flag: &str, it: &mut dyn Iterator<Item = OsString>| to_utf8(flag, next_os(flag, it)?);
+
+    let mut args = env::args_os().skip(1);
+    let Some(raw_cmd) = args.next() else {
         print_usage();
         return Err(HarnessError::InvalidInput("missing subcommand".into()));
     };
+    let cmd = to_utf8("subcommand", raw_cmd)?;
     if matches!(cmd.as_str(), "-h" | "--help" | "help") {
         print_usage();
         return Ok(None);
@@ -70,18 +82,15 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
     let mut allow_shell = false;
     let mut json_out = false;
 
-    while let Some(flag) = args.next() {
-        let next_val = |flag: &str, it: &mut dyn Iterator<Item = String>| {
-            it.next()
-                .ok_or_else(|| HarnessError::InvalidInput(format!("{flag} requires a value")))
-        };
+    while let Some(raw_flag) = args.next() {
+        let flag = to_utf8("flag", raw_flag)?;
         match flag.as_str() {
-            "--socket" => socket = Some(PathBuf::from(next_val(&flag, &mut args)?)),
-            "--workspace" => workspace = Some(PathBuf::from(next_val(&flag, &mut args)?)),
-            "--family" => family = Some(next_val(&flag, &mut args)?),
-            "--model" => model = Some(next_val(&flag, &mut args)?),
+            "--socket" => socket = Some(PathBuf::from(next_os(&flag, &mut args)?)),
+            "--workspace" => workspace = Some(PathBuf::from(next_os(&flag, &mut args)?)),
+            "--family" => family = Some(next_str(&flag, &mut args)?),
+            "--model" => model = Some(next_str(&flag, &mut args)?),
             "--mode" => {
-                mode = match next_val(&flag, &mut args)?.as_str() {
+                mode = match next_str(&flag, &mut args)?.as_str() {
                     "mcp-bridge" => Mode::McpBridge,
                     "stateless" => Mode::Stateless,
                     other => {
@@ -91,15 +100,15 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
                     }
                 };
             }
-            "--prompt" => prompt = Some(next_val(&flag, &mut args)?),
-            "--prompt-file" => prompt_file = Some(PathBuf::from(next_val(&flag, &mut args)?)),
+            "--prompt" => prompt = Some(next_str(&flag, &mut args)?),
+            "--prompt-file" => prompt_file = Some(PathBuf::from(next_os(&flag, &mut args)?)),
             "--system-prompt-append" => {
-                system_prompt_append = Some(next_val(&flag, &mut args)?);
+                system_prompt_append = Some(next_str(&flag, &mut args)?);
             }
-            "--json-schema" => json_schema = Some(PathBuf::from(next_val(&flag, &mut args)?)),
-            "--run-id" => run_id = Some(next_val(&flag, &mut args)?),
+            "--json-schema" => json_schema = Some(PathBuf::from(next_os(&flag, &mut args)?)),
+            "--run-id" => run_id = Some(next_str(&flag, &mut args)?),
             "--timeout-secs" => {
-                let raw = next_val(&flag, &mut args)?;
+                let raw = next_str(&flag, &mut args)?;
                 timeout_secs = Some(raw.parse::<u64>().map_err(|e| {
                     HarnessError::InvalidInput(format!("invalid --timeout-secs: {e}"))
                 })?);

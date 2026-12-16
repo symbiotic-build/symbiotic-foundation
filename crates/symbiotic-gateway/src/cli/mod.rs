@@ -3899,7 +3899,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         );
     }
 
-    /// Verifies [`GW-ACC-8`](../../../../docs/architecture/boundary.md#req-gw-acc-8): Claude `--json-schema` launch delivery, missing-structured-output terminal completion (`structured_output: None`), and oversized schema refusal.
+    /// Verifies [`GW-ACC-8`](../../../../docs/architecture/boundary.md#req-gw-acc-8): Claude `--json-schema` launch delivery, `>64 KiB` `invalid_input` refusal, Claude missing/raw-`null`/fenced-`null` completion (`structured_output: None`), and `agy-print` schema-present raw-`null`/fenced-`null` `driver_failed` refusal.
     #[tokio::test]
     async fn gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -3907,18 +3907,45 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         fs::create_dir_all(&ws).unwrap();
         let args_log = dir.path().join("claude-args.log");
         let fake_claude = dir.path().join("fake-claude-schema.sh");
-        let script = format!(
+        let claude_script = format!(
             r#"#!/bin/sh
 for a in "$@"; do
   printf '%s\n' "$a" >> "{log}"
 done
-cat >/dev/null
-printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"result":"ok","usage":{{"input_tokens":3,"output_tokens":2}}}}'
+prompt=$(cat)
+case "$prompt" in
+  raw-null)
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"result":"null","usage":{{"input_tokens":3,"output_tokens":2}}}}'
+    ;;
+  fenced-null)
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"result":"```json\nnull\n```","usage":{{"input_tokens":3,"output_tokens":2}}}}'
+    ;;
+  *)
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"result":"ok","usage":{{"input_tokens":3,"output_tokens":2}}}}'
+    ;;
+esac
 "#,
             log = args_log.display()
         );
-        fs::write(&fake_claude, script).unwrap();
+        fs::write(&fake_claude, claude_script).unwrap();
         fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_agy = dir.path().join("fake-agy-schema.sh");
+        let agy_script = r#"#!/bin/sh
+case "$*" in
+  *raw-null*)
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"null","usage":{"input_tokens":3,"output_tokens":2}}}'
+    ;;
+  *fenced-null*)
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"```json\nnull\n```","usage":{"input_tokens":3,"output_tokens":2}}}'
+    ;;
+  *)
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":3,"output_tokens":2}}}'
+    ;;
+esac
+"#;
+        fs::write(&fake_agy, agy_script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
         let cli_sock = dir.path().join("harness.sock");
         let mut c1 = test_account("c1", DriverKind::Claude);
@@ -3927,13 +3954,17 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         let mut c2 = test_account("c2", DriverKind::Claude);
         c2.family = "claude".into();
         c2.binary = Some(fake_claude);
+        let mut agy1 = test_account("agy1", DriverKind::AgyPrint);
+        agy1.family = "agy".into();
+        agy1.cooldown_secs = 0;
+        agy1.binary = Some(fake_agy);
         let cli_cfg = CliConfig {
             socket_path: cli_sock.clone(),
             group_readable: false,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
-            accounts: vec![c1, c2],
+            accounts: vec![c1, c2, agy1],
         };
         let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
         let gateway = Gateway::open(gw_cfg).unwrap();
@@ -3949,6 +3980,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
             false,
         ));
 
+        let schema = serde_json::json!({"type":"object","properties":{"ok":{"type":"boolean"}}});
         let res = HarnessClient::invoke(
             &cli_sock,
             &ws,
@@ -3959,9 +3991,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
                 mode: Mode::Stateless,
                 prompt: "hello".into(),
                 system_prompt_append: None,
-                json_schema: Some(
-                    serde_json::json!({"type":"object","properties":{"ok":{"type":"boolean"}}}),
-                ),
+                json_schema: Some(schema.clone()),
                 timeout_secs: Some(10),
                 mcp_tools: vec![],
             },
@@ -4014,6 +4044,55 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
             first_arg_count,
             "oversized schema must not spawn a Claude child"
         );
+
+        for (label, prompt) in [("raw-null", "raw-null"), ("fenced-null", "fenced-null")] {
+            let claude_res = HarnessClient::invoke(
+                &cli_sock,
+                &ws,
+                Some(&format!("job-claude-{label}")),
+                InvokeRequest {
+                    family: "claude".into(),
+                    model: None,
+                    mode: Mode::Stateless,
+                    prompt: prompt.into(),
+                    system_prompt_append: None,
+                    json_schema: Some(schema.clone()),
+                    timeout_secs: Some(10),
+                    mcp_tools: vec![],
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(claude_res.status, "success");
+            assert_eq!(
+                claude_res.structured_output, None,
+                "Claude {label} fallback text must map to structured_output=None"
+            );
+
+            let agy_err = HarnessClient::invoke(
+                &cli_sock,
+                &ws,
+                Some(&format!("job-agy-{label}")),
+                InvokeRequest {
+                    family: "agy".into(),
+                    model: None,
+                    mode: Mode::Stateless,
+                    prompt: prompt.into(),
+                    system_prompt_append: None,
+                    json_schema: Some(schema.clone()),
+                    timeout_secs: Some(10),
+                    mcp_tools: vec![],
+                },
+            )
+            .await
+            .expect_err(&format!(
+                "agy-print with schema and {label} fallback must fail with driver_failed"
+            ));
+            assert!(
+                agy_err.to_string().contains("driver_failed"),
+                "expected driver_failed for agy-print {label}, got: {agy_err}"
+            );
+        }
 
         let _ = stop_tx.send(());
         srv_task.await.unwrap().unwrap();
