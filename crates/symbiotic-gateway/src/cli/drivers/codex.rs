@@ -12,7 +12,7 @@ use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport}
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{mpsc, watch},
+    sync::watch,
 };
 
 pub(crate) fn build_command(
@@ -146,10 +146,10 @@ pub fn parse_stream_line(line: &str) -> Option<CodexEvent> {
     }
 }
 
-pub async fn run(
+pub(crate) async fn run(
     ctx: &DriverContext,
     req: &InvokeRequest,
-    tx: mpsc::Sender<ServerFrame>,
+    tx: crate::cli::FrameSender,
     mut cancel: watch::Receiver<bool>,
     latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
@@ -304,7 +304,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tok
             timeout_secs: None,
             mcp_tools: vec![],
         };
-        let (tx, _rx) = mpsc::channel(16);
+        let (tx, _rx) = crate::cli::frame_channel(16);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let latest = Arc::new(std::sync::Mutex::new(None));
         let outcome = run(&ctx, &req, tx, cancel_rx, latest).await.unwrap();

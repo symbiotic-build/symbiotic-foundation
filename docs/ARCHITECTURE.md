@@ -177,7 +177,9 @@ Owns the same-user Unix-socket HTTP passthrough, renewable login stores and logi
 import. It opens `symbiotic-ai-runtime` without a model registry for account
 admission. It records each passthrough attempt in a SQLite outbox for the core
 and persists quota observations for its Codex gate. The core owns budgets and
-credit decisions. The gateway publishes the configured health file.
+credit decisions. The gateway publishes the configured health file, and also hosts
+the native CLI/MCP harness transport (`cli`, paired with `symbiotic-harness` over
+Spaceport `/agent/streams/harness`).
 The typed credential process keeps the signed egress protocol.
 Until that typed path retires, both binaries hold their own copies of process protection,
 the state lock, the socket bind and the owner-only file reader; issue #207 tracks removing them.

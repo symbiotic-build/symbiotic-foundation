@@ -15,7 +15,7 @@ use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport}
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::{mpsc, watch},
+    sync::watch,
 };
 
 const APP_DATA_DIR_NAME: &str = "antigravity-cli";
@@ -82,10 +82,10 @@ pub(crate) fn build_command(ctx: &DriverContext, empty_cwd: &Path) -> Command {
     cmd
 }
 
-pub async fn run(
+pub(crate) async fn run(
     ctx: &DriverContext,
     req: &InvokeRequest,
-    tx: mpsc::Sender<ServerFrame>,
+    tx: crate::cli::FrameSender,
     mut cancel: watch::Receiver<bool>,
     latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
@@ -458,7 +458,7 @@ async fn wait_for_response(
     stdin: &mut ChildStdin,
     expected_id: u64,
     app_data_dir: &Path,
-    tx: &mpsc::Sender<ServerFrame>,
+    tx: &crate::cli::FrameSender,
     usage: &mut UsageReport,
     cli_usage: &mut CliUsage,
     latest_usage: &LatestUsage,
@@ -752,7 +752,7 @@ done
             timeout_secs: None,
             mcp_tools: vec!["read_file".into()],
         };
-        let (tx, mut rx) = mpsc::channel(32);
+        let (tx, mut rx) = crate::cli::frame_channel(32);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let latest = Arc::new(Mutex::new(None));
         let outcome = run(&ctx, &req, tx, cancel_rx, latest).await.unwrap();
@@ -775,7 +775,7 @@ done
 
         let mut saw_text = String::new();
         while let Ok(frame) = rx.try_recv() {
-            if let ServerFrame::TextDelta { text } = frame {
+            if let crate::cli::OutboundFrame::Frame(ServerFrame::TextDelta { text }) = frame {
                 saw_text.push_str(&text);
             }
         }

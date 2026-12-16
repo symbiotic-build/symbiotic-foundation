@@ -325,6 +325,9 @@ impl Records {
         }
         if let Some(ref cli) = config.cli {
             for acc in &cli.accounts {
+                if !crate::cli::requires_quota_gate(acc) {
+                    continue;
+                }
                 let scope = acc.record_account();
                 accounts
                     .entry(scope.clone())

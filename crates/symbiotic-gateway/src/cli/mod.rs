@@ -494,7 +494,7 @@ fn driver_argv_within_bounds(driver: DriverKind, req: &InvokeRequest) -> bool {
     }
 }
 
-fn requires_quota_gate(acc: &CliAccountConfig) -> bool {
+pub(crate) fn requires_quota_gate(acc: &CliAccountConfig) -> bool {
     acc.family == "codex" || acc.driver == DriverKind::Codex
 }
 
@@ -759,7 +759,7 @@ async fn handle_request(
         None => None,
     };
 
-    let (tx, rx) = mpsc::channel::<ServerFrame>(STREAM_CHANNEL_CAPACITY);
+    let (tx, rx) = frame_channel(STREAM_CHANNEL_CAPACITY);
     let incoming = req.into_body();
     let shutdown_rx = state.shutdown_tx.subscribe();
     {
@@ -815,12 +815,48 @@ fn simple_json_error(status: StatusCode, reason: &str) -> Response<NdjsonBody> {
     response
 }
 
+pub(crate) enum OutboundFrame {
+    Frame(ServerFrame),
+    Encoded(Bytes),
+}
+
+#[derive(Clone)]
+pub(crate) struct FrameSender(mpsc::Sender<OutboundFrame>);
+
+impl FrameSender {
+    pub(crate) async fn send(&self, frame: ServerFrame) -> Result<(), ()> {
+        self.0
+            .send(OutboundFrame::Frame(frame))
+            .await
+            .map_err(|_| ())
+    }
+
+    pub(crate) async fn send_encoded(&self, bytes: Bytes) -> Result<(), ()> {
+        self.0
+            .send(OutboundFrame::Encoded(bytes))
+            .await
+            .map_err(|_| ())
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.0.closed().await
+    }
+}
+
+pub(crate) fn frame_channel(cap: usize) -> (FrameSender, mpsc::Receiver<OutboundFrame>) {
+    let (tx, rx) = mpsc::channel(cap);
+    (FrameSender(tx), rx)
+}
+
 fn encode_server_frames(
-    mut rx: mpsc::Receiver<ServerFrame>,
+    mut rx: mpsc::Receiver<OutboundFrame>,
 ) -> impl futures_util::Stream<Item = std::result::Result<Frame<Bytes>, std::io::Error>> + Send + 'static
 {
     poll_fn(move |cx| match rx.poll_recv(cx) {
-        std::task::Poll::Ready(Some(frame)) => {
+        std::task::Poll::Ready(Some(OutboundFrame::Encoded(bytes))) => {
+            std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
+        }
+        std::task::Poll::Ready(Some(OutboundFrame::Frame(frame))) => {
             let bytes = symbiotic_harness::encode_ndjson_line(&frame).unwrap_or_else(|e| {
                 symbiotic_harness::encode_ndjson_line(&ServerFrame::Error {
                     code: "encode_failed".into(),
@@ -844,7 +880,7 @@ async fn run_invocation_stream(
     state: Arc<CliState>,
     machine: String,
     run_header: Option<String>,
-    tx: mpsc::Sender<ServerFrame>,
+    tx: FrameSender,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), (String, String)> {
     if *shutdown_rx.borrow() || state.is_stopping() {
@@ -3107,6 +3143,108 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         assert_eq!(gets.load(Ordering::SeqCst), 3);
         drop(lease3);
 
+        core_task.abort();
+    }
+
+    #[tokio::test]
+    async fn records_run_skips_startup_quota_lookup_for_ungated_native_accounts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core_sock = dir.path().join("core.sock");
+        let core_listener = tokio::net::UnixListener::bind(&core_sock).unwrap();
+        let budget_gets = Arc::new(AtomicUsize::new(0));
+        let budget_gets_task = Arc::clone(&budget_gets);
+        let (rec_tx, mut rec_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(4);
+
+        let core_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = core_listener.accept().await else {
+                    break;
+                };
+                let budget_gets = Arc::clone(&budget_gets_task);
+                let rec_tx = rec_tx.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let req_val: serde_json::Value =
+                            serde_json::from_str(line.trim()).unwrap_or(serde_json::Value::Null);
+                        let reply = if req_val["call"] == "budget.get" {
+                            budget_gets.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({ "ok": { "budgets": [] } })
+                        } else {
+                            assert_eq!(req_val["call"], "request.record");
+                            let _ = rec_tx.send(req_val["args"].clone()).await;
+                            serde_json::json!({ "ok": { "duplicate": false, "seq": 1, "budgets": [] } })
+                        };
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let agy = test_account("agy-1", DriverKind::AgyAcp);
+        let mut cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: dir.path().join("harness.sock"),
+                group_readable: false,
+                max_connections: 16,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![agy],
+            },
+        );
+        cfg.core_socket_path = core_sock;
+        let gateway = Gateway::open(cfg).unwrap();
+        let records = gateway.cli_state().unwrap().records.clone();
+
+        let rec = crate::records::RequestRecord {
+            request_id: "cli-ungated-native-1".into(),
+            job_id: "job-1".into(),
+            account: "default/agy-1".into(),
+            route: "cli:agy".into(),
+            model: "gemini-4".into(),
+            status: 200,
+            time: chrono::Utc::now(),
+            refused: None,
+            usage: Some(crate::records::Usage {
+                normalized: Default::default(),
+                provider: serde_json::json!({}),
+            }),
+            meter: Default::default(),
+        };
+        records
+            .outbox
+            .insert(rec.request_id.clone(), serde_json::to_string(&rec).unwrap());
+
+        let run_task = tokio::spawn({
+            let records = Arc::clone(&records);
+            async move { records.run().await }
+        });
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(3), rec_rx.recv())
+            .await
+            .expect("records.run must deliver pending outbox record")
+            .unwrap();
+        assert_eq!(delivered["request_id"], "cli-ungated-native-1");
+        assert_eq!(
+            budget_gets.load(Ordering::SeqCst),
+            0,
+            "ungated native-only accounts must not incur startup budget.get lookups"
+        );
+
+        run_task.abort();
         core_task.abort();
     }
 }
