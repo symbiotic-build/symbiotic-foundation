@@ -2819,7 +2819,7 @@ mod tests {
                 ],
                 "incomplete": {
                     "matches": 1,
-                    "files_scanned": 0,
+                    "files_scanned": 1,
                     "hit_match_limit": false,
                     "hit_file_limit": false,
                     "hit_dir_entry_limit": false,
