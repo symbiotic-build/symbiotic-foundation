@@ -909,6 +909,33 @@ fn encode_server_frames(
     })
 }
 
+async fn persist_quota_refusal(
+    state: &CliState,
+    record: RequestRecord,
+    refusal_msg: String,
+) -> (String, String) {
+    let request_id = record.request_id.clone();
+    let persisted = match serde_json::to_string(&record) {
+        Ok(body) => state
+            .records
+            .outbox
+            .insert_durable(request_id.clone(), body)
+            .await
+            .is_ok(),
+        Err(_) => false,
+    };
+    if persisted {
+        ("quota_exhausted".to_string(), refusal_msg)
+    } else {
+        (
+            "receipt_persist_failed".to_string(),
+            format!(
+                "dispatch refused ({refusal_msg}), but durable outbox persistence of refusal request_id={request_id} failed"
+            ),
+        )
+    }
+}
+
 async fn run_invocation_stream(
     incoming: Incoming,
     state: Arc<CliState>,
@@ -975,9 +1002,7 @@ async fn run_invocation_stream(
                     usage: None,
                     meter: Meter::default(),
                 };
-                if let Ok(body) = serde_json::to_string(&record) {
-                    state.records.outbox.insert(record.request_id, body);
-                }
+                return Err(persist_quota_refusal(&state, record, msg).await);
             }
             return Err((code.to_string(), msg));
         }
@@ -1107,13 +1132,12 @@ async fn run_invocation_stream(
             usage: None,
             meter: Meter::default(),
         };
-        if let Ok(body) = serde_json::to_string(&record) {
-            state.records.outbox.insert(record.request_id, body);
-        }
-        return Err((
-            "quota_exhausted".to_string(),
+        return Err(persist_quota_refusal(
+            &state,
+            record,
             format!("quota exhausted for family {}", invoke.family),
-        ));
+        )
+        .await);
     }
 
     if let Ok(_gate) = lease.admission.send_gate().await {
@@ -3670,5 +3694,108 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
 
         let _ = stop_tx.send(());
         srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let spawns_log = dir.path().join("spawns.log");
+        let fake_codex = dir.path().join("fake-codex.sh");
+        let script = format!(
+            "#!/bin/sh\necho spawned >> \"{}\"\ncat >/dev/null\n",
+            spawns_log.display()
+        );
+        fs::write(&fake_codex, script).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_sock = dir.path().join("harness.sock");
+        let mut codex = test_account("codex-1", DriverKind::Codex);
+        codex.family = "codex".into();
+        codex.binary = Some(fake_codex);
+        let cli_cfg = CliConfig {
+            socket_path: cli_sock.clone(),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![codex],
+        };
+        let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
+        let gateway = Gateway::open(gw_cfg).unwrap();
+
+        let now = chrono::Utc::now();
+        gateway.cli_state().unwrap().records.observe(
+            "default/codex-1",
+            &[crate::records::Reading {
+                name: "codex.weekly".into(),
+                unit: "percent".into(),
+                used: Some(100.0),
+                remaining: Some(0.0),
+                limit: Some(100.0),
+                window_minutes: Some(10_080),
+                read_at: Some(now),
+                resets_at: Some(now + chrono::Duration::hours(2)),
+            }],
+            now,
+        );
+
+        let outbox_conn =
+            rusqlite::Connection::open(gateway.config().state_dir.join("outbox.sqlite")).unwrap();
+        outbox_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_outbox_insert BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;",
+            )
+            .unwrap();
+        drop(outbox_conn);
+
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(serve_until(
+            gateway,
+            listener,
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+            false,
+        ));
+
+        let err = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-quota-outbox-fail"),
+            InvokeRequest {
+                family: "codex".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "hello".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .expect_err("failed outbox insert for refusal must surface receipt_persist_failed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("receipt_persist_failed")
+                && msg.contains("dispatch refused")
+                && msg.contains("quota")
+                && msg.contains("request_id=cli-"),
+            "expected receipt_persist_failed confirming refusal + request_id, got: {msg}"
+        );
+        assert!(
+            !spawns_log.exists(),
+            "exhausted account must refuse without spawning CLI child"
+        );
+
+        let _ = stop_tx.send(());
+        assert!(
+            matches!(srv_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
+            "clean shutdown must return StateUnavailable when quota refusal receipt failed to persist"
+        );
     }
 }
