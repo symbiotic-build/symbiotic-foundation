@@ -250,9 +250,16 @@ commit records are not alternative canonical accounting stores.
   - HTTP passthrough (owner socket): see
     [Request records and the quota gate](../../crates/symbiotic-gateway/README.md#request-records-and-the-quota-gate)
     and [Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation);
-    match `job_id` across all attempts (**Procedure A**), or individual attempt
-    `request_id` (caller `x-symbiotic-request-id` or generated local UUID for
-    attempt 1, `<request_id>.<n>` for retries `>= 2`) (**Procedure B**).
+    requests without a caller `x-symbiotic-request-id` receive a generated
+    `local-<uuid>` attempt ID, and retries append `.<n>`. Match `job_id`
+    (the base ID trimmed before its final `-`, full caller ID when hyphenless,
+    or `""` for leading-hyphen caller IDs such as `-retry`) across all attempts
+    (**Procedure A**), or individual attempt `request_id` (caller
+    `x-symbiotic-request-id` or `local-<uuid>` for attempt 1, `<request_id>.<n>`
+    for retries `>= 2`) (**Procedure B**). Example: attempt 1
+    `local-550e8400-e29b-41d4-a716-446655440000`, retry 2
+    `local-550e8400-e29b-41d4-a716-446655440000.2`, shared `job_id`
+    `local-550e8400-e29b-41d4-a716`.
   - HTTP passthrough (forwarder socket): see
     [Forwarder socket](../../crates/symbiotic-gateway/README.md#forwarder-socket)
     and [Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation);
@@ -279,137 +286,162 @@ commit records are not alternative canonical accounting stores.
   recovery is tracked in
   [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
 
-  **Gateway accounting requirements and bidirectional verification basis (`GW-ACC-*` anchors link to [`#test-gw-acc-*`](#acceptance-evidence-index), and each cited test links back here via `GW-ACC-*` comments):**
-  - <a id="req-gw-acc-1"></a>`GW-ACC-1` (**Active** · *Code & socket test* · [Evidence](#test-gw-acc-1)): **Durable post-attempt receipt persistence:**
-    Every native CLI/MCP invocation commits its post-attempt `RequestRecord`
-    to `outbox.sqlite` (`insert_durable`) before returning
-    `ServerFrame::Completed` (recording `usage: null` when no provider usage
-    fields are present, so Core `reconcile` flags missing-usage turns in
-    `requests.without_usage`), native quota refusals, or terminal
-    driver/timeout/shutdown failures, returning `receipt_persist_failed` with
-    the generated `request_id` (and propagating `StateUnavailable` from clean
-    shutdown drain) if persistence fails — verified by
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3659-L3773),
-    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3775-L3899),
+  **Gateway accounting requirements and bidirectional verification basis (`GW-ACC-*` anchors link to [`#test-gw-acc-*`](#acceptance-evidence-index), and each cited test links back here via relative `#req-gw-acc-*` comments):**
+  - **Shutdown refusal scope (non-receipt vs receipt paths):** A pre-dispatch
+    `gateway_stopping` refusal (when the listener is shutting down before a
+    `request_id` is allocated or a CLI child is started) returns cleanly without
+    writing an `outbox.sqlite` receipt, so no reconciliation applies. Once a
+    `request_id` is allocated, post-dispatch shutdown cancellations, timeouts,
+    driver failures, and native quota refusals carry durable receipt obligations
+    (`GW-ACC-1A`, `GW-ACC-1B`, `GW-ACC-1C`, `GW-ACC-7`).
+  - <a id="req-gw-acc-1a"></a>`GW-ACC-1A` (**Active** · *Socket fault-injection test* · [Evidence](#test-gw-acc-1a)): **Durable completed/failed receipt persistence:**
+    Every completed or failed native CLI/MCP invocation commits its
+    post-attempt `RequestRecord` to `outbox.sqlite` (`insert_durable`) before
+    returning `ServerFrame::Completed` or `ServerFrame::Error`, surfacing
+    `receipt_persist_failed` with the generated `request_id` and latching clean
+    shutdown drain to `StateUnavailable` if persistence fails — verified by
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3660-L3774).
+  - <a id="req-gw-acc-1b"></a>`GW-ACC-1B` (**Active** · *Socket timeout & shutdown fault-injection tests* · [Evidence](#test-gw-acc-1b)): **Timeout & post-dispatch shutdown receipt persistence with partial usage:**
+    Timed-out (`invocation_timed_out`, `status: 504`) and post-dispatch
+    cancelled invocations retain decoded partial usage on their durable
+    `RequestRecord` (writing `usage: null` only when no usage fields arrived)
+    and surface `receipt_persist_failed` + shutdown `StateUnavailable` on outbox
+    write failure — verified by
+    [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2915-L3010)
     and
-    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4018-L4120).
-  - <a id="req-gw-acc-4"></a>`GW-ACC-4` (**Active** · *Socket ingress validation & upload timeouts* · [Evidence](#test-gw-acc-4)):
-    **Header identity validation and stalled-connection reclaim:** non-ASCII or
-    invalid `x-symbiotic-machine` / `x-symbiotic-run` headers fail fast with
-    HTTP `400` (`machine_identity_invalid` / `run_identity_invalid`), absent
-    `x-symbiotic-machine` defaults to `local-worker`,
-    silent initial connections close at `io_timeout_seconds` without an
-    invocation frame, and stalled initial `Invoke` uploads on an opened stream
-    emit `ServerFrame::Error { code: "io_timeout", ... }`, spawn zero CLIs, and
-    close the stalled connection to release their `max_connections` permit —
-    verified by
-    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4764-L4961)
-    and
-    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4963-L5132).
-  - <a id="req-gw-acc-5"></a>`GW-ACC-5` (**Active** · *Socket & shared-account fault injection* · [Evidence](#test-gw-acc-5)):
-    **Per-account cooldown persistence failure isolation & HTTP `503` blocking:**
-    on unsuccessful invocations with cooldown enabled, Gateway holds the account
-    slot across the `queue.sqlite` cooldown write, publishes write failures
-    scoped per account through shared `AccountAdmission` / `ModelRateState`
-    under the send lock, surfaces `cooldown_persist_failed`, leaves
-    independent healthy accounts operational, propagates `StateUnavailable` from
-    clean shutdown drain, and causes shared HTTP passthrough routes on the
-    affected account to check `is_cooldown_write_failed()` before quota/credential
-    gates and return HTTP `503` `cooldown_persist_failed` with zero upstream
-    calls and stored `refused: "cooldown_persist_failed"` + `usage: null` (with
-    Core's daily reconciliation queries excluding non-null `refused` rows from
-    `requests.without_usage` and unauthorized-spending checks) — verified by
-    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4122-L4264),
-    [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1832-L1883),
-    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4266-L4762),
-    and [`reconcile.rs`](../../crates/symbiotic-core-service/src/reconcile.rs#L89-L131).
-  - <a id="req-gw-acc-6"></a>`GW-ACC-6` (**Active** · *Config validation & dual-listener socket fixture* · [Evidence](#test-gw-acc-6)):
-    **Passthrough `health_path` route requirement & publication resilience:**
-    configuring `passthrough.health_path` requires non-empty `passthrough.routes`,
-    publishes `"admission_error": "cooldown_persist_failed"` for an affected
-    shared-account route while keeping both native and passthrough listeners
-    running across transient health-snapshot write errors, and enforces
-    `"state": "stopping"` on clean stop — verified by
-    [`cli::tests::cli_config_rejects_passthrough_health_path_without_routes`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1703-L1726)
-    and
-    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4266-L4762).
-  - <a id="req-gw-acc-7"></a>`GW-ACC-7` (**Active** · *Socket shutdown drain fixture* · [Evidence](#test-gw-acc-7)):
-    **Clean shutdown invocation drain & outbox flush barrier:** graceful
-    shutdown rejects late native dispatches, drains active invocations, and
-    awaits `outbox.flush()` before exiting — verified by
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2526-L2789).
-  - <a id="req-gw-acc-2"></a>`GW-ACC-2` (**Active** · *Unit, shared-gate passthrough, and native Core fixture integration* · [Evidence](#test-gw-acc-2)):
-    Codex native accounts check Core weekly quota-window gating: on refusal,
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3776-L3900).
+  - <a id="req-gw-acc-1c"></a>`GW-ACC-1C` (**Active** · *Socket quota-refusal fault-injection test* · [Evidence](#test-gw-acc-1c)): **Quota-exhaustion refusal receipt persistence:**
+    Native `quota_exhausted` refusals (`status: 402`) commit their durable
+    `RequestRecord` to `outbox.sqlite` before closing/emitting the error frame,
+    surfacing `receipt_persist_failed` and latching shutdown `StateUnavailable`
+    if persistence fails — verified by
+    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4022-L4124).
+  - <a id="req-gw-acc-2a"></a>`GW-ACC-2A` (**Active** · *Native CLI + real Core integration test* · [Evidence](#test-gw-acc-2a)): **Codex weekly quota refusal, `default_model` resolution, `allow_over_limit`, & clean `reconcile`:**
+    Codex native accounts check Core weekly quota gating; on refusal,
     `POST /agent/streams/harness` (already open with HTTP `200`
-    `application/x-ndjson`) emits a terminal `ServerFrame::Error { code:
-    "quota_exhausted", ... }` NDJSON frame on the stream while persisting
-    `status: 402` (`refused: "quota_exhausted"`) in `RequestRecord` with
-    `model` resolved in priority order: (1) caller-requested `invoke.model` when
-    provided, (2) otherwise the attributed exhausted account's configured
-    `default_model` (kept paired with that first exhausted account across
-    heterogeneous exhausted pools in [`cli/mod.rs`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1181-L1185)),
-    (3) otherwise the provider `family` label (`"codex"`). The account gate
-    remains closed until all exhausted `codex.*` windows reopen via
-    `window_reset` (when `resets_at` passes), a newer `below_limit` reading, or
-    a Core `allow_over_limit` decision.
-    Captured provider usage satisfies Core `reconcile`'s `requests.without_usage`
-    check (one of daily `reconcile`'s checks), while daily `reconcile` returning
-    `passed: true` also requires registered job IDs (`job.create` so no
-    `requests.unknown_job`) and an answered `allow_over_limit` decision when
-    spending while exhausted (so no `quota.violations`), whereas completed
-    turns reporting no provider usage emit `usage: null` so Core `reconcile`
-    surfaces them in `requests.without_usage` — verified directly at the native
-    CLI + real Core boundary (registering job `"job-cli-core-quota-1"` via
-    `job.create` and answering `allow_over_limit` on Core's exhaustion decision,
-    alongside explicit omitted-model / heterogeneous exhausted-pool
-    `default_model` pairing (priority 2) and clean daily `reconcile`) by
-    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L502)
-    and for empty CLI usage -> `usage: null` -> `requests.without_usage` by
+    `application/x-ndjson`) emits `ServerFrame::Error { code: "quota_exhausted" }`
+    while persisting `status: 402` (`refused: "quota_exhausted"`) with `model`
+    resolved as `(1) invoke.model`, `(2) attributed exhausted account's default_model`
+    (preserved across heterogeneous exhausted pools in [`cli/mod.rs`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1181-L1185)),
+    `(3) "codex"`, and reopens on Core `allow_over_limit` with registered `job.create`
+    + captured usage passing daily `reconcile` (`passed: true`) — verified by
+    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L502).
+  - <a id="req-gw-acc-2b"></a>`GW-ACC-2B` (**Active** · *Unit + native CLI + real Core integration tests* · [Evidence](#test-gw-acc-2b)): **Absent/empty CLI usage -> `usage: null` -> Core `requests.without_usage`:**
+    Completed native turns without provider usage fields emit `usage: null`
+    rather than empty objects or fabricated zeros, causing Core daily
+    `reconcile` to flag them under `requests.without_usage` — verified by
     [`records::tests::request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744)
     and
-    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L679-L866),
-    while `window_reset` and newer `below_limit` reopening have indirect
-    evidence on the shared quota gate in `Records`
-    ([`records.rs`](../../crates/symbiotic-gateway/src/records.rs#L493-L536)) via
-    HTTP passthrough fixtures
+    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L679-L866).
+  - <a id="req-gw-acc-2c"></a>`GW-ACC-2C` (**Active** · *Indirect shared-gate HTTP passthrough fixtures* · [Evidence](#test-gw-acc-2c)): **Shared quota gate `window_reset` and `below_limit` reopening:**
+    Shared `Records` gates reopen on elapsed `resets_at` (`window_reset`) or
+    newer `below_limit` usage readings via [`records.rs`](../../crates/symbiotic-gateway/src/records.rs#L493-L536)
+    — evidenced indirectly by HTTP passthrough fixtures
     [`request_records_passed_weekly_reset_opens_the_gate_without_core`](../../crates/symbiotic-gateway/src/request_record_tests.rs#L346-L374)
     and
     [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](../../crates/symbiotic-gateway/src/quota_usage_tests.rs#L83-L138)
     (native-boundary admission after `window_reset` or newer `below_limit`
-    remains unverified at the native CLI socket boundary, and Core
-    reconciliation after legitimate reopening is tracked separately).
-  - <a id="req-gw-acc-3"></a>`GW-ACC-3` (**Active** · *Rust storage-interface & recovery-script integration fixtures* · [Evidence](#test-gw-acc-3)):
-    On the underlying real `outbox.sqlite` and real Core `events.since`
-    storage interfaces, manual `job_id` receipt lookup collects and prints
-    pending rows from `outbox.sqlite` first, paginates Core `events.since` from
-    `"after": 0` through `"events": []`, deduplicates by `request_id` across
-    both stores, and on failure on a later Core `events.since` page exits `2`,
-    prints `INCOMPLETE:` to stderr preserving the initial Step-1 pending count
-    rather than inflating it with partial Core results, and keeps
-    `OUTBOX_SNAPSHOT` intact; exact `request_id` receipt lookup checks pending
-    `outbox.sqlite` by `request_id` first (stopping without calling Core if
-    matched), otherwise pages Core `events.since` from `"after": 0` until the
-    matching request (`0`), an empty `"events": []` page (`1` `not_found`), or a
-    failed/timed-out Core page (`2` `INCOMPLETE:`) — verified against real
-    SQLite and Core RPC interfaces plus direct execution of the four documented
-    `README.md` **Procedures A and B** `sh` scripts (including `fail_page2`
-    later-page failure) by
-    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L504-L677),
-    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L868-L1042),
-    and
-    [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1044-L1229).
+    remains unverified at the native CLI socket boundary, and Core reconciliation
+    after legitimate reopening is tracked in [`#229`](https://github.com/symbiotic-build/symbiotic-foundation/issues/229)).
+  - <a id="req-gw-acc-3a"></a>`GW-ACC-3A` (**Active** · *Real SQLite + Core RPC integration test* · [Evidence](#test-gw-acc-3a)): **Operation (`job_id`) outbox-first lookup and Core `events.since` deduplication:**
+    Collecting pending `outbox.sqlite` rows for `job_id` first and paginating
+    Core `events.since` from `"after": 0` through `"events": []` deduplicates
+    records by `request_id` — verified by
+    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L504-L677).
+  - <a id="req-gw-acc-3b"></a>`GW-ACC-3B` (**Active** · *Real SQLite + Core RPC integration test* · [Evidence](#test-gw-acc-3b)): **Exact `request_id` outbox-first lookup and Core pagination:**
+    Checking pending `outbox.sqlite` by `request_id` first stops without calling
+    Core on a pending hit and otherwise pages Core `events.since` from `"after": 0`
+    until matched or `"events": []` — verified by
+    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L868-L1042).
+  - <a id="req-gw-acc-3c"></a>`GW-ACC-3C` (**Active** · *Documented recovery `sh` script execution test* · [Evidence](#test-gw-acc-3c)): **Documented Procedures A & B shell scripts (`fail_page2`, empty `job_id`, unset guard, `not_found`):**
+    Executing the four marker-delimited `README.md` scripts verifies
+    `OUTBOX_SNAPSHOT` preservation & `INCOMPLETE:` exit `2` retaining the
+    Step-1 pending count on `fail_page2`, clean deduplication exit `0`,
+    acceptance of `RUN_ID=""` for leading-hyphen empty `job_id`s while rejecting
+    unset `RUN_ID`, and `not_found` exit `1` — verified by
+    [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1044-L1312).
+  - <a id="req-gw-acc-4a"></a>`GW-ACC-4A` (**Active** · *Socket header validation test* · [Evidence](#test-gw-acc-4a)): **Header identity validation & `local-worker` default:**
+    Non-ASCII or invalid `x-symbiotic-machine` / `x-symbiotic-run` headers fail
+    fast with HTTP `400` (`machine_identity_invalid` / `run_identity_invalid`) and
+    spawn zero CLIs, while absent `x-symbiotic-machine` defaults to `local-worker`
+    — verified by
+    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4768-L4965).
+  - <a id="req-gw-acc-4b"></a>`GW-ACC-4B` (**Active** · *Socket timeout reclaim test* · [Evidence](#test-gw-acc-4b)): **Silent-socket & stalled initial `Invoke` upload timeout reclaim:**
+    Silent initial connections close at `io_timeout_seconds` without an
+    invocation frame, and stalled initial `Invoke` uploads on an opened stream
+    emit `ServerFrame::Error { code: "io_timeout", ... }`, spawn zero CLIs, and
+    close the stalled connection to release their `max_connections` permit —
+    verified by
+    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4967-L5136).
+  - <a id="req-gw-acc-5a"></a>`GW-ACC-5A` (**Active** · *Socket cooldown-slot synchronization test* · [Evidence](#test-gw-acc-5a)): **Account slot held across `queue.sqlite` cooldown persistence:**
+    On unsuccessful invocations with cooldown enabled, Gateway holds the account
+    slot across the `queue.sqlite` cooldown write before releasing admission —
+    verified by
+    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4126-L4268).
+  - <a id="req-gw-acc-5b"></a>`GW-ACC-5B` (**Active** · *Pool unit selection test* · [Evidence](#test-gw-acc-5b)): **Cooldown-failed account skipped in favor of healthy sibling:**
+    Pool selection skips accounts marked `cooldown_persist_failed` and selects
+    healthy sibling accounts — verified by
+    [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1832-L1883).
+  - <a id="req-gw-acc-5c"></a>`GW-ACC-5C` (**Active** · *Dual-listener cooldown fault-injection test* · [Evidence](#test-gw-acc-5c)): **Per-account `cooldown_persist_failed` isolation & HTTP `503` blocking:**
+    Cooldown write failures are published scoped per account via shared
+    `AccountAdmission` / `ModelRateState` under the send lock, latch shutdown
+    drain to `StateUnavailable`, and cause shared HTTP passthrough routes on the
+    affected account to check `is_cooldown_write_failed()` before quota/credential
+    gates and return HTTP `503` `cooldown_persist_failed` with zero upstream
+    calls and stored `refused: "cooldown_persist_failed"` + `usage: null`
+    (excluded from Core's `requests.without_usage` and unauthorized-spending
+    checks in [`reconcile.rs`](../../crates/symbiotic-core-service/src/reconcile.rs#L89-L131))
+    — verified by
+    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4270-L4766).
+  - <a id="req-gw-acc-6a"></a>`GW-ACC-6A` (**Active** · *Config validation unit test* · [Evidence](#test-gw-acc-6a)): **`passthrough.health_path` requires non-empty `passthrough.routes`:**
+    Gateway config loading rejects `passthrough.health_path` when
+    `passthrough.routes` is empty — verified by
+    [`cli::tests::cli_config_rejects_passthrough_health_path_without_routes`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1703-L1726).
+  - <a id="req-gw-acc-6b"></a>`GW-ACC-6B` (**Active** · *Dual-listener health-snapshot test* · [Evidence](#test-gw-acc-6b)): **Health publication resilience & `"stopping"` shutdown state:**
+    Gateway publishes `"admission_error": "cooldown_persist_failed"` for an
+    affected shared-account route while keeping both listeners running across
+    transient health-snapshot write errors, and enforces `"state": "stopping"` on
+    clean stop — verified by
+    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4270-L4766).
+  - <a id="req-gw-acc-7"></a>`GW-ACC-7` (**Active** · *Socket shutdown drain fixture* · [Evidence](#test-gw-acc-7)): **Clean shutdown invocation drain & outbox flush barrier:**
+    Graceful shutdown rejects late native dispatches (`gateway_stopping`),
+    drains active invocations, and awaits `outbox.flush()` before exiting —
+    verified by
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2526-L2789).
+  - <a id="req-gw-acc-8"></a>`GW-ACC-8` (**Active** · *Stand-in socket fixture; live Claude CLI unverified* · [Evidence](#test-gw-acc-8)): **Claude `--json-schema` delivery & missing-structured-output terminal contract:**
+    When a caller supplies `json_schema` for `claude`, Gateway validates
+    size (`64 KiB`), passes compact `--json-schema` JSON at child launch, and
+    when the CLI exits `0` with `status: "success"` without a
+    `structured_output` payload or extractable JSON text in response, Gateway
+    emits `ServerFrame::Completed` with `status: "success"`, `response`, and
+    `structured_output: None` (callers requiring strict schema-parsed JSON must
+    validate `HarnessResult.structured_output.is_some()`). Gateway's launch &
+    terminal behavior is verified with a stand-in script by
+    [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3902-L4020);
+    live `claude` CLI behavior remains unverified.
 
   #### Acceptance Evidence Index
 
   | Evidence ID | Requirement | Test / Verification Selectors |
   |---|---|---|
-  | <a id="test-gw-acc-1"></a>`TEST-GW-ACC-1` | [`GW-ACC-1`](#req-gw-acc-1) | [`gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3659-L3773), [`gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3775-L3899), [`gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4018-L4120) |
-  | <a id="test-gw-acc-2"></a>`TEST-GW-ACC-2` | [`GW-ACC-2`](#req-gw-acc-2) | [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L502), [`request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744), [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L679-L866), [`request_records_passed_weekly_reset_opens_the_gate_without_core`](../../crates/symbiotic-gateway/src/request_record_tests.rs#L346-L374), [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](../../crates/symbiotic-gateway/src/quota_usage_tests.rs#L83-L138) |
-  | <a id="test-gw-acc-3"></a>`TEST-GW-ACC-3` | [`GW-ACC-3`](#req-gw-acc-3) | [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L504-L677), [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L868-L1042), [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1044-L1229) |
-  | <a id="test-gw-acc-4"></a>`TEST-GW-ACC-4` | [`GW-ACC-4`](#req-gw-acc-4) | [`gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4764-L4961), [`gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4963-L5132) |
-  | <a id="test-gw-acc-5"></a>`TEST-GW-ACC-5` | [`GW-ACC-5`](#req-gw-acc-5) | [`gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4122-L4264), [`cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1832-L1883), [`gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4266-L4762) |
-  | <a id="test-gw-acc-6"></a>`TEST-GW-ACC-6` | [`GW-ACC-6`](#req-gw-acc-6) | [`cli_config_rejects_passthrough_health_path_without_routes`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1703-L1726), [`gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4266-L4762) |
+  | <a id="test-gw-acc-1a"></a>`TEST-GW-ACC-1A` | [`GW-ACC-1A`](#req-gw-acc-1a) | [`gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3660-L3774) |
+  | <a id="test-gw-acc-1b"></a>`TEST-GW-ACC-1B` | [`GW-ACC-1B`](#req-gw-acc-1b) | [`gateway_cli_emits_invocation_timed_out_and_preserves_usage`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2915-L3010), [`gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3776-L3900) |
+  | <a id="test-gw-acc-1c"></a>`TEST-GW-ACC-1C` | [`GW-ACC-1C`](#req-gw-acc-1c) | [`gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4022-L4124) |
+  | <a id="test-gw-acc-2a"></a>`TEST-GW-ACC-2A` | [`GW-ACC-2A`](#req-gw-acc-2a) | [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L502) |
+  | <a id="test-gw-acc-2b"></a>`TEST-GW-ACC-2B` | [`GW-ACC-2B`](#req-gw-acc-2b) | [`request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744), [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L679-L866) |
+  | <a id="test-gw-acc-2c"></a>`TEST-GW-ACC-2C` | [`GW-ACC-2C`](#req-gw-acc-2c) | [`request_records_passed_weekly_reset_opens_the_gate_without_core`](../../crates/symbiotic-gateway/src/request_record_tests.rs#L346-L374), [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](../../crates/symbiotic-gateway/src/quota_usage_tests.rs#L83-L138) |
+  | <a id="test-gw-acc-3a"></a>`TEST-GW-ACC-3A` | [`GW-ACC-3A`](#req-gw-acc-3a) | [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L504-L677) |
+  | <a id="test-gw-acc-3b"></a>`TEST-GW-ACC-3B` | [`GW-ACC-3B`](#req-gw-acc-3b) | [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L868-L1042) |
+  | <a id="test-gw-acc-3c"></a>`TEST-GW-ACC-3C` | [`GW-ACC-3C`](#req-gw-acc-3c) | [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L1044-L1312) |
+  | <a id="test-gw-acc-4a"></a>`TEST-GW-ACC-4A` | [`GW-ACC-4A`](#req-gw-acc-4a) | [`gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4768-L4965) |
+  | <a id="test-gw-acc-4b"></a>`TEST-GW-ACC-4B` | [`GW-ACC-4B`](#req-gw-acc-4b) | [`gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4967-L5136) |
+  | <a id="test-gw-acc-5a"></a>`TEST-GW-ACC-5A` | [`GW-ACC-5A`](#req-gw-acc-5a) | [`gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4126-L4268) |
+  | <a id="test-gw-acc-5b"></a>`TEST-GW-ACC-5B` | [`GW-ACC-5B`](#req-gw-acc-5b) | [`cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1832-L1883) |
+  | <a id="test-gw-acc-5c"></a>`TEST-GW-ACC-5C` | [`GW-ACC-5C`](#req-gw-acc-5c) | [`gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4270-L4766) |
+  | <a id="test-gw-acc-6a"></a>`TEST-GW-ACC-6A` | [`GW-ACC-6A`](#req-gw-acc-6a) | [`cli_config_rejects_passthrough_health_path_without_routes`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1703-L1726) |
+  | <a id="test-gw-acc-6b"></a>`TEST-GW-ACC-6B` | [`GW-ACC-6B`](#req-gw-acc-6b) | [`gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4270-L4766) |
   | <a id="test-gw-acc-7"></a>`TEST-GW-ACC-7` | [`GW-ACC-7`](#req-gw-acc-7) | [`gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2526-L2789) |
+  | <a id="test-gw-acc-8"></a>`TEST-GW-ACC-8` | [`GW-ACC-8`](#req-gw-acc-8) | [`gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3902-L4020) |
 
 On the covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
 before accepting an attempt, Foundation durably reserves its enforceable charge
@@ -554,10 +586,12 @@ contract introduces no arbitrary numeric defaults for the existing HTTP runtime.
 
 For the native CLI / MCP relay boundary, the following hard admission caps are
 **provisional unmeasured settings** (not proven capacity or operator-chosen
-constants; raising them requires measurement at the new size):
+constants; both total peak memory under concurrent load and the suitability of
+the 32-connection headroom remain unverified, and raising them requires
+measurement at the new size):
 
 | Constant | Value & unit | Scope & enforcement point | Rationale & hard behavior |
 |---|---|---|---|
-| `MAX_RELAY_CONNECTIONS` | `32` TCP connections (count) | Per active gateway `McpRelay` loopback listener (pre-body accept gate) | Leaves headroom for short-lived HTTP/1.1 connection churn above the 16-request limit while failing excess connections fast (`crates/symbiotic-gateway/src/cli/mcp_relay.rs`). |
-| `MAX_PENDING_MCP_CALLS` | `16` admitted requests/notifications (count, `16 MiB` max body each) | Per active `McpRelay` instance, acquired immediately after method/path/Bearer checks before body read | Bounds worst-case buffered payload memory to `16 * 16 MiB = 256 MiB` per active invocation before framing/transport overhead; excess calls fail fast with HTTP `429 mcp_too_many_pending_calls` (`crates/symbiotic-gateway/src/cli/mcp_relay.rs`). |
+| `MAX_RELAY_CONNECTIONS` | `32` TCP connections (count) | Per active gateway `McpRelay` loopback listener (pre-body accept gate) | Tentative unverified headroom for short-lived HTTP/1.1 connection churn above the 16-request limit while failing excess connections fast (`crates/symbiotic-gateway/src/cli/mcp_relay.rs`). |
+| `MAX_PENDING_MCP_CALLS` | `16` admitted requests/notifications (count, `16 MiB` max encoded HTTP body each) | Per active `McpRelay` instance, acquired immediately after method/path/Bearer checks before body read | Caps aggregate incoming encoded HTTP body allowance to `16 * 16 MiB = 256 MiB` per active invocation (excluding per-handler decoded `serde_json::Value` and outgoing frame buffers; total peak memory remains unverified); excess calls fail fast with HTTP `429 mcp_too_many_pending_calls` (`crates/symbiotic-gateway/src/cli/mcp_relay.rs`). |
 | `MAX_CONCURRENT_MCP_TASKS` | `16` concurrent worker tool tasks (count) | Per active `HarnessClient` stream loop via `try_acquire_owned()` before spawning or retaining body | Pairs 1:1 with `MAX_PENDING_MCP_CALLS`; excess requests drop the body immediately (retaining only scalar `rpc_id`) and emit `429 worker_too_many_pending_mcp_calls` without blocking terminal frames (`crates/symbiotic-harness/src/lib.rs`). |

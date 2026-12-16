@@ -315,9 +315,6 @@ impl WorkerMcpServer {
         if !meta.is_file() {
             return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
         }
-        if meta.len() > MAX_FILE_READ_BYTES {
-            return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
-        }
         let content = read_workspace_utf8_file(&path, raw, MAX_FILE_READ_BYTES)?;
         if start.is_none() && end.is_none() {
             return Ok(content);
@@ -390,11 +387,6 @@ impl WorkerMcpServer {
             let meta = fs::metadata(&read_path)?;
             if !meta.is_file() {
                 return Err(HarnessError::Workspace(format!("not_a_file: {raw_name}")));
-            }
-            if meta.len() > MAX_FILE_READ_BYTES {
-                return Err(HarnessError::Workspace(format!(
-                    "file_too_large: {raw_name}"
-                )));
             }
             read_workspace_utf8_file(&read_path, &raw_name, MAX_FILE_READ_BYTES)
         })
@@ -588,7 +580,7 @@ impl WorkerMcpServer {
                     stats.skipped_files += 1;
                     continue;
                 };
-                if meta.len() > MAX_FILE_READ_BYTES {
+                if !meta.is_file() {
                     stats.skipped_files += 1;
                     continue;
                 }
@@ -3017,22 +3009,25 @@ mod tests {
     #[tokio::test]
     async fn bounded_workspace_reader_stops_at_2mib_plus_one_and_tools_reject_or_skip_oversized_files()
      {
-        struct CountingRepeat {
+        struct FiniteCountingReader {
+            remaining: usize,
             byte: u8,
             bytes_read: Arc<AtomicU64>,
         }
-        impl Read for CountingRepeat {
+        impl Read for FiniteCountingReader {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                buf.fill(self.byte);
-                self.bytes_read
-                    .fetch_add(buf.len() as u64, Ordering::Relaxed);
-                Ok(buf.len())
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(self.byte);
+                self.remaining -= n;
+                self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n)
             }
         }
 
         let counter = Arc::new(AtomicU64::new(0));
         let err = read_bounded_utf8_from(
-            CountingRepeat {
+            FiniteCountingReader {
+                remaining: (MAX_FILE_READ_BYTES as usize) + 64 * 1024,
                 byte: b'a',
                 bytes_read: counter.clone(),
             },

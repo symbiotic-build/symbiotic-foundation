@@ -1700,7 +1700,7 @@ mod tests {
         );
     }
 
-    /// Verifies `GW-ACC-6` (docs/architecture/boundary.md): `passthrough.health_path` requires non-empty `passthrough.routes`.
+    /// Verifies [`GW-ACC-6A`](../../../../docs/architecture/boundary.md#req-gw-acc-6a): `passthrough.health_path` requires non-empty `passthrough.routes`.
     #[test]
     fn cli_config_rejects_passthrough_health_path_without_routes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1829,7 +1829,7 @@ mod tests {
         );
     }
 
-    /// Verifies `GW-ACC-5` (docs/architecture/boundary.md): sibling healthy account selection when another account fails cooldown persistence.
+    /// Verifies [`GW-ACC-5B`](../../../../docs/architecture/boundary.md#req-gw-acc-5b): sibling healthy account selection when another account fails cooldown persistence.
     #[tokio::test]
     async fn cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling() {
         let dir = tempfile::tempdir().unwrap();
@@ -2523,7 +2523,7 @@ esac
         srv_task.await.unwrap().unwrap();
     }
 
-    /// Verifies `GW-ACC-7` (docs/architecture/boundary.md): clean shutdown drain and outbox flush barrier.
+    /// Verifies [`GW-ACC-7`](../../../../docs/architecture/boundary.md#req-gw-acc-7): clean shutdown drain and outbox flush barrier.
     #[tokio::test]
     async fn gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -2912,6 +2912,7 @@ sleep 10
         core_task.abort();
     }
 
+    /// Verifies [`GW-ACC-1B`](../../../../docs/architecture/boundary.md#req-gw-acc-1b): `invocation_timed_out` retains decoded partial usage on the durable receipt.
     #[tokio::test]
     async fn gateway_cli_emits_invocation_timed_out_and_preserves_usage() {
         let dir = tempfile::tempdir().unwrap();
@@ -3656,7 +3657,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         core_task.abort();
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): durable outbox insert failure surfaces `receipt_persist_failed` and latches shutdown `StateUnavailable`.
+    /// Verifies [`GW-ACC-1A`](../../../../docs/architecture/boundary.md#req-gw-acc-1a): durable outbox insert failure surfaces `receipt_persist_failed` and latches shutdown `StateUnavailable`.
     #[tokio::test]
     async fn gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -3772,7 +3773,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         );
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): timeout and shutdown failure paths surface `receipt_persist_failed` when outbox write fails.
+    /// Verifies [`GW-ACC-1B`](../../../../docs/architecture/boundary.md#req-gw-acc-1b): timeout and shutdown failure paths surface `receipt_persist_failed` when outbox write fails.
     #[tokio::test]
     async fn gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -3898,6 +3899,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         );
     }
 
+    /// Verifies [`GW-ACC-8`](../../../../docs/architecture/boundary.md#req-gw-acc-8): Claude `--json-schema` launch delivery, missing-structured-output terminal completion (`structured_output: None`), and oversized schema refusal.
     #[tokio::test]
     async fn gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -3967,6 +3969,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         .await
         .unwrap();
         assert_eq!(res.status, "success");
+        assert_eq!(res.response, "ok");
+        assert_eq!(res.structured_output, None);
 
         let logged_first = fs::read_to_string(&args_log).unwrap();
         let arg_lines: Vec<&str> = logged_first.lines().collect();
@@ -4015,7 +4019,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         srv_task.await.unwrap().unwrap();
     }
 
-    /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): native quota refusal surfaces `receipt_persist_failed` when outbox write fails.
+    /// Verifies [`GW-ACC-1C`](../../../../docs/architecture/boundary.md#req-gw-acc-1c): native quota refusal surfaces `receipt_persist_failed` when outbox write fails.
     #[tokio::test]
     async fn gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -4119,7 +4123,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         );
     }
 
-    /// Verifies `GW-ACC-5` (docs/architecture/boundary.md): account slot stays held until durable cooldown persistence finishes.
+    /// Verifies [`GW-ACC-5A`](../../../../docs/architecture/boundary.md#req-gw-acc-5a): account slot stays held until durable cooldown persistence finishes.
     #[tokio::test]
     async fn gateway_cli_slot_remains_held_while_cooldown_persists() {
         let dir = tempfile::tempdir().unwrap();
@@ -4263,7 +4267,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         srv_task.await.unwrap().unwrap();
     }
 
-    /// Verifies `GW-ACC-5` and `GW-ACC-6` (docs/architecture/boundary.md): per-account `cooldown_persist_failed` isolation, HTTP `503` `refused` receipt & `health_path` resilience across both listeners.
+    /// Verifies [`GW-ACC-5C`](../../../../docs/architecture/boundary.md#req-gw-acc-5c) and [`GW-ACC-6B`](../../../../docs/architecture/boundary.md#req-gw-acc-6b): per-account `cooldown_persist_failed` isolation, HTTP `503` `refused` receipt & `health_path` resilience across both listeners.
     #[tokio::test]
     async fn gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4761,7 +4765,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         );
     }
 
-    /// Verifies [`GW-ACC-4`](docs/architecture/boundary.md#req-gw-acc-4): invalid/non-ASCII `x-symbiotic-machine` and `x-symbiotic-run` rejection and `local-worker` default `job_id` when absent.
+    /// Verifies [`GW-ACC-4A`](../../../../docs/architecture/boundary.md#req-gw-acc-4a): invalid/non-ASCII `x-symbiotic-machine` and `x-symbiotic-run` rejection and `local-worker` default `job_id` when absent.
     #[tokio::test]
     async fn gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent() {
         use bytes::Bytes;
@@ -4960,7 +4964,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         assert_eq!(job_id, "local-worker");
     }
 
-    /// Verifies `GW-ACC-4` (docs/architecture/boundary.md): stalled initial native upload times out at `io_timeout_seconds` and releases listener capacity.
+    /// Verifies [`GW-ACC-4B`](../../../../docs/architecture/boundary.md#req-gw-acc-4b): stalled initial native upload times out at `io_timeout_seconds` and releases listener capacity.
     #[tokio::test]
     async fn gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit() {
         use bytes::Bytes;
