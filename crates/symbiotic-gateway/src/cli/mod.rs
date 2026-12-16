@@ -304,6 +304,34 @@ impl CliLease {
     }
 }
 
+/// Exhausted account attribution carried out of `CliPool::acquire` on pool-level quota refusals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotaRefusalScope {
+    /// Configured Core budget account scope (`<tenant>/<id>`).
+    pub account: String,
+    /// Configured default model of the exhausted account when unique across refused accounts.
+    pub default_model: Option<String>,
+}
+
+fn note_exhausted_scope(
+    dst: &mut Option<QuotaRefusalScope>,
+    scope: String,
+    default_model: &Option<String>,
+) {
+    match dst {
+        None => {
+            *dst = Some(QuotaRefusalScope {
+                account: scope,
+                default_model: default_model.clone(),
+            });
+        }
+        Some(existing) if existing.default_model.as_ref() != default_model.as_ref() => {
+            existing.default_model = None;
+        }
+        Some(_) => {}
+    }
+}
+
 impl CliPool {
     /// Register every CLI account with the gateway's shared `Runtime`.
     pub fn open(accounts: &[CliAccountConfig], runtime: &Runtime) -> Result<Self, GatewayError> {
@@ -334,7 +362,7 @@ impl CliPool {
         &self,
         req: &InvokeRequest,
         records: &Records,
-    ) -> Result<CliLease, (&'static str, String, Option<String>)> {
+    ) -> Result<CliLease, (&'static str, String, Option<QuotaRefusalScope>)> {
         let len = self.slots.len();
         if len == 0 {
             return Err((
@@ -353,7 +381,7 @@ impl CliPool {
         let mut saw_quota_open = false;
         let mut saw_non_quota_rejection = false;
         let mut saw_cooldown_persist_failed = false;
-        let mut exhausted_account: Option<String> = None;
+        let mut exhausted_account: Option<QuotaRefusalScope> = None;
         let mut candidates: Vec<(u8, usize, usize, bool)> = Vec::new();
         let mut claude_schema_cache: Option<Option<String>> = None;
 
@@ -389,9 +417,7 @@ impl CliPool {
                 if records.is_closed(&scope).unwrap_or(true) {
                     refreshed_in_rank = true;
                     if records.closed_native(&scope).await.unwrap_or(true) {
-                        if exhausted_account.is_none() {
-                            exhausted_account = Some(scope);
-                        }
+                        note_exhausted_scope(&mut exhausted_account, scope, &acc.default_model);
                         continue;
                     }
                 }
@@ -436,9 +462,7 @@ impl CliPool {
             if requires_quota_gate(&slot.config) && !refreshed_in_rank {
                 let scope = slot.config.record_account();
                 if records.closed_native(&scope).await.unwrap_or(true) {
-                    if exhausted_account.is_none() {
-                        exhausted_account = Some(scope);
-                    }
+                    note_exhausted_scope(&mut exhausted_account, scope, &slot.config.default_model);
                     drop(permit);
                     continue;
                 }
@@ -466,9 +490,11 @@ impl CliPool {
                 if requires_quota_gate(&slot.config) {
                     let scope = slot.config.record_account();
                     if records.is_closed(&scope).unwrap_or(true) {
-                        if exhausted_account.is_none() {
-                            exhausted_account = Some(scope);
-                        }
+                        note_exhausted_scope(
+                            &mut exhausted_account,
+                            scope,
+                            &slot.config.default_model,
+                        );
                         drop(_gate);
                         drop(permit);
                         continue;
@@ -1149,14 +1175,19 @@ async fn run_invocation_stream(
         Ok(lease) => lease,
         Err((code, msg, scope)) => {
             if code == "quota_exhausted" {
+                let (account, default_model) = match scope {
+                    Some(s) => (s.account, s.default_model),
+                    None => (format!("default/{}", invoke.family), None),
+                };
                 let record = RequestRecord {
                     request_id,
                     job_id,
-                    account: scope.unwrap_or_else(|| format!("default/{}", invoke.family)),
+                    account,
                     route: format!("cli:{}", invoke.family),
                     model: invoke
                         .model
                         .clone()
+                        .or(default_model)
                         .unwrap_or_else(|| invoke.family.clone()),
                     status: 402,
                     time: (state.records.clock)(),
@@ -1794,7 +1825,13 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(code, "quota_exhausted");
-        assert_eq!(exhausted_acct.as_deref(), Some("default/codex-1"));
+        assert_eq!(
+            exhausted_acct,
+            Some(QuotaRefusalScope {
+                account: "default/codex-1".into(),
+                default_model: None,
+            })
+        );
     }
 
     /// Verifies `GW-ACC-1` (docs/architecture/boundary.md): sibling healthy account selection when another account fails cooldown persistence.
@@ -3348,7 +3385,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
                 assert_eq!(err.0, "quota_exhausted");
                 assert!(
                     matches!(
-                        err.2.as_deref(),
+                        err.2.as_ref().map(|s| s.account.as_str()),
                         Some("default/codex-1" | "default/codex-2")
                     ),
                     "expected configured account attribution on quota refusal, got: {:?}",
