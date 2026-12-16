@@ -287,3 +287,103 @@ async fn harness_binary_sigint_kills_running_shell_process_group_before_exit() {
 
     server_task.abort();
 }
+
+#[cfg(unix)]
+#[test]
+fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non_utf8_text_flags() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let missing_sock = dir.path().join("does-not-exist.sock");
+    let null_schema = dir.path().join("null_schema.json");
+    std::fs::write(&null_schema, "null\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_symbiotic-harness");
+
+    let non_utf8_sock = OsStr::from_bytes(b"/nonexistent-\xfe.sock");
+    let non_utf8_ws = OsStr::from_bytes(b"/nonexistent-\xff-ws");
+    let out_paths = Command::new(bin)
+        .args([
+            OsStr::new("run"),
+            OsStr::new("--socket"),
+            non_utf8_sock,
+            OsStr::new("--workspace"),
+            non_utf8_ws,
+            OsStr::new("--family"),
+            OsStr::new("claude"),
+            OsStr::new("--prompt"),
+            OsStr::new("ok"),
+            OsStr::new("--json-schema"),
+            null_schema.as_os_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_paths.status.success());
+    let stderr_paths = String::from_utf8_lossy(&out_paths.stderr);
+    assert!(
+        !stderr_paths.contains("panicked"),
+        "non-UTF-8 path flags must not panic in CLI arg parser, got: {stderr_paths}"
+    );
+    assert!(
+        stderr_paths.contains("json_schema must not be null"),
+        "expected arg parser to preserve non-UTF-8 path flags and reach schema validation, got: {stderr_paths}"
+    );
+
+    let out_bad_family = Command::new(bin)
+        .args([
+            OsStr::new("run"),
+            OsStr::new("--socket"),
+            missing_sock.as_os_str(),
+            OsStr::new("--workspace"),
+            ws.as_os_str(),
+            OsStr::new("--family"),
+            OsStr::from_bytes(b"claude\xff"),
+            OsStr::new("--prompt"),
+            OsStr::new("ok"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_bad_family.status.success());
+    let stderr_family = String::from_utf8_lossy(&out_bad_family.stderr);
+    assert!(
+        !stderr_family.contains("panicked"),
+        "non-UTF-8 text flag must not panic in CLI arg parser, got: {stderr_family}"
+    );
+    assert!(
+        stderr_family.contains("invalid_input")
+            && stderr_family.contains("--family must be valid UTF-8"),
+        "expected invalid_input for non-UTF-8 --family value, got: {stderr_family}"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let real_non_utf8_ws = dir.path().join(OsStr::from_bytes(b"ws-\xff"));
+        std::fs::create_dir_all(&real_non_utf8_ws).unwrap();
+        let real_non_utf8_schema = real_non_utf8_ws.join(OsStr::from_bytes(b"schema-\xfe.json"));
+        std::fs::write(&real_non_utf8_schema, "null\n").unwrap();
+        let out_linux = Command::new(bin)
+            .args([
+                OsStr::new("run"),
+                OsStr::new("--socket"),
+                missing_sock.as_os_str(),
+                OsStr::new("--workspace"),
+                real_non_utf8_ws.as_os_str(),
+                OsStr::new("--family"),
+                OsStr::new("claude"),
+                OsStr::new("--prompt"),
+                OsStr::new("ok"),
+                OsStr::new("--json-schema"),
+                real_non_utf8_schema.as_os_str(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out_linux.status.success());
+        let stderr_linux = String::from_utf8_lossy(&out_linux.stderr);
+        assert!(!stderr_linux.contains("panicked"), "got: {stderr_linux}");
+        assert!(
+            stderr_linux.contains("json_schema must not be null"),
+            "expected Linux non-UTF-8 workspace/schema paths to reach schema validation, got: {stderr_linux}"
+        );
+    }
+}
