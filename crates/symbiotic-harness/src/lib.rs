@@ -930,10 +930,10 @@ impl std::io::Write for BoundedVecWriter {
     }
 }
 
-/// Serialize a `ClientFrame` once into an NDJSON line (with trailing `\n`), stopping before
+/// Serialize a frame once into an NDJSON line (with trailing `\n`), stopping before
 /// exceeding `MAX_NDJSON_FRAME_BYTES` (excluding `\n`) without allocating past the bound.
 #[doc(hidden)]
-pub fn encode_ndjson_line(frame: &ClientFrame) -> Result<Bytes> {
+pub fn encode_ndjson_line<T: serde::Serialize + ?Sized>(frame: &T) -> Result<Bytes> {
     let mut writer = BoundedVecWriter {
         buf: Vec::new(),
         limit: MAX_NDJSON_FRAME_BYTES,

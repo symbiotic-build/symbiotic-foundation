@@ -27,7 +27,7 @@ pub(crate) type UsageRead<'a> = Pin<
     Box<dyn Future<Output = std::result::Result<Vec<(Reading, u64)>, &'static str>> + Send + 'a>,
 >;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Reading {
     pub name: String,
     pub unit: String,
@@ -208,7 +208,7 @@ struct Budget {
     reading: Reading,
     updated: DateTime<Utc>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Observation {
     reading: Reading,
     time: DateTime<Utc>,
@@ -362,11 +362,11 @@ impl Records {
                     .is_some_and(|(used, limit)| used >= limit),
                 allowed: false,
             };
-            if sources
+            let accept = sources
                 .local
                 .as_ref()
-                .is_none_or(|old| observation.at() >= old.at())
-            {
+                .is_none_or(|old| observation.at() >= old.at());
+            if accept && sources.local.as_ref() != Some(&observation) {
                 sources.local = Some(observation);
                 updated = true;
             }
@@ -430,11 +430,11 @@ impl Records {
                 allowed: budget.over_limit_allowed,
             };
             // The reading time selects usage; updated breaks ties for answered decisions.
-            if sources
+            let accept = sources
                 .core
                 .as_ref()
-                .is_none_or(|old| (observation.at(), observation.time) >= (old.at(), old.time))
-            {
+                .is_none_or(|old| (observation.at(), observation.time) >= (old.at(), old.time));
+            if accept && sources.core.as_ref() != Some(&observation) {
                 sources.core = Some(observation);
                 self.save_gate(&budget.account, &gate);
             }
@@ -461,6 +461,15 @@ impl Records {
             .accounts
             .get(name)
             .ok_or(GatewayError::StateUnavailable)?;
+        if !refresh_open {
+            let mut gate = account
+                .gate
+                .lock()
+                .map_err(|_| GatewayError::StateUnavailable)?;
+            if gate.last_refresh.is_some() && !gate.closed(name, (self.clock)()) {
+                return Ok(false);
+            }
+        }
         let _refresh = account.refresh.lock().await;
         let refresh = {
             let mut gate = account
