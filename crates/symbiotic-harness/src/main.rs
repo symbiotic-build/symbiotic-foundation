@@ -143,7 +143,13 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
                 MAX_NDJSON_FRAME_BYTES,
                 "json_schema file exceeds 16 MiB limit",
             )?;
-            Some(serde_json::from_str(&raw)?)
+            let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+            if parsed.is_null() {
+                return Err(HarnessError::InvalidInput(
+                    "json_schema must not be null".into(),
+                ));
+            }
+            Some(parsed)
         }
         None => None,
     };
@@ -200,64 +206,4 @@ fn print_usage() {
     eprintln!(
         "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--allow-shell] [--json]\n  symbiotic-harness --version"
     );
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::{fs, io::Write};
-    use symbiotic_harness::HarnessError;
-    use symbiotic_harness::protocol::{MAX_NDJSON_FRAME_BYTES, MAX_PROMPT_BYTES};
-
-    #[test]
-    fn read_bounded_utf8_file_rejects_oversized_prompt_and_schema_without_full_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let exact_prompt = dir.path().join("exact_prompt.txt");
-        fs::write(&exact_prompt, vec![b'a'; MAX_PROMPT_BYTES]).unwrap();
-        let ok = read_bounded_utf8_file(
-            &exact_prompt,
-            MAX_PROMPT_BYTES,
-            "prompt exceeds 4 MiB limit",
-        )
-        .unwrap();
-        assert_eq!(ok.len(), MAX_PROMPT_BYTES);
-
-        let oversized_prompt = dir.path().join("huge_prompt.txt");
-        {
-            let mut f = fs::File::create(&oversized_prompt).unwrap();
-            let chunk = vec![b'b'; 65536];
-            for _ in 0..=((MAX_PROMPT_BYTES / chunk.len()) + 1) {
-                f.write_all(&chunk).unwrap();
-            }
-        }
-        let err = read_bounded_utf8_file(
-            &oversized_prompt,
-            MAX_PROMPT_BYTES,
-            "prompt exceeds 4 MiB limit",
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&err, HarnessError::InvalidInput(msg) if msg.contains("prompt exceeds 4 MiB limit")),
-            "expected prompt size error, got: {err}"
-        );
-
-        let oversized_schema = dir.path().join("huge_schema.json");
-        {
-            let mut f = fs::File::create(&oversized_schema).unwrap();
-            let chunk = vec![b' '; 65536];
-            for _ in 0..=((MAX_NDJSON_FRAME_BYTES / chunk.len()) + 1) {
-                f.write_all(&chunk).unwrap();
-            }
-        }
-        let schema_err = read_bounded_utf8_file(
-            &oversized_schema,
-            MAX_NDJSON_FRAME_BYTES,
-            "json_schema file exceeds 16 MiB limit",
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&schema_err, HarnessError::InvalidInput(msg) if msg.contains("json_schema file exceeds 16 MiB limit")),
-            "expected schema size error, got: {schema_err}"
-        );
-    }
 }

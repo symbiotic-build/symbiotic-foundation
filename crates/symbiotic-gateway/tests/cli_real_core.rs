@@ -35,6 +35,37 @@ async fn core_call(state: &Path, call: &str, args: Value) -> Value {
     reply["ok"].clone()
 }
 
+async fn spawn_real_core(core_state: &std::path::Path) -> tokio::task::JoinHandle<()> {
+    let core_dir_task = core_state.to_path_buf();
+    let core_task = tokio::spawn(async move {
+        let _ = symbiotic_core_service::server::serve(&core_dir_task).await;
+    });
+
+    // Wait for real Core readiness via bounded events.since.
+    let core_ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Ok(rep)) = tokio::time::timeout(
+            Duration::from_millis(500),
+            symbiotic_core_service::server::request(
+                core_state,
+                "events.since",
+                json!({"after": 0, "limit": 1}),
+            ),
+        )
+        .await
+            && rep.get("ok").is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < core_ready_deadline,
+            "real symbiotic-core did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    core_task
+}
+
 #[tokio::test]
 async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
     let dir = tempfile::tempdir().unwrap();
@@ -58,33 +89,7 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
         fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    let core_dir_task = core_state.clone();
-    let core_task = tokio::spawn(async move {
-        let _ = symbiotic_core_service::server::serve(&core_dir_task).await;
-    });
-
-    // Wait for real Core readiness via bounded events.since.
-    let core_ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(Ok(rep)) = tokio::time::timeout(
-            Duration::from_millis(500),
-            symbiotic_core_service::server::request(
-                &core_state,
-                "events.since",
-                json!({"after": 0, "limit": 1}),
-            ),
-        )
-        .await
-            && rep.get("ok").is_some()
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < core_ready_deadline,
-            "real symbiotic-core did not become ready"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let core_task = spawn_real_core(&core_state).await;
 
     let run_id = "real-core-cli-job-1";
     core_call(
@@ -442,6 +447,180 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
     .await;
     assert_eq!(report["passed"], json!(true), "reconcile failed: {report}");
     assert_eq!(report["requests"]["unknown_job"], json!([]));
+
+    core_task.abort();
+}
+
+#[tokio::test]
+async fn gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events() {
+    use std::collections::{BTreeSet, HashMap};
+
+    let dir = tempfile::tempdir().unwrap();
+    let gw_state = dir.path().join("gw-state");
+    let gw_run = dir.path().join("gw-run");
+    let gw_runtime = dir.path().join("gw-runtime");
+    let core_state = dir.path().join("core-state");
+    for d in [&gw_state, &gw_run, &gw_runtime, &core_state] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let core_task = spawn_real_core(&core_state).await;
+    let run_id = "recovery-dedup-job-1";
+    let now = chrono::Utc::now();
+    let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let reset_str =
+        (now + chrono::Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    core_call(
+        &core_state,
+        "job.create",
+        json!({
+            "id": run_id,
+            "kind": "harness_run",
+            "product": "cli",
+            "model_route": "cli:agy"
+        }),
+    )
+    .await;
+
+    // 1. Seed two delivered attempts in Core so events.since pagination is exercised across
+    // multiple batches, plus one duplicate in pending outbox.sqlite and one pending-only row.
+    for req_id in ["cli-delivered-1", "cli-delivered-2"] {
+        core_call(
+            &core_state,
+            "request.record",
+            json!({
+                "request_id": req_id,
+                "job_id": run_id,
+                "account": "default/agy-1",
+                "route": "cli:agy",
+                "model": "gemini-4",
+                "status": 200,
+                "time": now_str,
+                "usage": { "normalized": { "input_tokens": 5, "output_tokens": 2 }, "provider": {} },
+                "meter": {
+                    "readings": [{
+                        "name": "codex.secondary",
+                        "unit": "percent",
+                        "used": 5.0,
+                        "limit": 100.0,
+                        "window_minutes": 10080,
+                        "read_at": now_str,
+                        "resets_at": reset_str
+                    }],
+                    "provider": {}
+                }
+            }),
+        )
+        .await;
+    }
+
+    // Create outbox.sqlite schema via Gateway::open, then insert one in-flight overlap row
+    // (cli-delivered-2) and one not-yet-delivered row (cli-pending-3) for the same job_id.
+    let key_path = dir.path().join("key");
+    fs::write(&key_path, "dummy-secret").unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let gw_cfg: symbiotic_gateway::GatewayConfig = serde_json::from_value(json!({
+        "state_dir": gw_state,
+        "core_socket_path": core_state.join("core.sock"),
+        "max_secret_bytes": 65536,
+        "max_header_bytes": 65536,
+        "io_timeout_seconds": 5,
+        "passthrough": {
+            "socket_path": gw_run.join("passthrough.sock"),
+            "max_connections": 16,
+            "routes": []
+        },
+        "cli": {
+            "socket_path": gw_run.join("harness.sock"),
+            "group_readable": false,
+            "max_connections": 16,
+            "runtime_root": gw_runtime,
+            "accounts": [{
+                "tenant": "default",
+                "id": "agy-1",
+                "family": "agy",
+                "driver": "agy-print"
+            }]
+        }
+    }))
+    .unwrap();
+    let gw = symbiotic_gateway::Gateway::open(gw_cfg).unwrap();
+    drop(gw);
+
+    let outbox_conn =
+        rusqlite::Connection::open(dir.path().join("gw-state/outbox.sqlite")).unwrap();
+    for (req_id, status) in [("cli-delivered-2", 200u16), ("cli-pending-3", 504u16)] {
+        let rec = json!({
+            "request_id": req_id,
+            "job_id": run_id,
+            "account": "default/agy-1",
+            "route": "cli:agy",
+            "model": "gemini-4",
+            "status": status,
+            "time": now_str,
+            "usage": null,
+            "meter": { "readings": [], "provider": {} }
+        });
+        outbox_conn
+            .execute(
+                "INSERT INTO outbox(request_id, record) VALUES (?1, ?2)",
+                rusqlite::params![req_id, rec.to_string()],
+            )
+            .unwrap();
+    }
+
+    // 2. Follow the documented lookup order:
+    // Step A: collect pending rows from outbox.sqlite first.
+    let mut by_request_id: HashMap<String, Value> = HashMap::new();
+    let mut stmt = outbox_conn
+        .prepare("SELECT record FROM outbox WHERE json_extract(record, '$.job_id') = ?1")
+        .unwrap();
+    let pending_rows = stmt.query_map([run_id], |r| r.get::<_, String>(0)).unwrap();
+    for row in pending_rows {
+        let parsed: Value = serde_json::from_str(&row.unwrap()).unwrap();
+        let req_id = parsed["request_id"].as_str().unwrap().to_string();
+        by_request_id.insert(req_id, parsed);
+    }
+
+    // Step B: paginate Core events.since from after=0 with limit=1 through the empty page.
+    let mut after = 0i64;
+    let mut pages = 0usize;
+    loop {
+        let page = core_call(
+            &core_state,
+            "events.since",
+            json!({"after": after, "limit": 1}),
+        )
+        .await;
+        pages += 1;
+        let events = page["events"].as_array().unwrap();
+        if events.is_empty() {
+            break;
+        }
+        for ev in events {
+            if ev["kind"] == "model.request" && ev["payload"]["job_id"] == run_id {
+                let req_id = ev["payload"]["request_id"].as_str().unwrap().to_string();
+                by_request_id
+                    .entry(req_id)
+                    .or_insert_with(|| ev["payload"].clone());
+            }
+        }
+        after = page["last_seq"].as_i64().unwrap();
+    }
+    assert!(
+        pages >= 3,
+        "expected multiple events.since pages before empty terminator"
+    );
+
+    // Step C: deduplicate across pending + delivered stores yields the exact 3 unique attempts.
+    let keys: BTreeSet<String> = by_request_id.keys().cloned().collect();
+    let expected: BTreeSet<String> = ["cli-delivered-1", "cli-delivered-2", "cli-pending-3"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(keys, expected);
 
     core_task.abort();
 }

@@ -27,6 +27,36 @@ use zeroize::Zeroizing;
 /// Safe process argv element limit (64 KiB) to stay well below Linux `MAX_ARG_STRLEN` (128 KiB).
 pub(crate) const MAX_ARGV_ELEMENT_BYTES: usize = 64 * 1024;
 
+/// Serialize `value` compactly once while aborting early if its UTF-8 length exceeds `max_bytes`.
+pub(crate) fn encode_bounded_json_string(value: &Value, max_bytes: usize) -> Option<String> {
+    struct BoundedWriter {
+        buf: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for BoundedWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let next = self.buf.len().saturating_add(data.len());
+            if next > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "json_exceeds_argv_limit",
+                ));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedWriter {
+        buf: Vec::new(),
+        limit: max_bytes,
+    };
+    serde_json::to_writer(&mut writer, value).ok()?;
+    String::from_utf8(writer.buf).ok()
+}
+
 /// Driver selection for a CLI account route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DriverKind {
@@ -64,6 +94,7 @@ pub struct DriverContext {
     pub egress_proxy: Option<String>,
     pub mcp_endpoint: Option<McpEndpoint>,
     pub default_model: Option<String>,
+    pub claude_json_schema: Option<String>,
 }
 
 impl fmt::Debug for DriverContext {

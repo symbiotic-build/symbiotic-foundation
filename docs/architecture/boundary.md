@@ -265,6 +265,26 @@ commit records are not alternative canonical accounting stores.
   recovery is tracked in
   [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
 
+  **Gateway accounting requirements and verification basis (reciprocal links):**
+  - `GW-ACC-1` (**Active** · *Code & socket test*): Every completed native
+    CLI/MCP invocation commits its post-attempt `RequestRecord` to `outbox.sqlite`
+    (`insert_durable`) before returning `ServerFrame::Completed`, returning
+    `receipt_persist_failed` with the generated `request_id` if persistence fails —
+    verified by
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3284-L3356)
+    and
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2153-L2413).
+  - `GW-ACC-2` (**Active** · *Fixture integration against `symbiotic-core-service`*):
+    Codex native accounts check Core weekly quota-window gating, enforce
+    `402 quota_exhausted` refusals until `allow_over_limit` is answered in Core,
+    deliver usage-bearing receipts, and pass daily `reconcile` — verified by
+    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L70-L452).
+  - `GW-ACC-3` (**Active** · *Integration recovery test*): Manual `job_id` receipt
+    lookup collects pending rows from `outbox.sqlite` first, paginates Core
+    `events.since` from `"after": 0` through `"events": []`, and deduplicates by
+    `request_id` across both stores — verified by
+    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L455-L626).
+
 On the covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
 before accepting an attempt, Foundation durably reserves its enforceable charge
 bound. It records the attempt identity so replay or a lost reply cannot allocate

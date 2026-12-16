@@ -127,3 +127,45 @@ fn search_files_oversized_reply_stays_within_allocation_bound() {
         "search_files retained/allocated too many bytes instead of stopping early: total_alloc={total_alloc}"
     );
 }
+
+#[test]
+fn list_dir_oversized_directory_stops_within_allocation_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = "\x01".repeat(200);
+    // 14,500 files with 6x-escaped control-byte names exceed MAX_SEARCH_ENCODED_BYTES (~17.5 MiB escaped).
+    for i in 0..14_500 {
+        std::fs::write(dir.path().join(format!("{prefix}{i:05}")), b"").unwrap();
+    }
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 93,
+        "method": "tools/call",
+        "params": { "name": "list_dir", "arguments": {} }
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let ((status, body), total_alloc, max_single) =
+        allocations::allocated_with_max(|| rt.block_on(srv.handle_rpc(&req)));
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 93,
+            "error": { "code": -32000, "message": "tool_response_too_large" }
+        })
+    );
+    assert!(
+        max_single <= MAX_NDJSON_FRAME_BYTES,
+        "list_dir single allocation exceeded frame limit: {max_single} > {MAX_NDJSON_FRAME_BYTES}"
+    );
+    assert!(
+        total_alloc < 80_000_000,
+        "list_dir allocated too many bytes instead of stopping early: total_alloc={total_alloc}"
+    );
+}

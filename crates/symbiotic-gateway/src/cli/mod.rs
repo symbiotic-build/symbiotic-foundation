@@ -225,6 +225,7 @@ pub(crate) struct CliLease {
     pub account: CliAccountConfig,
     admission: AccountAdmission,
     permit: Option<OwnedSemaphorePermit>,
+    pub claude_json_schema: Option<String>,
 }
 
 impl CliLease {
@@ -305,6 +306,7 @@ impl CliPool {
         let mut saw_non_quota_rejection = false;
         let mut exhausted_account: Option<String> = None;
         let mut candidates: Vec<(u8, usize, usize, bool)> = Vec::new();
+        let mut claude_schema_cache: Option<Option<String>> = None;
 
         for offset in 0..len {
             let idx = (start + offset) % len;
@@ -322,7 +324,7 @@ impl CliPool {
                 continue;
             }
             saw_schema_compat = true;
-            if !driver_argv_within_bounds(acc.driver, req) {
+            if !argv_within_bounds(acc.driver, req, &mut claude_schema_cache) {
                 continue;
             }
             saw_argv_ok = true;
@@ -410,10 +412,16 @@ impl CliPool {
                 continue;
             }
             self.cursor.store((idx + 1) % len, Ordering::Relaxed);
+            let claude_json_schema = if slot.config.driver == DriverKind::Claude {
+                claude_schema_cache.flatten()
+            } else {
+                None
+            };
             return Ok(CliLease {
                 account: slot.config.clone(),
                 admission: slot.admission.clone(),
                 permit: Some(permit),
+                claude_json_schema,
             });
         }
 
@@ -483,13 +491,21 @@ fn driver_supports_json_schema(driver: DriverKind) -> bool {
     )
 }
 
-fn driver_argv_within_bounds(driver: DriverKind, req: &InvokeRequest) -> bool {
+fn argv_within_bounds(
+    driver: DriverKind,
+    req: &InvokeRequest,
+    claude_schema_cache: &mut Option<Option<String>>,
+) -> bool {
     match driver {
         DriverKind::AgyPrint => drivers::agy_print::prompt_bytes_for(req) <= MAX_ARGV_ELEMENT_BYTES,
-        DriverKind::Claude => req
-            .json_schema
-            .as_ref()
-            .is_none_or(|s| s.to_string().len() <= MAX_ARGV_ELEMENT_BYTES),
+        DriverKind::Claude => match &req.json_schema {
+            None => true,
+            Some(schema) => claude_schema_cache
+                .get_or_insert_with(|| {
+                    drivers::encode_bounded_json_string(schema, MAX_ARGV_ELEMENT_BYTES)
+                })
+                .is_some(),
+        },
         DriverKind::AgyAcp | DriverKind::Codex => true,
     }
 }
@@ -990,6 +1006,7 @@ async fn run_invocation_stream(
             .or_else(|| state.config.egress_proxy.clone()),
         mcp_endpoint,
         default_model: lease.account.default_model.clone(),
+        claude_json_schema: lease.claude_json_schema.clone(),
     };
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1187,7 +1204,7 @@ async fn run_invocation_stream(
                 502
             };
             let record = RequestRecord {
-                request_id,
+                request_id: request_id.clone(),
                 job_id,
                 account: record_account,
                 route: format!("cli:{}", invoke.family),
@@ -1198,8 +1215,23 @@ async fn run_invocation_stream(
                 usage: Some(Usage::from_cli(&outcome.cli_usage)),
                 meter: Meter::default(),
             };
-            if let Ok(body) = serde_json::to_string(&record) {
-                state.records.outbox.insert(record.request_id, body);
+            let persisted = match serde_json::to_string(&record) {
+                Ok(body) => state
+                    .records
+                    .outbox
+                    .insert_durable(request_id.clone(), body)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            if !persisted {
+                lease.finish(false, None, now).await;
+                return Err((
+                    "receipt_persist_failed".to_string(),
+                    format!(
+                        "provider completed request_id={request_id} but durable outbox persistence failed; outcome uncertain — inspect workspace and provider logs before retrying"
+                    ),
+                ));
             }
             lease.finish(succeeded, None, now).await;
             let _ = tx
@@ -1219,7 +1251,7 @@ async fn run_invocation_stream(
                 .take();
             let partial_usage = captured.map(|cu| Usage::from_cli(&cu));
             let record = RequestRecord {
-                request_id,
+                request_id: request_id.clone(),
                 job_id,
                 account: record_account,
                 route: format!("cli:{}", invoke.family),
@@ -1231,7 +1263,7 @@ async fn run_invocation_stream(
                 meter: Meter::default(),
             };
             if let Ok(body) = serde_json::to_string(&record) {
-                state.records.outbox.insert(record.request_id, body);
+                state.records.outbox.insert(request_id, body);
             }
             lease.finish(false, None, now).await;
             Err((failure.code.to_string(), failure.message))
@@ -3246,5 +3278,125 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
 
         run_task.abort();
         core_task.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let fake_claude = dir.path().join("fake-claude-ok.sh");
+        fs::write(
+            &fake_claude,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":5,\"num_turns\":1,\"result\":\"ok\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_sock = dir.path().join("harness.sock");
+        let mut acc = test_account("c1", DriverKind::Claude);
+        acc.family = "claude".into();
+        acc.binary = Some(fake_claude);
+        let cli_cfg = CliConfig {
+            socket_path: cli_sock.clone(),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![acc],
+        };
+        let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
+        let gateway = Gateway::open(gw_cfg).unwrap();
+        let outbox_conn =
+            rusqlite::Connection::open(gateway.config().state_dir.join("outbox.sqlite")).unwrap();
+        outbox_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_outbox_insert BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;",
+            )
+            .unwrap();
+        drop(outbox_conn);
+
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(serve_until(
+            gateway,
+            listener,
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+            false,
+        ));
+
+        let err = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-outbox-fail"),
+            InvokeRequest {
+                family: "claude".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "hello".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .expect_err("failed outbox insert must not report completion success");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("receipt_persist_failed") && msg.contains("request_id=cli-"),
+            "expected receipt_persist_failed with request_id, got: {msg}"
+        );
+
+        let _ = stop_tx.send(());
+        srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_pool_preencodes_claude_schema_once_within_argv_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = Runtime::open(RuntimeConfig {
+            state_dir: Some(state_dir),
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+
+        let mut c1 = test_account("c1", DriverKind::Claude);
+        c1.family = "claude".into();
+        let mut c2 = test_account("c2", DriverKind::Claude);
+        c2.family = "claude".into();
+        let cli_cfg = CliConfig {
+            socket_path: dir.path().join("cli.sock"),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![c1.clone(), c2.clone()],
+        };
+        let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
+        let records = Records::open(&gw_cfg, Arc::new(chrono::Utc::now)).unwrap();
+        let pool = CliPool::open(&[c1, c2], &runtime).unwrap();
+
+        let mut ok_req = test_invoke("claude", Mode::Stateless);
+        ok_req.json_schema =
+            Some(serde_json::json!({"type":"object","properties":{"ok":{"type":"boolean"}}}));
+        let lease = pool.acquire(&ok_req, &records).await.unwrap();
+        assert_eq!(
+            lease.claude_json_schema.as_deref(),
+            Some("{\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"type\":\"object\"}")
+        );
+        drop(lease);
+
+        let mut big_req = test_invoke("claude", Mode::Stateless);
+        big_req.json_schema =
+            Some(serde_json::json!({"type":"string","description":"x".repeat(70_000)}));
+        let (code, _, _) = pool.acquire(&big_req, &records).await.err().unwrap();
+        assert_eq!(code, "invalid_input");
     }
 }

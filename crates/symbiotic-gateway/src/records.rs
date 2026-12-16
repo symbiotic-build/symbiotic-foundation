@@ -167,7 +167,11 @@ impl Usage {
         }
         Self {
             normalized,
-            provider: cli.raw_provider.clone(),
+            provider: if cli.raw_provider.is_object() {
+                cli.raw_provider.clone()
+            } else {
+                json!({})
+            },
         }
     }
 }
@@ -268,6 +272,7 @@ impl Sources {
 #[derive(Default)]
 struct AccountGate {
     readings: HashMap<String, Sources>,
+    initial_refresh_done: bool,
     last_refresh: Option<Instant>,
     last_usage_read: Option<Instant>,
 }
@@ -310,6 +315,7 @@ impl Records {
                         .transpose()
                         .map_err(|_| GatewayError::StateUnavailable)?
                         .unwrap_or_default(),
+                    initial_refresh_done: false,
                     last_refresh: None,
                     last_usage_read: None,
                 }),
@@ -469,7 +475,7 @@ impl Records {
                 .gate
                 .lock()
                 .map_err(|_| GatewayError::StateUnavailable)?;
-            if gate.last_refresh.is_some() && !gate.closed(name, (self.clock)()) {
+            if gate.initial_refresh_done && !gate.closed(name, (self.clock)()) {
                 return Ok(false);
             }
         }
@@ -484,7 +490,7 @@ impl Records {
                 gate.last_refresh
                     .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
             } else {
-                refresh_open || gate.last_refresh.is_none()
+                refresh_open || !gate.initial_refresh_done
             };
             if should_refresh {
                 gate.last_refresh = Some(Instant::now());
@@ -504,6 +510,9 @@ impl Records {
                     account = name,
                     "quota refresh failed"
                 ),
+            }
+            if let Ok(mut gate) = account.gate.lock() {
+                gate.initial_refresh_done = true;
             }
         }
         if let Some(reader) = usage_reader {
