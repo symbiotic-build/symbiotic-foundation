@@ -19,7 +19,7 @@ fn gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_arg
     let override_agy = dir.path().join("custom-agy.sh");
     fs::write(
         &override_agy,
-        "#!/bin/sh\nif [ \"$#\" -eq 2 ] && [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"source\":\"override-flag\",\"buckets\":[{\"id\":\"b1\"}]}\\n'\n  exit 0\nfi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$#\" -eq 2 ] && [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n  printf '{\"source\":\"override-flag\",\"buckets\":[{\"id\":\"b1\",\"remaining\":80},{\"id\":\"b2\",\"remaining\":25}]}\\n'\n  exit 0\nfi\nexit 1\n",
     )
     .unwrap();
     fs::set_permissions(&override_agy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -62,7 +62,13 @@ fn gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_arg
     let override_json: serde_json::Value = serde_json::from_slice(&override_out.stdout).unwrap();
     assert_eq!(
         override_json,
-        serde_json::json!({"source": "override-flag", "buckets": [{"id": "b1"}]})
+        serde_json::json!({
+            "source": "override-flag",
+            "buckets": [
+                {"id": "b1", "remaining": 80},
+                {"id": "b2", "remaining": 25}
+            ]
+        })
     );
 
     let bad_out = Command::new(exe)

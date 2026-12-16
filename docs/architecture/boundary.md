@@ -201,7 +201,28 @@ settlement and recovery. Memory stores Foundation receipt references with its
 derivation effects and provenance. Trace sinks, usage telemetry and Memory's
 commit records are not alternative canonical accounting stores.
 
-Before accepting an attempt, Foundation durably reserves its enforceable charge
+**Transport scope — two spend planes:**
+
+- **Pre-dispatch reservation and authenticated recovery plane:** Queued Foundation
+  runtime execution (`symbiotic-ai-runtime`) and direct credential-process dispatch
+  (`symbiotic-credential-process`) follow the pre-dispatch reservation and
+  authenticated same-attempt recovery rules below.
+- **Direct gateway accounting plane (manual reconciliation on uncertain outcomes):**
+  Direct gateway transports — legacy HTTP passthrough (tracked in
+  [`#187`](https://github.com/symbiotic-build/symbiotic-foundation/issues/187)) and
+  native CLI/MCP sessions (`symbiotic-gateway` `cli`, PR `#232`) — operate outside the
+  queued reservation engine: they enforce `AccountAdmission` capacity and cooldowns,
+  Core quota-window gating (Codex), and durable post-attempt `outbox.sqlite` ->
+  `symbiotic-core-service` (`RequestRecord`) accounting, with no automatic
+  same-attempt replay after uncertain timeouts, disconnects, or interruptions.
+  Operators reconcile uncertain gateway outcomes manually per
+  [gateway recovery actions](../../crates/symbiotic-gateway/README.md#naming-conventions-failure-modes-and-acceptance-evidence);
+  a durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss
+  recovery is tracked in
+  [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
+
+On the covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
+before accepting an attempt, Foundation durably reserves its enforceable charge
 bound. It records the attempt identity so replay or a lost reply cannot allocate
 a second dispatch or account for the same attempt twice. A known pre-transport
 zero-charge failure can release the reservation; success settles measured usage.
@@ -221,13 +242,11 @@ Dispatch requires an explicit runtime `state_dir`; `Runtime::in_memory()` and
 `state_dir: None` refuse with the typed `SpendLedgerUnavailable` error. Foundation
 does not invent a default persistence path.
 
-All queued Foundation runtime execution (`symbiotic-ai-runtime`) and
-direct credential-process dispatch (`symbiotic-credential-process`) follow this
-pre-dispatch reservation and authenticated recovery rule, including runtime calls
-outside the credential process. Automatic retry requires evidence that
-the failed attempt was pre-transport or otherwise known zero-charge. An attempt whose transport
-may have started is never blindly resent: an uncertain timeout or other unknown outcome enters
-Foundation's same-attempt recovery and reconciliation path. An error class or unused attempt
+On those covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
+automatic retry requires evidence that the failed attempt was pre-transport or
+otherwise known zero-charge. An attempt whose transport may have started is never
+blindly resent: an uncertain timeout or other unknown outcome enters Foundation's
+same-attempt recovery and reconciliation path. An error class or unused attempt
 allowance alone does not establish that retry is safe.
 The current retry-class inventory is in [AI runtime](ai-runtime.md#policy-knobs).
 The shared queued chat, embedding, rerank and classification paths retain unknown
@@ -245,17 +264,6 @@ attempt is accepted, then times out after transport starts. Foundation retains i
 reservation as unknown and returns recovery status; Memory stores the receipt
 reference without committing an absent result. The unused second request does
 not justify automatically retrying an uncertain first attempt.
-
-Direct gateway transports — legacy HTTP passthrough (tracked in
-[`#187`](https://github.com/symbiotic-build/symbiotic-foundation/issues/187)) and native
-CLI/MCP sessions (`symbiotic-gateway` `cli`, approved per operator decision on 2026-12-16 in
-PR `#232`) — operate as a separate direct-session plane outside the queued reservation engine:
-they enforce `AccountAdmission` capacity and cooldowns, Core quota-window gating (Codex), and
-durable post-attempt `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord`) accounting,
-with no automatic same-attempt replay after uncertain timeouts, disconnects, or interruptions.
-Adding a durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss recovery in
-`symbiotic-gateway` is tracked in
-[`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
 
 Enforceable provider-request and attempt bounds are advertised separately from
 measured or estimated money. Token counts, catalogue tariffs and provider-reported
