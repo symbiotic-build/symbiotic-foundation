@@ -99,8 +99,9 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
     )
     .await;
 
-    // Seed real Core with an exhausted weekly budget for non-default tenant research/codex-1
-    // from a shared-account HTTP passthrough meter producer.
+    // Seed real Core with an open weekly budget for non-default tenant research/codex-1,
+    // verify the gateway caches an open state cleanly, then ingest exhaustion from a
+    // separate meter producer so native dispatch blocks immediately.
     let now = chrono::Utc::now();
     let reset = now + chrono::Duration::hours(2);
     let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -109,7 +110,7 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
         &core_state,
         "request.record",
         json!({
-            "request_id": "seed-meter-1",
+            "request_id": "seed-meter-open-1",
             "job_id": run_id,
             "account": "research/codex-1",
             "route": "passthrough:codex",
@@ -117,14 +118,14 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
             "status": 200,
             "time": now_str,
             "usage": {
-                "normalized": { "input_tokens": 10, "output_tokens": 3 },
+                "normalized": { "input_tokens": 5, "output_tokens": 2 },
                 "provider": {}
             },
             "meter": {
                 "readings": [{
                     "name": "codex.secondary",
                     "unit": "percent",
-                    "used": 100.0,
+                    "used": 10.0,
                     "limit": 100.0,
                     "window_minutes": 10080,
                     "read_at": now_str,
@@ -198,7 +199,89 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // 1. Dispatched invocation must be refused with quota_exhausted.
+    // 1. Open budget allows first invocation (caches open state in gateway).
+    let open_res = HarnessClient::invoke(
+        &cli_sock,
+        &ws,
+        Some(run_id),
+        InvokeRequest {
+            family: "codex".into(),
+            model: None,
+            mode: Mode::Stateless,
+            prompt: "open-check".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: Some(10),
+            mcp_tools: vec![],
+        },
+    )
+    .await
+    .expect("open research/codex-1 must run");
+    assert_eq!(open_res.status, "success");
+
+    // Ensure request #1's open receipt reaches Core before seeding later exhaustion.
+    let open_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let evs = core_call(
+            &core_state,
+            "events.since",
+            json!({"after": 0, "limit": 100}),
+        )
+        .await;
+        let settled = evs["events"].as_array().unwrap().iter().any(|e| {
+            e["kind"] == "model.request"
+                && e["payload"]["account"] == "research/codex-1"
+                && e["payload"]["job_id"] == run_id
+                && e["payload"]["route"] == "cli:codex"
+                && e["payload"]["status"] == 200
+                && e["payload"]["usage"]["normalized"]["input_tokens"] == 7
+        });
+        if settled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < open_deadline,
+            "timed out waiting for initial open 200 record delivery to real Core"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A separate meter producer later records exhaustion into real Core; native dispatch
+    // refreshes from Core even though it had cached an open budget.
+    let exhausted_time = (chrono::Utc::now() + chrono::Duration::seconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    core_call(
+        &core_state,
+        "request.record",
+        json!({
+            "request_id": "seed-meter-exhausted-2",
+            "job_id": run_id,
+            "account": "research/codex-1",
+            "route": "passthrough:codex",
+            "model": "gpt-5.4",
+            "status": 200,
+            "time": exhausted_time,
+            "usage": {
+                "normalized": { "input_tokens": 10, "output_tokens": 3 },
+                "provider": {}
+            },
+            "meter": {
+                "readings": [{
+                    "name": "codex.secondary",
+                    "unit": "percent",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "window_minutes": 10080,
+                    "read_at": exhausted_time,
+                    "resets_at": reset_str
+                }],
+                "provider": {}
+            }
+        }),
+    )
+    .await;
+
+    // 2. Next invocation must observe the external Core exhaustion and refuse with quota_exhausted.
     let err = HarnessClient::invoke(
         &cli_sock,
         &ws,
@@ -282,25 +365,38 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
     .await;
     assert_eq!(b_after["budgets"][0]["over_limit_allowed"], json!(true));
 
-    // 3. Wait past gateway's 10 s closed-gate refresh interval, then run succeeds and reconciles cleanly.
-    tokio::time::sleep(Duration::from_millis(10_200)).await;
-    let res = HarnessClient::invoke(
-        &cli_sock,
-        &ws,
-        Some(run_id),
-        InvokeRequest {
-            family: "codex".into(),
-            model: None,
-            mode: Mode::Stateless,
-            prompt: "hello".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: Some(10),
-            mcp_tools: vec![],
-        },
-    )
-    .await
-    .expect("invocation should succeed after real Core over_limit allowance");
+    // 4. Wait for gateway admission to observe the Core allowance via bounded polling
+    // (Records delivery or closed-gate refresh updates the cached budget without a fixed 10s sleep).
+    let allow_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let res = loop {
+        match HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some(run_id),
+            InvokeRequest {
+                family: "codex".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "hello".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        {
+            Ok(res) => break res,
+            Err(err) if err.to_string().contains("quota_exhausted:") => {
+                assert!(
+                    tokio::time::Instant::now() < allow_deadline,
+                    "timed out waiting for gateway to admit request after Core allow_over_limit"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(err) => panic!("unexpected error waiting for post-allowance admission: {err}"),
+        }
+    };
     assert_eq!(res.status, "success");
     assert_eq!(res.response, "real-core-ok");
 
@@ -312,14 +408,20 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
             json!({"after": 0, "limit": 100}),
         )
         .await;
-        let found_200 = evs["events"].as_array().unwrap().iter().any(|e| {
-            e["kind"] == "model.request"
-                && e["payload"]["account"] == "research/codex-1"
-                && e["payload"]["job_id"] == run_id
-                && e["payload"]["status"] == 200
-                && e["payload"]["usage"]["normalized"]["input_tokens"] == 7
-        });
-        if found_200 {
+        let count_200 = evs["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["kind"] == "model.request"
+                    && e["payload"]["account"] == "research/codex-1"
+                    && e["payload"]["job_id"] == run_id
+                    && e["payload"]["route"] == "cli:codex"
+                    && e["payload"]["status"] == 200
+                    && e["payload"]["usage"]["normalized"]["input_tokens"] == 7
+            })
+            .count();
+        if count_200 >= 2 {
             break;
         }
         assert!(

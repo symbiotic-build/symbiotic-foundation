@@ -268,7 +268,6 @@ impl Sources {
 #[derive(Default)]
 struct AccountGate {
     readings: HashMap<String, Sources>,
-    initial_synced: bool,
     last_refresh: Option<Instant>,
     last_usage_read: Option<Instant>,
 }
@@ -311,7 +310,6 @@ impl Records {
                         .transpose()
                         .map_err(|_| GatewayError::StateUnavailable)?
                         .unwrap_or_default(),
-                    initial_synced: false,
                     last_refresh: None,
                     last_usage_read: None,
                 }),
@@ -445,20 +443,20 @@ impl Records {
         Ok(())
     }
 
-    /// Synchronously inspect whether the account's cached/Core quota gate is closed right now.
-    pub fn is_closed_now(&self, name: &str) -> Result<bool> {
-        let account = self
-            .accounts
-            .get(name)
-            .ok_or(GatewayError::StateUnavailable)?;
-        let mut gate = account
-            .gate
-            .lock()
-            .map_err(|_| GatewayError::StateUnavailable)?;
-        Ok(gate.closed(name, (self.clock)()))
+    pub async fn closed(&self, name: &str, usage_reader: Option<UsageRead<'_>>) -> Result<bool> {
+        self.closed_with_policy(name, usage_reader, false).await
     }
 
-    pub async fn closed(&self, name: &str, usage_reader: Option<UsageRead<'_>>) -> Result<bool> {
+    pub(crate) async fn closed_native(&self, name: &str) -> Result<bool> {
+        self.closed_with_policy(name, None, true).await
+    }
+
+    async fn closed_with_policy(
+        &self,
+        name: &str,
+        usage_reader: Option<UsageRead<'_>>,
+        refresh_open: bool,
+    ) -> Result<bool> {
         let account = self
             .accounts
             .get(name)
@@ -470,12 +468,16 @@ impl Records {
                 .lock()
                 .map_err(|_| GatewayError::StateUnavailable)?;
             let closed = gate.closed(name, (self.clock)());
-            if closed {
+            let should_refresh = if closed {
                 gate.last_refresh
                     .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
             } else {
-                !gate.initial_synced
+                refresh_open || gate.last_refresh.is_none()
+            };
+            if should_refresh {
+                gate.last_refresh = Some(Instant::now());
             }
+            should_refresh
         };
         if refresh {
             let result = async {
@@ -484,28 +486,12 @@ impl Records {
                 self.budgets(&reply["ok"]["budgets"])
             };
             match tokio::time::timeout(Duration::from_secs(2), result).await {
-                Ok(Ok(())) => {
-                    let mut gate = account
-                        .gate
-                        .lock()
-                        .map_err(|_| GatewayError::StateUnavailable)?;
-                    gate.initial_synced = true;
-                    gate.last_refresh = Some(Instant::now());
-                }
-                _ => {
-                    let mut gate = account
-                        .gate
-                        .lock()
-                        .map_err(|_| GatewayError::StateUnavailable)?;
-                    if gate.initial_synced || gate.closed(name, (self.clock)()) {
-                        gate.last_refresh = Some(Instant::now());
-                    }
-                    tracing::warn!(
-                        code = "budget_refresh_failed",
-                        account = name,
-                        "quota refresh failed"
-                    );
-                }
+                Ok(Ok(())) => {}
+                _ => tracing::warn!(
+                    code = "budget_refresh_failed",
+                    account = name,
+                    "quota refresh failed"
+                ),
             }
         }
         if let Some(reader) = usage_reader {

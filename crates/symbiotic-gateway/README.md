@@ -18,7 +18,7 @@ The JSON configuration refuses unknown fields and has no `version` field:
 - `state_dir`: owner-only runtime directory containing the account database and `outbox.sqlite`.
 - `core_socket_path`: required absolute Unix socket path for the core service.
 - `max_secret_bytes`: maximum credential bytes; at least 32.
-- `max_header_bytes`: maximum HTTP request header bytes; at least 4 124, preserving the previous top-level minimum.
+- `max_header_bytes`: maximum HTTP/1.1 request header bytes on the `passthrough` listener; at least 4 124, preserving the previous top-level minimum. (The `cli` HTTP/2 `h2c` listener uses pinned `hyper 1.10.1`'s default `max_header_list_size` of **16 KiB** (`16 384` bytes).)
 - `io_timeout_seconds`: positive caller socket I/O and core record-delivery timeout.
 - `passthrough`: required server configuration with `socket_path`, optional `health_path`,
   positive `max_connections`, `routes`, optional `retry_policies` and optional `forwarder`.
@@ -317,10 +317,13 @@ HTTP passthrough:
     returns `[]` and Codex accounts run without automatic weekly exhaustion
     gating; verify whether a meter producer is populating Core via
     `symbiotic-core --state /var/lib/symbiotic-core budget.get '{"account":"<tenant>/<id>"}'`.
-  - When metered, Codex accounts enforce `Records::closed`, preserving failed
-    initial Core lookups as unsynced on open gates, rechecking current quota and
-    cooldown (ordered through `AccountAdmission::send_gate`) at native dispatch,
-    and throttling failed closed-gate lookups to at most once every 10 s.
+  - When metered, Codex native accounts refresh open budgets from Core on dispatch
+    (`Records::closed_native`, capturing exhaustion recorded by a separate meter
+    producer while preserving cached open state if Core is offline), whereas open
+    `passthrough` HTTP routes retain startup-only Core lookups (`Records::closed`);
+    closed gates on both transports throttle failed refreshes to at most once every 10 s.
+    At native dispatch, `cli` also rechecks current quota and cooldown (ordered through
+    `AccountAdmission::send_gate`) before launching the CLI child.
   Completed, cancelled, failed, and timed-out runs record field-preserving provider
   usage (`provider`) plus normalized Core counters (`normalized`, with Anthropic
   and Antigravity additive totals) under restart-unique UUID `request_id`s in
@@ -388,12 +391,16 @@ set -eu
 install -m 0600 -o symbiotic -g symbiotic gateway.json /etc/symbiotic/gateway.json
 ```
 
-4. **Verify `python3` is installed (as `symbiotic`):** confirm `python3` is available on `PATH` for bounded Core readiness waiting, `harness.sock` probing, and UUID generation (expected result: command exits `0`).
+4. **Verify `python3` and `sqlite3` are installed (as `symbiotic`):** confirm both tools exist on `PATH` for bounded Core readiness waiting, `harness.sock` probing, UUID generation, and pending `outbox.sqlite` receipt lookup (expected result: command exits `0`).
 
 ```sh
 set -eu
 command -v python3 >/dev/null 2>&1 || {
   echo "error: python3 is required for bounded readiness probes and UUID generation" >&2
+  exit 1
+}
+command -v sqlite3 >/dev/null 2>&1 || {
+  echo "error: sqlite3 is required for pending outbox.sqlite receipt reconciliation" >&2
   exit 1
 }
 ```
@@ -501,7 +508,7 @@ RUN_ID=$(python3 -c 'import uuid; print(f"demo-{uuid.uuid4()}")')
 printf 'RUN_ID=%s\n' "$RUN_ID"
 ```
 
-13. **Register `"$RUN_ID"` as a Core job before dispatch when Core daily reconciliation runs (as `symbiotic`):** register the generated `RUN_ID` with [`job.create`](../symbiotic-core-service/README.md#jobcreate) under a product other than `"warden"` so Core's daily `reconcile` check recognizes `RequestRecord.job_id` as a known job (expected result: prints `{duplicate, seq, job}` with exit `0`).
+13. **Register `"$RUN_ID"` as a Core job before dispatch when Core daily reconciliation runs (as `symbiotic`):** register the generated `RUN_ID` with [`job.create`](../symbiotic-core-service/README.md#jobcreate) under a product other than `"warden"` so Core's daily `reconcile` check recognizes `RequestRecord.job_id` as a known job (expected result: prints `{duplicate, seq, job}` with `job.state == "ready"` and exit `0`; `job.create` registers the job in `ready` solely for receipt attribution, so this walkthrough leaves it in `ready` unless your caller tracks lifecycle states explicitly via [`job.transition`](../symbiotic-core-service/README.md#jobtransition) — transitioning to `running` before dispatch and `done`/`failed`/`cancelled` on confirmed completion).
 
 ```sh
 set -eu
@@ -544,6 +551,7 @@ Passing `--run-id "$RUN_ID"` sets `x-symbiotic-run`, which `symbiotic-gateway` p
      3. Deduplicate matches across pending `outbox.sqlite` and Core `events.since` by `request_id` so each attempt is counted once.
    - **Looking up by exact `request_id` (single attempt):** inspect pending `outbox.sqlite` (`WHERE request_id = '...'`) first and stop if found; otherwise paginate Core `events.since` from `"after": 0` stopping at the matching `payload.request_id` or `"events": []`.
    - **No matches in either store:** if **neither** pending `outbox.sqlite` nor Core contains a record (for example after [`outbox_write_failed`](src/outbox.rs#L71) or host termination before persistence), treat the invocation outcome as **uncertain** and inspect workspace and provider state before repeating paid work.
+   - **Missing usage after timeout or interruption (`requests.without_usage`):** if an invocation timed out or was interrupted before decoded usage arrived, the gateway still writes a non-refusal `RequestRecord` with `usage: null`. Core accepts that record and daily [`reconcile`](../symbiotic-core-service/README.md#reconcile) fails (`passed: false`), listing the attempt under `requests.without_usage`. Core currently exposes no command to retroactively replace or settle unknown usage on a recorded `request_id`; retain `request_id`, `job_id`, `account`, provider billing/activity logs, and any workspace diff for operator review.
 
 For Spaceport hops, provision `cli.socket_path` in a `0750`/`02750` group-shared
 directory with `group_readable: true`, point `control-host`'s
@@ -617,18 +625,22 @@ directory with `group_readable: true`, point `control-host`'s
   - Wire codec & validation (`cargo test --locked -p symbiotic-harness`, also paired with `-p symbiotic-model`):
     [`protocol::tests::client_and_server_frames_match_wire_json_contract`](../symbiotic-harness/src/protocol.rs#L256-L404),
     [`protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`](../symbiotic-harness/src/protocol.rs#L413-L429).
-  - Worker confinement, 16 MiB bounded encoder & incremental `search_files` frame checks, exact-200/201 search caps, shell bounds & seeded scrubbing / FIFO group kill (`cargo test --locked -p symbiotic-harness` and `--test encoder_bounds`):
-    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1088-L1110),
-    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1113-L1214),
-    [`encode_ndjson_line_accepted_limit_stays_within_frame_plus_newline_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L52-L58),
-    [`encode_ndjson_line_overflow_stops_before_allocating_past_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L78-L86),
-    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1217-L1274),
-    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1277-L1308),
-    [`tests::search_files_aborts_early_when_reply_exceeds_frame_budget`](../symbiotic-harness/src/lib.rs#L1486-L1527),
-    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1311-L1335),
-    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1338-L1370),
-    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1373-L1395)
-    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1398-L1483)).
+  - Worker confinement, overlapping-edit rejection, 16 MiB bounded encoder & incremental `search_files` frame/dir bounds, exact-200/201 search caps, strict shell timeout validation & seeded scrubbing / FIFO group kill (`cargo test --locked -p symbiotic-harness` and `--test encoder_bounds`):
+    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1137-L1159),
+    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1162-L1263),
+    [`tests::edit_file_rejects_overlapping_target_ambiguity`](../symbiotic-harness/src/lib.rs#L1570-L1617),
+    [`encode_ndjson_line_accepted_limit_stays_within_frame_plus_newline_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L9-L59),
+    [`encode_ndjson_line_overflow_stops_before_allocating_past_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L62-L87),
+    [`search_files_oversized_reply_stays_within_allocation_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L90-L129),
+    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1266-L1323),
+    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1326-L1357),
+    [`tests::search_files_aborts_early_when_reply_exceeds_frame_budget`](../symbiotic-harness/src/lib.rs#L1535-L1567),
+    [`tests::search_files_bounds_large_directory_enumeration`](../symbiotic-harness/src/lib.rs#L1671-L1691),
+    [`tests::parse_run_command_args_rejects_invalid_and_out_of_range_timeouts`](../symbiotic-harness/src/lib.rs#L1620-L1668),
+    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1360-L1384),
+    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1387-L1419),
+    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1422-L1444)
+    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1447-L1532)).
   - Gateway config, shared-account policy & quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
     [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1273-L1290),
     [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1293-L1338),
@@ -645,7 +657,7 @@ directory with `group_readable: true`, point `control-host`'s
     [`cli::tests::cli_pool_rechecks_quota_and_cooldown_after_selection_delay`](src/cli/mod.rs#L2748-L2946),
     [`cli::tests::gateway_cli_codex_quota_refusal_via_core_socket_and_offline_recovery`](src/cli/mod.rs#L2563-L2745),
     [`cli::tests::gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_restart`](src/cli/mod.rs#L2343-L2464),
-    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](tests/cli_real_core.rs#L39-L345).
+    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](tests/cli_real_core.rs#L39-L447).
   - Timeout error code, partial usage capture & connection-drained SQLite flush shutdown barrier (`cargo test --locked -p symbiotic-gateway cli::`):
     [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](src/cli/mod.rs#L2467-L2560),
     [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](src/cli/mod.rs#L2080-L2340).

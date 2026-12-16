@@ -329,7 +329,7 @@ impl CliPool {
 
             if requires_quota_gate(acc) {
                 let scope = acc.record_account();
-                let closed = records.closed(&scope, None).await.unwrap_or(true);
+                let closed = records.closed_native(&scope).await.unwrap_or(true);
                 if closed {
                     if exhausted_account.is_none() {
                         exhausted_account = Some(scope);
@@ -369,7 +369,7 @@ impl CliPool {
             };
             if requires_quota_gate(&slot.config) {
                 let scope = slot.config.record_account();
-                if records.closed(&scope, None).await.unwrap_or(true) {
+                if records.closed_native(&scope).await.unwrap_or(true) {
                     if exhausted_account.is_none() {
                         exhausted_account = Some(scope);
                     }
@@ -392,7 +392,7 @@ impl CliPool {
                 }
                 if requires_quota_gate(&slot.config) {
                     let scope = slot.config.record_account();
-                    if records.is_closed_now(&scope).unwrap_or(true) {
+                    if records.is_closed(&scope).unwrap_or(true) {
                         if exhausted_account.is_none() {
                             exhausted_account = Some(scope);
                         }
@@ -1006,7 +1006,7 @@ async fn run_invocation_stream(
     if requires_quota_gate(&lease.account)
         && state
             .records
-            .is_closed_now(&lease.account.record_account())
+            .is_closed(&lease.account.record_account())
             .unwrap_or(true)
     {
         let account = lease.account.record_account();
@@ -2601,7 +2601,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
             .cli_state()
             .unwrap()
             .records
-            .closed("default/codex-1", None)
+            .closed_native("default/codex-1")
             .await
             .unwrap();
         assert!(!initial_closed);
