@@ -520,7 +520,7 @@ pub(crate) struct CliState {
     api_keys: Arc<HashMap<String, Zeroizing<String>>>,
     records: Arc<Records>,
     shutdown_tx: watch::Sender<bool>,
-    invocations: Mutex<Option<JoinSet<()>>>,
+    invocations: Mutex<Option<JoinSet<bool>>>,
 }
 
 impl CliState {
@@ -636,10 +636,16 @@ pub(crate) async fn serve_until_with_flush_hook(
                     state.shutdown_tx.send_replace(true);
                     guard.take().unwrap_or_default()
                 };
+                let mut persist_failed = false;
                 let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_GRACE, async {
                     while let Some(res) = active_invocations.join_next().await {
-                        if let Err(err) = res {
-                            tracing::warn!(error = %err, "cli invocation task failed during shutdown");
+                        match res {
+                            Ok(true) => persist_failed = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!(error = %err, "cli invocation task failed during shutdown");
+                                persist_failed = true;
+                            }
                         }
                     }
                 })
@@ -669,7 +675,7 @@ pub(crate) async fn serve_until_with_flush_hook(
                     let _ = tx.send(());
                 }
                 state.records.outbox.flush().await?;
-                if timed_out {
+                if timed_out || persist_failed {
                     return Err(GatewayError::StateUnavailable);
                 }
                 return shutdown_result;
@@ -789,7 +795,7 @@ async fn handle_request(
         while set.try_join_next().is_some() {}
         let inv_state = state.clone();
         set.spawn(async move {
-            if let Err((code, message)) = run_invocation_stream(
+            match run_invocation_stream(
                 incoming,
                 inv_state,
                 machine,
@@ -799,7 +805,12 @@ async fn handle_request(
             )
             .await
             {
-                let _ = tx.send(ServerFrame::Error { code, message }).await;
+                Ok(()) => false,
+                Err((code, message)) => {
+                    let persist_failed = code == "receipt_persist_failed";
+                    let _ = tx.send(ServerFrame::Error { code, message }).await;
+                    persist_failed
+                }
             }
         });
     }
@@ -1262,11 +1273,27 @@ async fn run_invocation_stream(
                 usage: partial_usage,
                 meter: Meter::default(),
             };
-            if let Ok(body) = serde_json::to_string(&record) {
-                state.records.outbox.insert(request_id, body);
-            }
+            let persisted = match serde_json::to_string(&record) {
+                Ok(body) => state
+                    .records
+                    .outbox
+                    .insert_durable(request_id.clone(), body)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
             lease.finish(false, None, now).await;
-            Err((failure.code.to_string(), failure.message))
+            if persisted {
+                Err((failure.code.to_string(), failure.message))
+            } else {
+                Err((
+                    "receipt_persist_failed".to_string(),
+                    format!(
+                        "{}; durable outbox persistence failed for request_id={request_id}; outcome uncertain — inspect workspace and provider logs before retrying",
+                        failure.message
+                    ),
+                ))
+            }
         }
     }
 }
@@ -2288,29 +2315,6 @@ sleep 10
         // outbox.sqlite is write-locked.
         let _ = stop_tx.send(());
 
-        // Stream1 was already dispatched -> must terminate with uncertain `driver_failed` (NOT gateway_stopping).
-        let err1 = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let line = reader1
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("expected terminal frame on stream1");
-                if let ServerFrame::Error { code, message } =
-                    serde_json::from_str::<ServerFrame>(&line).unwrap()
-                {
-                    break (code, message);
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            err1.0, "driver_failed",
-            "post-dispatch shutdown must signal uncertain work: {:?}",
-            err1
-        );
-
         // Stream2 is unblocked inside shutdown drain -> must refuse pre-dispatch with `gateway_stopping`.
         let mut late_line = serde_json::to_vec(&ClientFrame::Invoke(InvokeRequest {
             family: "agy".into(),
@@ -2343,25 +2347,15 @@ sleep 10
         .unwrap();
         assert_eq!(err2, "gateway_stopping");
 
-        // Finish both client connections and wait for the server's explicit flush-ready signal so
-        // connection draining is guaranteed complete before probing the SQLite write-lock barrier.
-        drop(tx1);
         drop(tx2);
-        drop(reader1);
         drop(reader2);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            conn1.await.unwrap();
-            conn2.await.unwrap();
-        })
-        .await
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), flush_ready_rx)
+        tokio::time::timeout(Duration::from_secs(2), conn2)
             .await
             .unwrap()
             .unwrap();
 
-        // While the independent SQLite write transaction is still held, serve_until must block at
-        // outbox.flush().await rather than returning early.
+        // While the independent SQLite write transaction is still held, stream1's checked outbox
+        // commit and serve_until shutdown drain must remain blocked rather than returning early.
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut srv_task)
                 .await
@@ -2370,6 +2364,40 @@ sleep 10
         );
         lock_conn.execute_batch("ROLLBACK;").unwrap();
         drop(lock_conn);
+
+        // Stream1 was already dispatched -> once outbox commits, must terminate with `driver_failed` (NOT gateway_stopping).
+        let err1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = reader1
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("expected terminal frame on stream1");
+                if let ServerFrame::Error { code, message } =
+                    serde_json::from_str::<ServerFrame>(&line).unwrap()
+                {
+                    break (code, message);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            err1.0, "driver_failed",
+            "post-dispatch shutdown must signal uncertain work: {:?}",
+            err1
+        );
+
+        drop(tx1);
+        drop(reader1);
+        tokio::time::timeout(Duration::from_secs(2), conn1)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), flush_ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
 
         srv_task.await.unwrap().unwrap();
 
@@ -3352,51 +3380,251 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         );
 
         let _ = stop_tx.send(());
-        srv_task.await.unwrap().unwrap();
+        assert!(
+            matches!(srv_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
+            "gateway shutdown must propagate receipt_persist_failed as StateUnavailable"
+        );
     }
 
     #[tokio::test]
-    async fn cli_pool_preencodes_claude_schema_once_within_argv_limit() {
+    async fn gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let runtime = Runtime::open(RuntimeConfig {
-            state_dir: Some(state_dir),
-            ..RuntimeConfig::default()
-        })
-        .unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let started_flag = dir.path().join("started.flag");
+        let fake_agy = dir.path().join("fake-agy-sleep.sh");
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\ntouch \"{}\"\nexec sleep 10\n",
+            started_flag.display()
+        );
+        fs::write(&fake_agy, script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut c1 = test_account("c1", DriverKind::Claude);
-        c1.family = "claude".into();
+        let cli_sock = dir.path().join("harness.sock");
+        let mut a1 = test_account("a1", DriverKind::AgyPrint);
+        a1.binary = Some(fake_agy.clone());
         let mut c2 = test_account("c2", DriverKind::Claude);
         c2.family = "claude".into();
+        c2.binary = Some(fake_agy);
         let cli_cfg = CliConfig {
-            socket_path: dir.path().join("cli.sock"),
+            socket_path: cli_sock.clone(),
             group_readable: false,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
-            accounts: vec![c1.clone(), c2.clone()],
+            accounts: vec![a1, c2],
         };
         let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
-        let records = Records::open(&gw_cfg, Arc::new(chrono::Utc::now)).unwrap();
-        let pool = CliPool::open(&[c1, c2], &runtime).unwrap();
+        let gateway = Gateway::open(gw_cfg).unwrap();
+        let outbox_conn =
+            rusqlite::Connection::open(gateway.config().state_dir.join("outbox.sqlite")).unwrap();
+        outbox_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_outbox_insert BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;",
+            )
+            .unwrap();
+        drop(outbox_conn);
 
-        let mut ok_req = test_invoke("claude", Mode::Stateless);
-        ok_req.json_schema =
-            Some(serde_json::json!({"type":"object","properties":{"ok":{"type":"boolean"}}}));
-        let lease = pool.acquire(&ok_req, &records).await.unwrap();
-        assert_eq!(
-            lease.claude_json_schema.as_deref(),
-            Some("{\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"type\":\"object\"}")
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(serve_until(
+            gateway,
+            listener,
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+            false,
+        ));
+
+        // 1. Timed-out invocation when SQLite outbox rejects receipt insert.
+        let timeout_err = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-timeout-outbox-fail"),
+            InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "sleep-timeout".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(1),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .expect_err("failed outbox insert after timeout must return receipt_persist_failed");
+        let timeout_msg = timeout_err.to_string();
+        assert!(
+            timeout_msg.contains("receipt_persist_failed")
+                && timeout_msg.contains("invocation_timed_out")
+                && timeout_msg.contains("request_id=cli-"),
+            "expected receipt_persist_failed naming invocation_timed_out + request_id, got: {timeout_msg}"
         );
-        drop(lease);
 
-        let mut big_req = test_invoke("claude", Mode::Stateless);
-        big_req.json_schema =
-            Some(serde_json::json!({"type":"string","description":"x".repeat(70_000)}));
-        let (code, _, _) = pool.acquire(&big_req, &records).await.err().unwrap();
-        assert_eq!(code, "invalid_input");
+        let _ = fs::remove_file(&started_flag);
+
+        // 2. Shutdown-cancelled invocation on independent account when SQLite outbox rejects receipt insert.
+        let shut_fut = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-shutdown-outbox-fail"),
+            InvokeRequest {
+                family: "claude".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "sleep-shutdown".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        );
+        tokio::pin!(shut_fut);
+        let mut stop_tx = Some(stop_tx);
+        let shutdown_err = loop {
+            tokio::select! {
+                res = &mut shut_fut => {
+                    break res.expect_err("failed outbox insert during shutdown must fail cleanly");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)), if stop_tx.is_some() => {
+                    if started_flag.exists()
+                        && let Some(tx) = stop_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        };
+        let shut_msg = shutdown_err.to_string();
+        assert!(
+            shut_msg.contains("receipt_persist_failed")
+                && shut_msg.contains("cancelled_during_gateway_shutdown")
+                && shut_msg.contains("request_id=cli-"),
+            "expected receipt_persist_failed naming cancelled_during_gateway_shutdown + request_id, got: {shut_msg}"
+        );
+
+        assert!(
+            matches!(srv_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
+            "clean shutdown drain must return StateUnavailable when failure receipt could not be persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let args_log = dir.path().join("claude-args.log");
+        let fake_claude = dir.path().join("fake-claude-schema.sh");
+        let script = format!(
+            r#"#!/bin/sh
+for a in "$@"; do
+  printf '%s\n' "$a" >> "{log}"
+done
+cat >/dev/null
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"result":"ok","usage":{{"input_tokens":3,"output_tokens":2}}}}'
+"#,
+            log = args_log.display()
+        );
+        fs::write(&fake_claude, script).unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_sock = dir.path().join("harness.sock");
+        let mut c1 = test_account("c1", DriverKind::Claude);
+        c1.family = "claude".into();
+        c1.binary = Some(fake_claude.clone());
+        let mut c2 = test_account("c2", DriverKind::Claude);
+        c2.family = "claude".into();
+        c2.binary = Some(fake_claude);
+        let cli_cfg = CliConfig {
+            socket_path: cli_sock.clone(),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![c1, c2],
+        };
+        let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
+        let gateway = Gateway::open(gw_cfg).unwrap();
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(serve_until(
+            gateway,
+            listener,
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+            false,
+        ));
+
+        let res = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-claude-schema-ok"),
+            InvokeRequest {
+                family: "claude".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "hello".into(),
+                system_prompt_append: None,
+                json_schema: Some(
+                    serde_json::json!({"type":"object","properties":{"ok":{"type":"boolean"}}}),
+                ),
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "success");
+
+        let logged_first = fs::read_to_string(&args_log).unwrap();
+        let arg_lines: Vec<&str> = logged_first.lines().collect();
+        assert!(
+            arg_lines.windows(2).any(|w| w
+                == [
+                    "--json-schema",
+                    "{\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"type\":\"object\"}"
+                ]),
+            "expected compact --json-schema argv pair at child launch boundary, got: {arg_lines:?}"
+        );
+        let first_arg_count = arg_lines.len();
+
+        let big_err = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-claude-schema-big"),
+            InvokeRequest {
+                family: "claude".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "hello".into(),
+                system_prompt_append: None,
+                json_schema: Some(serde_json::json!({
+                    "type": "string",
+                    "description": "x".repeat(70_000)
+                })),
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .expect_err("oversized schema must be rejected before spawning Claude child");
+        assert!(
+            big_err.to_string().contains("invalid_input"),
+            "expected invalid_input error for oversized schema, got: {big_err}"
+        );
+        let logged_after = fs::read_to_string(&args_log).unwrap();
+        assert_eq!(
+            logged_after.lines().count(),
+            first_arg_count,
+            "oversized schema must not spawn a Claude child"
+        );
+
+        let _ = stop_tx.send(());
+        srv_task.await.unwrap().unwrap();
     }
 }

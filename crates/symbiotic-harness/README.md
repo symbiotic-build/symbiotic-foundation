@@ -11,8 +11,12 @@
   forbids `..`, NUL bytes, outside absolute paths, and symlink/dangling-symlink
   escapes while preserving exact filenames (including whitespace), caps file
   reads and writes at 2 MiB, validates `read_file` `start_line`/`end_line`
-  strictly as positive integers (`>= 1`, `start_line <= end_line`), refuses
-  overlapping or multiple ambiguous `edit_file` matches (`target_ambiguous`),
+  strictly as positive integers (`>= 1`, `start_line <= end_line`), validates
+  optional `path` in `list_dir` / `search_files` strictly as a string (defaulting
+  to `.` only when omitted), replaces existing files in `write_file` /
+  `edit_file` via same-directory temp file + `sync_all` + permission preservation +
+  atomic rename, refuses overlapping or multiple ambiguous `edit_file` matches
+  (`target_ambiguous`),
   bounds `list_dir` listings incrementally against `MAX_SEARCH_ENCODED_BYTES`
   (`16 MiB - 4096`, returning JSON-RPC `-32000` `tool_response_too_large` before
   retaining oversized listings), and skips `.git/` and `target/` directories
@@ -30,13 +34,17 @@
   entire group on timeout or cancellation.
 - **Gateway relay vs worker command deadline contract:** Gateway's `McpRelay`
   enforces a hard **120 s** per-call HTTP timeout (`HTTP 504 worker_mcp_timeout`)
-  starting when the JSON-RPC request enters the relay queue, while Harness's
-  `run_command` timer (`1..=120 s`, recommended `<= 110 s` to allow IPC/lock
-  headroom) starts after delivery, shell-lock acquisition, and child launch. If
-  `McpRelay` times out first, `worker_mcp_timeout` takes caller-facing
-  precedence on the MCP channel; the worker child finishes its own bounded timer
-  unless the stream closes/cancels, which kills the worker's process group
-  immediately.
+  starting when the JSON-RPC request enters the relay queue. Harness's
+  `run_command` timer (`1..=120 s`, recommended `<= 110 s` to allow IPC/queueing
+  headroom) starts when the worker receives `run_command` and bounds **both**
+  waiting for the worker shell lock and child execution, preventing stale
+  commands from spawning after their worker budget expires. If `McpRelay`'s
+  independent 120 s enqueue timer still expires ahead of a near-120 s worker
+  budget (due to IPC skew) while the stream remains open, `worker_mcp_timeout`
+  takes caller-facing precedence on the MCP channel and a queued command still
+  within its remaining worker budget may start and run up to that bound with its
+  reply discarded by the relay; closing or cancelling the stream kills the
+  worker's process group immediately.
 - **Dependency boundary & frame limits (`protocol`, `ndjson`, CLI admission):** Uses Hyper's HTTP/2 client only for local Unix socket framing with zero outbound provider clients, TLS stacks, credentials, or SQLite state. CLI admission bounds `--prompt-file` reads at 4 MiB (`MAX_PROMPT_BYTES`) and raw `--json-schema` reads at 16 MiB (`MAX_NDJSON_FRAME_BYTES`) and rejects explicit JSON `null` schemas before parsing or transport. Both encoded client invocations and individual NDJSON lines (excluding newline) are capped at 16 MiB (`MAX_NDJSON_FRAME_BYTES`) so worst-case 6x JSON escaping of 2 MiB file writes fits with room for envelope overhead. `edit_file` sends both `target` and `replacement` inside one 16 MiB frame (suitable for targeted hunks; near-2 MiB full-file rewrites with heavy escaping can exceed 16 MiB and should use `write_file` or smaller hunks). `search_files` and `list_dir` track encoded output incrementally against the 16 MiB frame budget (`MAX_NDJSON_FRAME_BYTES - 4096`) and stop early with JSON-RPC `-32000` `tool_response_too_large` rather than retaining oversized replies.
 
 ## CLI
