@@ -27,13 +27,15 @@ use std::{
 use symbiotic_harness::protocol::{MAX_NDJSON_FRAME_BYTES, ServerFrame};
 use tokio::{
     net::TcpListener,
-    sync::oneshot,
+    sync::{Semaphore, oneshot},
     task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
 
 const MAX_MCP_BODY_BYTES: usize = MAX_NDJSON_FRAME_BYTES;
 const MAX_PENDING_MCP_CALLS: usize = 16;
+// Provisional per-run loopback TCP connection cap matching 16 admitted calls + spare keepalive headroom.
+const MAX_RELAY_CONNECTIONS: usize = 32;
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<(u16, Value)>>>>;
@@ -117,9 +119,11 @@ impl McpRelay {
         let state = Arc::new(RelayState {
             bearer: format!("Bearer {bearer_token}"),
             next_id: AtomicU64::new(1),
+            admission: Arc::new(Semaphore::new(MAX_PENDING_MCP_CALLS)),
             pending,
             tx_to_worker,
         });
+        let conn_sem = Arc::new(Semaphore::new(MAX_RELAY_CONNECTIONS));
 
         let task = tokio::spawn(async move {
             let mut conns = JoinSet::new();
@@ -131,8 +135,13 @@ impl McpRelay {
                         let Ok((stream, _)) = accepted else {
                             break;
                         };
+                        let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let state = state.clone();
                         conns.spawn(async move {
+                            let _conn_permit = conn_permit;
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .serve_connection(
                                     TokioIo::new(stream),
@@ -183,6 +192,7 @@ pub fn decode_mcp_body(raw: &[u8]) -> std::result::Result<Option<Value>, &'stati
 struct RelayState {
     bearer: String,
     next_id: AtomicU64,
+    admission: Arc<Semaphore>,
     pending: PendingMap,
     tx_to_worker: crate::cli::FrameSender,
 }
@@ -208,6 +218,14 @@ impl RelayState {
                 &serde_json::json!({"error": "mcp_unauthorized"}),
             );
         }
+        // Admit against MAX_PENDING_MCP_CALLS before buffering/decoding up to 16 MiB so excess
+        // requests and notifications fail fast with 429 instead of consuming unbounded body RAM.
+        let Ok(_admission_permit) = self.admission.try_acquire() else {
+            return json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &serde_json::json!({"error": "mcp_too_many_pending_calls"}),
+            );
+        };
         let Ok(collected) = Limited::new(request.into_body(), MAX_MCP_BODY_BYTES)
             .collect()
             .await
@@ -467,6 +485,138 @@ mod tests {
         let ok_json: Value = ok.json().await.unwrap();
         assert_eq!(ok_json["id"], 8);
         assert_eq!(ok_json["result"]["tools"], serde_json::json!([]));
+        respond_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_relay_rejects_17th_request_before_reading_body_and_applies_to_notifications() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (tx, mut rx) = crate::cli::frame_channel(32);
+        let (relay, handle) = McpRelay::start(tx).await.unwrap();
+        let endpoint = relay.endpoint().clone();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let mut in_flight = Vec::with_capacity(MAX_PENDING_MCP_CALLS);
+        let mut relay_ids = Vec::with_capacity(MAX_PENDING_MCP_CALLS);
+        for i in 0..MAX_PENDING_MCP_CALLS {
+            let client = client.clone();
+            let url = endpoint.url.clone();
+            let tok = endpoint.bearer_token.clone();
+            in_flight.push(tokio::spawn(async move {
+                client
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .json(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": i + 100,
+                        "method": "tools/call",
+                        "params": {"name": "list_dir", "arguments": {}}
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+            }));
+        }
+        for _ in 0..MAX_PENDING_MCP_CALLS {
+            let Some(crate::cli::OutboundFrame::Encoded(bytes)) = rx.recv().await else {
+                panic!("expected pending frame");
+            };
+            let ServerFrame::McpRequest { id, .. } =
+                serde_json::from_slice(&bytes[..bytes.len() - 1]).unwrap()
+            else {
+                panic!("expected McpRequest");
+            };
+            relay_ids.push(id);
+        }
+
+        // 17th authorized request with Content-Length: 20_000_000 and ZERO body bytes must get 429 immediately.
+        let addr_str = endpoint
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/mcp")
+            .unwrap();
+        let mut raw_stream = tokio::net::TcpStream::connect(addr_str).await.unwrap();
+        let req_head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr_str}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n",
+            endpoint.bearer_token
+        );
+        raw_stream.write_all(req_head.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(1), raw_stream.read_to_end(&mut buf)).await;
+        let n = read_res
+            .expect("17th request must be rejected with 429 before reading body bytes")
+            .unwrap();
+        let reply = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            reply.starts_with("HTTP/1.1 429 ") && reply.contains("mcp_too_many_pending_calls"),
+            "expected immediate 429 mcp_too_many_pending_calls, got: {reply}"
+        );
+
+        // 17th authorized notification must share the same pre-body admission bound.
+        let notif = client
+            .post(&endpoint.url)
+            .header("Authorization", format!("Bearer {}", endpoint.bearer_token))
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif.status(), StatusCode::TOO_MANY_REQUESTS);
+        let notif_json: Value = notif.json().await.unwrap();
+        assert_eq!(notif_json["error"], "mcp_too_many_pending_calls");
+
+        for (i, id) in relay_ids.into_iter().enumerate() {
+            handle.deliver_response(
+                &id,
+                200,
+                serde_json::json!({"jsonrpc":"2.0","id": i + 100,"result":{}}),
+            );
+        }
+        for h in in_flight {
+            assert_eq!(h.await.unwrap().status(), StatusCode::OK);
+        }
+
+        // Once pending calls finish, a notification returns 202 and releases its permit immediately.
+        let notif_ok = client
+            .post(&endpoint.url)
+            .header("Authorization", format!("Bearer {}", endpoint.bearer_token))
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif_ok.status(), StatusCode::ACCEPTED);
+
+        let respond_task = tokio::spawn(async move {
+            let Some(crate::cli::OutboundFrame::Encoded(bytes)) = rx.recv().await else {
+                panic!("expected follow-up request frame after notification release");
+            };
+            let ServerFrame::McpRequest { id, .. } =
+                serde_json::from_slice(&bytes[..bytes.len() - 1]).unwrap()
+            else {
+                panic!("expected McpRequest");
+            };
+            handle.deliver_response(
+                &id,
+                200,
+                serde_json::json!({"jsonrpc":"2.0","id": 200,"result":{"tools":[]}}),
+            );
+        });
+        let follow_up = client
+            .post(&endpoint.url)
+            .header("Authorization", format!("Bearer {}", endpoint.bearer_token))
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":200,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(follow_up.status(), StatusCode::OK);
         respond_task.await.unwrap();
     }
 }

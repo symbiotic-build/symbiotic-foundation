@@ -301,9 +301,19 @@ HTTP passthrough:
   accommodate worst-case JSON escaping of 2 MiB worker file writes. `edit_file`
   transmits both `target` and `replacement` in one 16 MiB request frame (targeted
   hunks fit cleanly; near-2 MiB full-file rewrites with heavy escaping can exceed
-  16 MiB and should use `write_file` or smaller hunks; `McpRelay` encodes each
-  accepted `McpRequest` once into its validated NDJSON transport bytes and
-  returns HTTP `200` JSON-RPC `-32000` `tool_request_too_large` before
+  16 MiB and should use `write_file` or smaller hunks; `McpRelay` enforces
+  provisional per-run admission bounds before buffering or encoding request
+  payloads: up to **32** concurrent loopback TCP connections
+  (`MAX_RELAY_CONNECTIONS`) and up to **16** concurrent admitted authorized
+  requests/notifications (`MAX_PENDING_MCP_CALLS`) enforced via a shared
+  semaphore acquired right after method/path/Bearer checks and **before**
+  reading or JSON-decoding the body (excess requests and notifications fail fast
+  with HTTP `429 mcp_too_many_pending_calls`; accepted notifications and
+  whitespace-only empty bodies share that 16-permit admission cap and release
+  their permit immediately on HTTP `202 Accepted`; requests wait up to the
+  `16 MiB` limit, encode each
+  accepted `McpRequest` once into its validated NDJSON transport bytes, and
+  return HTTP `200` JSON-RPC `-32000` `tool_request_too_large` before
   enqueueing when the frame wrapper pushes a near-limit call over 16 MiB, keeping
   the Harness stream open so the session can retry smaller edits). Before
   account admission, `agy-print` refuses a combined `prompt` +
@@ -322,9 +332,13 @@ HTTP passthrough:
   timer expires ahead of the worker budget (due to waiting behind 16 active
   tool-task permits or IPC skew), `worker_mcp_timeout` takes caller-facing
   precedence on the MCP
-  channel and the worker task retains its tool-task permit until its own
-  deadline finishes (with its reply discarded by the relay) or the stream
-  closes/cancels (which kills the worker process group immediately).
+  channel; `McpRelay` drops its reply waiter (discarding any later reply and
+  releasing its relay admission permit), while on the worker side both
+  already-running tasks (until their own deadline finishes) and queued tool
+  calls still waiting behind the 16-permit `MAX_CONCURRENT_MCP_TASKS` semaphore
+  or worker shell lock can still acquire them and execute later while the stream
+  remains open, leaving workspace effects uncertain until inspected or the
+  stream closes/cancels (which kills running worker process groups immediately).
 - **Credential custody & trust boundary:** accounts authenticate under per-account
   `home_dir` or owner-only `api_key_file` (`SecretSource::OwnerOnlyFile`) on the
   control side behind optional `egress_proxy` (`HTTP_PROXY`/`HTTPS_PROXY`);
@@ -662,27 +676,39 @@ for req_id, entry in sorted(seen.items()):
 PY
 ```
 
-##### Procedure B — Exact-attempt lookup by `request_id` (single attempt when an error reports `request_id=cli-<uuid>`)
+##### Procedure B — Exact-attempt lookup by `request_id` (only when a diagnostic reports `request_id=cli-<uuid>`)
 
-1. **Check pending `outbox.sqlite` by `request_id` first, then page Core `events.since` from `after: 0` if absent:** bind `REQUEST_ID` (from the `receipt_persist_failed` or `cooldown_persist_failed` diagnostic) directly in `WHERE request_id = ?`; if found in pending outbox, stop there, otherwise page `events.since` from `"after": 0` advancing `"last_seq"` until `payload.request_id == "$REQUEST_ID"` or `"events": []` (expected result: finds either the single pending/delivered record for `$REQUEST_ID` or confirms absence in both stores).
+Use **Procedure B** only when an error diagnostic supplies an explicit `request_id=cli-<uuid>` (such as `receipt_persist_failed` or `cooldown_persist_failed`). Ordinary `invocation_timed_out` (when accounting succeeded), `driver_failed`, or stream disconnects without a `request_id` must use **Procedure A** with `RUN_ID` (or the control-forwarded run identity over Spaceport).
+
+1. **Query pending `outbox.sqlite` by `request_id` first (as `symbiotic`):** bind `REQUEST_ID` directly in `WHERE request_id = ?`; if a row is returned, stop here and do not proceed to step 2 (expected result: prints `pending: <seq> <request_id> <json>` if un-delivered, or nothing if absent).
 
 ```sh
 # REQUEST_ID='cli-<uuid-from-diagnostic>'
 set -eu
 : "${REQUEST_ID:?set REQUEST_ID to the exact request_id reported in the gateway error}"
 python3 - "$REQUEST_ID" <<'PY'
-import json, sqlite3, subprocess, sys
+import sqlite3, sys
 
-req_id = sys.argv[1]
 conn = sqlite3.connect("/var/lib/symbiotic-gateway/state/outbox.sqlite")
 row = conn.execute(
     "SELECT seq, request_id, record FROM outbox WHERE request_id = ?",
-    (req_id,),
+    (sys.argv[1],),
 ).fetchone()
 if row is not None:
     print("pending:", row[0], row[1], row[2])
-    sys.exit(0)
+PY
+```
 
+2. **If step 1 returned nothing, paginate Core `events.since` from `"after": 0` (as `symbiotic`):** advance `"after"` to `"last_seq"` until `kind == "model.request"` with `payload.request_id == "$REQUEST_ID"` is matched or `"events": []` is reached (expected result: prints `delivered: <json>` and exits `0` if found, or prints `not_found` and exits `1` if absent from Core).
+
+```sh
+# Run only if step 1 printed no pending row (same REQUEST_ID):
+set -eu
+: "${REQUEST_ID:?set REQUEST_ID to the exact request_id reported in the gateway error}"
+python3 - "$REQUEST_ID" <<'PY'
+import json, subprocess, sys
+
+req_id = sys.argv[1]
 after = 0
 while True:
     out = subprocess.check_output(
@@ -708,7 +734,7 @@ while True:
 PY
 ```
 
-- **No matches in either store:** if **neither** the pending `outbox.sqlite` query (**Procedure A** step 1 / **Procedure B** step 1) nor Core `events.since` (**Procedure A** step 2 / **Procedure B** step 1) contains a record, treat the attempt as **uncertain** and inspect workspace and provider state before repeating paid work (unless a diagnostic on `receipt_persist_failed` establishes a pre-launch failure before spawning a CLI child; see [Recovery actions](#naming-conventions-failure-modes-and-acceptance-evidence)).
+- **No matches in either store:** if **neither** the pending `outbox.sqlite` query (**Procedure A** step 1 / **Procedure B** step 1) nor Core `events.since` (**Procedure A** step 2 / **Procedure B** step 2) contains a record, treat the attempt as **uncertain** and inspect workspace and provider state before repeating paid work (unless a diagnostic on `receipt_persist_failed` establishes a pre-launch failure before spawning a CLI child; see [Recovery actions](#naming-conventions-failure-modes-and-acceptance-evidence)).
 - **Recovering attempts missing usage (`requests.without_usage`):** if an invocation timed out, was interrupted before decoded usage arrived, or completed a driver turn without reporting usage, Gateway commits a non-refusal `RequestRecord` with `usage: null`. Core accepts that record and daily [`reconcile`](../symbiotic-core-service/README.md#reconcile) fails (`passed: false`) listing it under `requests.without_usage`. Because Core exposes no command to retroactively patch or settle unknown usage on a recorded `request_id`, retain `request_id`, `job_id`, `account`, provider billing/activity logs, and any workspace diff for operator review.
 
 For Spaceport hops, provision `cli.socket_path` in a `0750`/`02750` group-shared
@@ -779,16 +805,21 @@ directory with `group_readable: true`, point `control-host`'s
       `"admission_error": "cooldown_persist_failed"`, while independent accounts
       keep running); repair `state_dir/queue.sqlite` storage and restart gateway
       before retrying that account.
-    - **Post-dispatch failure (all other `cooldown_persist_failed` messages):**
-      provider invocation ended unsuccessfully on control (`request_id` is
-      included in the error message), and persisting the account cooldown to
-      `state_dir/queue.sqlite` failed; subsequent admission for that affected
-      account across native CLI and shared HTTP passthrough routes is halted
-      (with `"admission_error": "cooldown_persist_failed"` published on
-      `health_path` when a configured passthrough route shares that account,
-      while independent accounts and active listeners remain up) — inspect
-      workspace and provider state for that `request_id`, repair
-      `state_dir/queue.sqlite` storage, and restart gateway.
+    - **Failed-invocation cooldown write failure (all other
+      `cooldown_persist_failed` messages):** the `RequestRecord` committed to
+      `outbox.sqlite` with `request_id` reported in the error message, and
+      persisting the account cooldown to `state_dir/queue.sqlite` failed (after
+      either a dispatched provider failure or a local pre-launch failure such as
+      `agy-print` failing to write its temporary schema file); subsequent
+      admission for that affected account across native CLI and shared HTTP
+      passthrough routes is halted (with `"admission_error":
+      "cooldown_persist_failed"` published on `health_path` when a configured
+      passthrough route shares that account, while independent accounts and
+      active listeners remain up). Unconditionally repair
+      `state_dir/queue.sqlite` storage and **restart gateway** to clear the
+      account halt; inspect the accompanying driver diagnostic to decide
+      whether workspace/provider reconciliation for `request_id` is also needed
+      before retrying.
   - `account_unavailable`: temporary busy or cooldown refusal; retry with backoff.
   - `family_not_configured`, `unsupported_mode`, `unsupported_json_schema`,
     `invalid_input`: permanent for the current config/request; fix gateway config
@@ -841,7 +872,14 @@ directory with `group_readable: true`, point `control-host`'s
     EOF, and `McpRelay` 120s tool timeout (`HTTP 504` `worker_mcp_timeout`
     returned to native CLI): **uncertain work** — provider usage or workspace
     tool effects may already have occurred without same-attempt replay recovery;
-    inspect workspace state and Core records before starting a new invocation.
+    inspect workspace state and run **outbox-first lookup**
+    ([Receipt Lookup and Reconciliation](#receipt-lookup-and-reconciliation) —
+    **Procedure A** with `RUN_ID` or the control-forwarded run identity when no
+    `request_id` is reported, or **Procedure B** if a diagnostic supplies
+    `request_id=cli-<uuid>`) before starting a new invocation. Note that while
+    Core is unavailable, only pending `outbox.sqlite` rows (**Procedure A**
+    step 1 / **Procedure B** step 1) can be inspected, and already-delivered
+    records in Core remain unchecked until Core recovers.
     (`POST /agent/streams/harness` opens the response stream with HTTP `200`
     `application/x-ndjson`; the optional `timeout_secs` deadline starts **after
     admission** and bounds driver execution, emitting a terminal
@@ -879,35 +917,36 @@ directory with `group_readable: true`, point `control-host`'s
     (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1753-L1839)),
     [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2272-L2320).
   - Gateway config, `health_path` route requirement, header validation, silent-socket & stalled initial upload `io_timeout`, shared-account policy, Claude `--json-schema` launch-boundary delivery & single-encode reuse, and quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
-    [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1641-L1659),
-    [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1661-L1707),
-    [`cli::tests::cli_config_rejects_passthrough_health_path_without_routes`](src/cli/mod.rs#L1709-L1731),
-    [`cli::tests::cli_config_validates_shared_account_policies_with_passthrough`](src/cli/mod.rs#L2066-L2126),
-    [`cli::tests::cli_pool_classifies_unsupported_requests_and_accounts`](src/cli/mod.rs#L1733-L1780),
-    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](src/cli/mod.rs#L4769-L4941),
-    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](src/cli/mod.rs#L4943-L5112),
-    [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](src/cli/mod.rs#L3906-L4021)
-    (covering launch-boundary behavior of single pre-encoding & reuse in [`CliPool::acquire`](src/cli/mod.rs#L360-L582) and [`drivers::claude::build_command`](src/cli/drivers/claude.rs#L18-L80)),
+    [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1635-L1653),
+    [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1655-L1701),
+    [`cli::tests::cli_config_rejects_passthrough_health_path_without_routes`](src/cli/mod.rs#L1703-L1725),
+    [`cli::tests::cli_config_validates_shared_account_policies_with_passthrough`](src/cli/mod.rs#L2060-L2120),
+    [`cli::tests::cli_pool_classifies_unsupported_requests_and_accounts`](src/cli/mod.rs#L1727-L1774),
+    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](src/cli/mod.rs#L4763-L4935),
+    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](src/cli/mod.rs#L4937-L5106),
+    [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](src/cli/mod.rs#L3900-L4015)
+    (covering launch-boundary behavior of single pre-encoding & reuse in [`CliPool::acquire`](src/cli/mod.rs#L354-L576) and [`drivers::claude::build_command`](src/cli/drivers/claude.rs#L18-L80)),
     [`gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_args`](tests/cli_quota.rs#L5-L101).
   - Full-duplex MCP bridge, 2 MiB escape-heavy wire write, single-encode oversized request/reply HTTP 200 JSON-RPC fallback, sticky SQLite receipt-failure & per-account shared cooldown-persistence hardening (slot held across write, `AccountAdmission`/`ModelRateState` per-account failure scoping checked before quota/credential gates to halt affected native CLI & shared HTTP passthrough with HTTP `503` `cooldown_persist_failed`, zero upstream requests, and outbox `RequestRecord` `refused: "cooldown_persist_failed"` + `usage: null` while leaving independent accounts operational and keeping listeners running when running health-snapshot writes fail until storage recovers and publishing `stopping` on shutdown, sibling selection, completion/quota-refusal/failure/timeout & shutdown propagation) & restart-unique outbox records (`cargo test --locked -p symbiotic-gateway cli::`):
-    [`cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`](src/cli/mod.rs#L1890-L2064),
-    [`cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`](src/cli/mod.rs#L2128-L2245),
-    [`cli::tests::full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit`](src/cli/mod.rs#L2247-L2385),
-    [`cli::mcp_relay::tests::mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream`](src/cli/mcp_relay.rs#L401-L471),
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](src/cli/mod.rs#L3664-L3778),
-    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](src/cli/mod.rs#L3780-L3904),
-    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](src/cli/mod.rs#L4023-L4125),
-    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](src/cli/mod.rs#L4127-L4269),
-    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](src/cli/mod.rs#L4271-L4767),
-    [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](src/cli/mod.rs#L1837-L1888).
+    [`cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`](src/cli/mod.rs#L1884-L2058),
+    [`cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`](src/cli/mod.rs#L2122-L2239),
+    [`cli::tests::full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit`](src/cli/mod.rs#L2241-L2379),
+    [`cli::mcp_relay::tests::mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream`](src/cli/mcp_relay.rs#L419-L489),
+    [`cli::mcp_relay::tests::mcp_relay_rejects_17th_request_before_reading_body_and_applies_to_notifications`](src/cli/mcp_relay.rs#L491-L621),
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](src/cli/mod.rs#L3658-L3772),
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](src/cli/mod.rs#L3774-L3898),
+    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](src/cli/mod.rs#L4017-L4119),
+    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](src/cli/mod.rs#L4121-L4263),
+    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](src/cli/mod.rs#L4265-L4761),
+    [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](src/cli/mod.rs#L1831-L1882).
   - Saturation, deterministic sibling cooldown persistence, single-lookup acquisition, ungated startup-lookup skip, SQLite-confirmed gate persistence & identical-gate retry/dedup, HTTP open-gate fast path & initial lookup wait, post-acquire TOCTOU recheck, direct native-Core quota allowance (and pool-refusal `default_model` resolution) / missing-usage `reconcile` + indirect shared-gate `Records` passthrough fixtures (`window_reset` / `below_limit`, while native CLI boundary checks for those two reopenings remain unverified and Core reconciliation after legitimate reopening is tracked in `#229`), and Rust storage-interface `job_id` / exact `request_id` recovery fixtures over real `outbox.sqlite` and Core `events.since` (Procedures A & B shell/Python commands are operator templates over those interfaces) (`cargo test --locked -p symbiotic-gateway cli::`, `request_record_tests`, `request_records_cli_empty_usage_maps_to_none`, and `--test cli_real_core`):
-    [`cli::tests::codex_cli_account_honors_quota_gate_refusal`](src/cli/mod.rs#L1782-L1835),
-    [`cli::tests::gateway_cli_socket_enforces_saturation_and_cooldown_refusals`](src/cli/mod.rs#L2387-L2529),
-    [`cli::tests::cli_pool_rechecks_quota_and_cooldown_after_selection_delay`](src/cli/mod.rs#L3201-L3400),
-    [`cli::tests::cli_pool_fetches_open_codex_budget_once_per_acquire`](src/cli/mod.rs#L3402-L3560),
-    [`cli::tests::records_run_skips_startup_quota_lookup_for_ungated_native_accounts`](src/cli/mod.rs#L3562-L3662),
-    [`cli::tests::gateway_cli_codex_quota_refusal_via_core_socket_and_offline_recovery`](src/cli/mod.rs#L3016-L3199),
-    [`cli::tests::gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_restart`](src/cli/mod.rs#L2796-L2918),
+    [`cli::tests::codex_cli_account_honors_quota_gate_refusal`](src/cli/mod.rs#L1776-L1829),
+    [`cli::tests::gateway_cli_socket_enforces_saturation_and_cooldown_refusals`](src/cli/mod.rs#L2381-L2523),
+    [`cli::tests::cli_pool_rechecks_quota_and_cooldown_after_selection_delay`](src/cli/mod.rs#L3195-L3394),
+    [`cli::tests::cli_pool_fetches_open_codex_budget_once_per_acquire`](src/cli/mod.rs#L3396-L3554),
+    [`cli::tests::records_run_skips_startup_quota_lookup_for_ungated_native_accounts`](src/cli/mod.rs#L3556-L3656),
+    [`cli::tests::gateway_cli_codex_quota_refusal_via_core_socket_and_offline_recovery`](src/cli/mod.rs#L3010-L3193),
+    [`cli::tests::gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_restart`](src/cli/mod.rs#L2790-L2912),
     [`identical_budget_observation_skips_sqlite_upsert_and_persists_allowance_change`](src/request_record_tests.rs#L1275-L1361),
     [`failed_gate_write_recovers_on_identical_core_reading_and_survives_offline_restart`](src/request_record_tests.rs#L1517-L1607),
     [`open_http_gate_returns_without_waiting_on_native_refresh_lock`](src/request_record_tests.rs#L1363-L1441),
@@ -915,13 +954,13 @@ directory with `group_readable: true`, point `control-host`'s
     [`request_records_passed_weekly_reset_opens_the_gate_without_core`](src/request_record_tests.rs#L346-L374),
     [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](src/quota_usage_tests.rs#L83-L138),
     [`records::tests::request_records_cli_empty_usage_maps_to_none`](src/records.rs#L726-L744),
-    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](tests/cli_real_core.rs#L69-L454),
-    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](tests/cli_real_core.rs#L456-L629),
-    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](tests/cli_real_core.rs#L631-L818),
-    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](tests/cli_real_core.rs#L820-L994).
+    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](tests/cli_real_core.rs#L69-L502),
+    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](tests/cli_real_core.rs#L504-L677),
+    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](tests/cli_real_core.rs#L679-L866),
+    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](tests/cli_real_core.rs#L870-L1042).
   - Timeout error code, partial usage capture & connection-drained SQLite flush shutdown barrier (`cargo test --locked -p symbiotic-gateway cli::`):
-    [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](src/cli/mod.rs#L2920-L3014),
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](src/cli/mod.rs#L2531-L2794).
+    [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](src/cli/mod.rs#L2914-L3008),
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](src/cli/mod.rs#L2525-L2788).
   - Native drivers, ACP permissions, usage projection & relay bearer auth (`cargo test --locked -p symbiotic-gateway cli::`):
     [`cli::drivers::agy_acp::tests::evaluate_permission_only_allows_worker_mcp_and_local_worker_schemas`](src/cli/drivers/agy_acp.rs#L627-L686),
     [`cli::drivers::agy_acp::tests::acp_stdio_session_gates_permissions_and_collects_usage`](src/cli/drivers/agy_acp.rs#L688-L784),
@@ -929,4 +968,4 @@ directory with `group_readable: true`, point `control-host`'s
     [`cli::drivers::claude::tests::claude_driver_enforces_flags_on_launched_child_and_passes_prompt_via_stdin`](src/cli/drivers/claude.rs#L355-L415),
     [`cli::drivers::codex::tests::codex_driver_disables_shell_reads_stdin_and_uses_read_only_sandbox`](src/cli/drivers/codex.rs#L266-L331),
     [`cli::drivers::codex::tests::parses_codex_exec_jsonl_events`](src/cli/drivers/codex.rs#L333-L353),
-    [`cli::mcp_relay::tests::mcp_relay_enforces_bearer_and_routes_rpc`](src/cli/mcp_relay.rs#L353-L399).
+    [`cli::mcp_relay::tests::mcp_relay_enforces_bearer_and_routes_rpc`](src/cli/mcp_relay.rs#L371-L417).

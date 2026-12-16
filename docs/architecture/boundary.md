@@ -256,13 +256,18 @@ commit records are not alternative canonical accounting stores.
   - Native CLI/MCP sessions (`cli`): see
     [Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation);
     for direct calls, capture a unique `--run-id` before dispatch and match it
-    as `job_id` (and `cli-<uuid>` as `request_id`; omitting `--run-id` falls back
-    to `x-symbiotic-machine` / `local-worker`, which filters candidate records
-    only). For Spaceport-forwarded calls, `control-host` replaces any
-    worker-supplied `x-symbiotic-run` / `--run-id`; obtain and match the
-    **control-forwarded run identity** using the Spaceport deployment's
-    control-plane retrieval procedure (outside `symbiotic-foundation`), or query
-    the gateway-reported `request_id` directly via single-attempt lookup.
+    as `job_id` (**Procedure A**, or match `cli-<uuid>` via **Procedure B**
+    when a gateway diagnostic reports `request_id=cli-<uuid>`; omitting
+    `--run-id` falls back to `x-symbiotic-machine` / `local-worker`, which
+    filters candidate records only). For Spaceport-forwarded calls,
+    `control-host` replaces any worker-supplied `x-symbiotic-run` /
+    `--run-id`: when a diagnostic supplies `request_id=cli-<uuid>` (such as
+    `receipt_persist_failed` or `cooldown_persist_failed`), query that
+    `request_id` directly via **Procedure B**; ordinary `invocation_timed_out`
+    with committed accounting or stream disconnects do not emit `request_id`,
+    so obtain and match the **control-forwarded run identity** using the
+    Spaceport deployment's control-plane retrieval procedure (outside
+    `symbiotic-foundation`) via **Procedure A**.
   A durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss
   recovery is tracked in
   [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
@@ -292,35 +297,43 @@ commit records are not alternative canonical accounting stores.
     while logging running health-write failures without closing either listener
     and still publishing `"state": "stopping"` on clean stop, and shared HTTP
     passthrough checks `is_cooldown_write_failed()` before quota/credential
-    gates to return HTTP `503` `cooldown_persist_failed` with `refused:
-    "cooldown_persist_failed"` and `usage: null` so Core `reconcile` does not
-    classify it under `requests.without_usage` or unauthorized spending until
-    gateway storage recovery) — verified by
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3664-L3778),
-    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3780-L3904),
-    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4023-L4125),
-    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4127-L4269),
-    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4271-L4767),
-    [`cli::tests::cli_config_rejects_passthrough_health_path_without_routes`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1709-L1731),
-    [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1837-L1888),
-    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4769-L4941),
-    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4943-L5112),
+    gates to return HTTP `503` `cooldown_persist_failed` with zero upstream
+    calls and stored `refused: "cooldown_persist_failed"` + `usage: null`
+    fields) — verified by
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3658-L3772),
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3774-L3898),
+    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4017-L4119),
+    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4121-L4263),
+    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4265-L4761),
+    [`cli::tests::cli_config_rejects_passthrough_health_path_without_routes`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1703-L1725),
+    [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1831-L1882),
+    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4763-L4935),
+    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4937-L5106),
     and
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2531-L2794).
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2525-L2788),
+    with Core's daily reconciliation queries excluding non-null `refused` rows
+    from `requests.without_usage` and unauthorized-spending checks verified in
+    [`reconcile.rs`](../../crates/symbiotic-core-service/src/reconcile.rs#L89-L131).
   - `GW-ACC-2` (**Active** · *Unit, shared-gate passthrough, and native Core fixture integration*):
-    Codex native accounts check Core weekly quota-window gating and enforce
-    `402 quota_exhausted` refusals until the applicable window reopens via
-    `window_reset` (when `resets_at` passes), a newer `below_limit` reading, or
-    a Core `allow_over_limit` decision; completed native attempts emit usage-bearing
-    receipts to pass daily `reconcile`, while completed turns reporting no
-    provider usage emit `usage: null` so Core `reconcile` surfaces them in
+    Codex native accounts check Core weekly quota-window gating: on refusal,
+    `POST /agent/streams/harness` (already open with HTTP `200`
+    `application/x-ndjson`) emits a terminal `ServerFrame::Error { code:
+    "quota_exhausted", ... }` NDJSON frame on the stream while persisting
+    `status: 402` (`refused: "quota_exhausted"`) and the attributed account's
+    resolved `default_model` in `RequestRecord`, remaining closed until the
+    applicable window reopens via `window_reset` (when `resets_at` passes), a
+    newer `below_limit` reading, or a Core `allow_over_limit` decision;
+    completed native attempts emit usage-bearing receipts to pass daily
+    `reconcile`, while completed turns reporting no provider usage emit
+    `usage: null` so Core `reconcile` surfaces them in
     `requests.without_usage` — verified directly at the native CLI + real Core
-    boundary for Core `allow_over_limit` allowance and daily `reconcile` by
-    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L454)
+    boundary for Core `allow_over_limit` allowance, heterogeneous exhausted-pool
+    `default_model` pairing, and daily `reconcile` by
+    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L502)
     and for empty CLI usage -> `usage: null` -> `requests.without_usage` by
     [`records::tests::request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744)
     and
-    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L631-L818),
+    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L679-L866),
     while `window_reset` and newer `below_limit` reopening have indirect
     evidence on the shared quota gate in `Records`
     ([`records.rs`](../../crates/symbiotic-gateway/src/records.rs#L493-L536)) via
@@ -341,9 +354,9 @@ commit records are not alternative canonical accounting stores.
     pages Core `events.since` from `"after": 0` until the matching request or an
     empty `"events": []` page — verified against those SQLite and Core RPC
     interfaces by
-    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L456-L629)
+    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L504-L677)
     and
-    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L820-L994)
+    [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L870-L1042)
     (the shell/Python commands in `crates/symbiotic-gateway/README.md`
     **Procedures A and B** under `Receipt Lookup and Reconciliation` are
     operator command templates over these same interfaces and are not executed
