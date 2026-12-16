@@ -66,6 +66,7 @@ async fn spawn_real_core(core_state: &std::path::Path) -> tokio::task::JoinHandl
     core_task
 }
 
+/// Verifies `GW-ACC-2` (docs/architecture/boundary.md): Core weekly quota exhaustion refusal, `allow_over_limit` decision reopening, and clean daily `reconcile`.
 #[tokio::test]
 async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
     let dir = tempfile::tempdir().unwrap();
@@ -451,6 +452,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
     core_task.abort();
 }
 
+/// Verifies `GW-ACC-3` (docs/architecture/boundary.md): outbox-first lookup plus paginated Core `events.since` deduplication by `request_id`.
 #[tokio::test]
 async fn gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events() {
     use std::collections::{BTreeSet, HashMap};
@@ -625,6 +627,7 @@ async fn gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_event
     core_task.abort();
 }
 
+/// Verifies `GW-ACC-2` (docs/architecture/boundary.md): completed native turns without provider usage record `usage: null` and fail Core `reconcile` in `requests.without_usage`.
 #[tokio::test]
 async fn gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage() {
     let dir = tempfile::tempdir().unwrap();

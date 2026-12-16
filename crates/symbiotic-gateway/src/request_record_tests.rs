@@ -343,6 +343,7 @@ async fn request_records_weekly_exhaustion_refuses_without_upstream_until_core_a
     assert_eq!(core.next().await["request_id"], "job-3");
 }
 
+/// Verifies `GW-ACC-2` (docs/architecture/boundary.md): a passed Codex weekly reset time reopens the quota gate without calling Core.
 #[tokio::test]
 async fn request_records_passed_weekly_reset_opens_the_gate_without_core() {
     let mut provider = Fixture::start().await;

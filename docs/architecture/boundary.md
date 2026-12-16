@@ -258,14 +258,16 @@ commit records are not alternative canonical accounting stores.
     for direct calls, capture a unique `--run-id` before dispatch and match it
     as `job_id` (and `cli-<uuid>` as `request_id`; omitting `--run-id` falls back
     to `x-symbiotic-machine` / `local-worker`, which filters candidate records
-    only). For Spaceport-forwarded calls, obtain and match the **control-forwarded
-    run identity** because `control-host` replaces any worker-supplied
-    `x-symbiotic-run` / `--run-id`.
+    only). For Spaceport-forwarded calls, `control-host` replaces any
+    worker-supplied `x-symbiotic-run` / `--run-id`; obtain and match the
+    **control-forwarded run identity** using the Spaceport deployment's
+    control-plane retrieval procedure (outside `symbiotic-foundation`), or query
+    the gateway-reported `request_id` directly via single-attempt lookup.
   A durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss
   recovery is tracked in
   [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
 
-  **Gateway accounting requirements and verification basis (reciprocal links):**
+  **Gateway accounting requirements and bidirectional verification basis (`GW-ACC-*` comments in each cited test link back here):**
   - `GW-ACC-1` (**Active** · *Code & socket test*): Every native CLI/MCP
     invocation commits its post-attempt `RequestRecord` to `outbox.sqlite`
     (`insert_durable`) before returning `ServerFrame::Completed` (recording
@@ -273,44 +275,58 @@ commit records are not alternative canonical accounting stores.
     flags missing-usage turns in `requests.without_usage`), native quota
     refusals, or terminal driver/timeout/shutdown failures, returning
     `receipt_persist_failed` with the generated `request_id` (and propagating
-    `StateUnavailable` from clean shutdown drain) if persistence fails; on
-    unsuccessful invocations with cooldown enabled, Gateway holds the account
-    slot across the `queue.sqlite` cooldown write, publishes write failures
-    scoped per account through shared `AccountAdmission` / `ModelRateState`
-    under the send lock, surfaces `cooldown_persist_failed`, leaves independent
-    accounts operational, publishes `"admission_error": "cooldown_persist_failed"`
-    for the affected route in `health_path` while logging running health-write
-    failures without closing either listener (still publishing
-    `"state": "stopping"` on clean stop), checks `is_cooldown_write_failed()`
-    before quota/credential gates on shared HTTP passthrough to halt subsequent
-    admission for that account across both native CLI and shared HTTP
-    passthrough (HTTP `503` `cooldown_persist_failed` refusal) until gateway
-    storage recovery, and propagates `StateUnavailable` from clean shutdown
-    drain — verified by
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3527-L3640),
-    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3642-L3765),
-    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3884-L3985),
-    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3987-L4128),
-    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4130-L4588),
-    [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1702-L1752),
-    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4590-L4761),
+    `StateUnavailable` from clean shutdown drain) if persistence fails; idle
+    initial native connections and stalled initial `Invoke` frame uploads time
+    out at `io_timeout_seconds` (`io_timeout`) without spawning CLIs and release
+    their connection permits; on unsuccessful invocations with cooldown enabled,
+    Gateway holds the account slot across the `queue.sqlite` cooldown write,
+    publishes write failures scoped per account through shared
+    `AccountAdmission` / `ModelRateState` under the send lock, surfaces
+    `cooldown_persist_failed`, leaves independent accounts operational, publishes
+    `"admission_error": "cooldown_persist_failed"` for the affected route in
+    `health_path` while logging running health-write failures without closing
+    either listener (still publishing `"state": "stopping"` on clean stop),
+    checks `is_cooldown_write_failed()` before quota/credential gates on
+    shared HTTP passthrough to halt subsequent admission for that account across
+    both native CLI and shared HTTP passthrough (HTTP `503`
+    `cooldown_persist_failed` refusal, recording `refused:
+    "cooldown_persist_failed"` and `usage: null` so Core `reconcile` does not
+    classify it under `requests.without_usage` or unauthorized spending) until
+    gateway storage recovery, and propagates `StateUnavailable` from clean
+    shutdown drain — verified by
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3603-L3717),
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3719-L3843),
+    [`cli::tests::gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown_error`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3962-L4064),
+    [`cli::tests::gateway_cli_slot_remains_held_while_cooldown_persists`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4066-L4208),
+    [`cli::tests::gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4210-L4706),
+    [`cli::tests::cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1776-L1827),
+    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4708-L4880),
+    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4882-L5051),
     and
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2395-L2657).
-  - `GW-ACC-2` (**Active** · *Fixture integration against `symbiotic-core-service`*):
-    Codex native accounts check Core weekly quota-window gating, enforce
-    `402 quota_exhausted` refusals until `allow_over_limit` is answered in Core,
-    deliver usage-bearing receipts to pass daily `reconcile`, and emit
-    `usage: null` when completed turns report no provider usage so Core
-    `reconcile` surfaces them in `requests.without_usage` — verified by
-    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L452),
-    [`records::tests::request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L743),
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2470-L2733).
+  - `GW-ACC-2` (**Active** · *Unit, gate, and Core fixture integration*):
+    Codex native accounts check Core weekly quota-window gating and enforce
+    `402 quota_exhausted` refusals until the applicable window reopens via
+    `window_reset` (when `resets_at` passes), a newer `below_limit` reading, or
+    a Core `allow_over_limit` decision; completed native attempts emit usage-bearing
+    receipts to pass daily `reconcile`, while completed turns reporting no
+    provider usage emit `usage: null` so Core `reconcile` surfaces them in
+    `requests.without_usage` — verified for Core `allow_over_limit` allowance and
+    daily `reconcile` by
+    [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L453),
+    for `window_reset` reopening without Core by
+    [`request_records_passed_weekly_reset_opens_the_gate_without_core`](../../crates/symbiotic-gateway/src/request_record_tests.rs#L346-L374),
+    for newer `below_limit` reopening by
+    [`closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition`](../../crates/symbiotic-gateway/src/quota_usage_tests.rs#L83-L138),
+    and for empty CLI usage -> `usage: null` -> `requests.without_usage` by
+    [`records::tests::request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744)
     and
-    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L628-L814).
+    [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L630-L817).
   - `GW-ACC-3` (**Active** · *Integration recovery test*): Manual `job_id` receipt
     lookup collects pending rows from `outbox.sqlite` first, paginates Core
     `events.since` from `"after": 0` through `"events": []`, and deduplicates by
     `request_id` across both stores — verified by
-    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L454-L626).
+    [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L455-L628).
 
 On the covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
 before accepting an attempt, Foundation durably reserves its enforceable charge
