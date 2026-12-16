@@ -1675,6 +1675,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cli_config_rejects_passthrough_health_path_without_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = CliConfig {
+            socket_path: dir.path().join("cli.sock"),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![test_account("a1", DriverKind::AgyAcp)],
+        };
+        let mut cfg = base_gateway_config(dir.path(), cli);
+        cfg.passthrough.health_path = Some(dir.path().join("health.json"));
+        assert_eq!(
+            cfg.validate_routes(),
+            Err(GatewayError::InvalidRequest),
+            "native-only configuration with empty passthrough.routes must reject health_path"
+        );
+        assert!(matches!(
+            Gateway::open(cfg),
+            Err(GatewayError::InvalidRequest)
+        ));
+    }
+
     #[tokio::test]
     async fn cli_pool_classifies_unsupported_requests_and_accounts() {
         let dir = tempfile::tempdir().unwrap();

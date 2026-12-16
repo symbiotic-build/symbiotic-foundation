@@ -440,32 +440,35 @@ impl WorkerMcpServer {
             return Err(HarnessError::Workspace(format!("not_a_directory: {raw}")));
         }
         let mut entries = Vec::new();
-        let mut encoded_bytes = 0usize;
-        let mut raw_bytes = 0usize;
+        let mut encoded_bytes = 2usize; // Outer JSON array delimiters `[` and `]`
+        let mut raw_bytes = 2usize;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = entry.file_type()?.is_dir();
-            let add_encoded = json_escaped_len(&name)
-                + usize::from(is_dir)
-                + if entries.is_empty() { 0 } else { 2 };
+            let mut name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() {
+                name.push('/');
+            }
+            let sep_bytes = usize::from(!entries.is_empty());
+            let item_json = serde_json::to_string(&name).map_err(HarnessError::Json)?;
+            let add_encoded = sep_bytes + json_escaped_len(&item_json);
             encoded_bytes = encoded_bytes.saturating_add(add_encoded);
             if encoded_bytes > MAX_SEARCH_ENCODED_BYTES {
                 return Err(HarnessError::ResponseTooLarge);
             }
-            raw_bytes = raw_bytes.saturating_add(
-                name.len() + usize::from(is_dir) + if entries.is_empty() { 0 } else { 1 },
-            );
-            entries.push(if is_dir { format!("{name}/") } else { name });
+            raw_bytes = raw_bytes.saturating_add(sep_bytes + item_json.len());
+            entries.push(name);
         }
         entries.sort();
         let mut out = String::with_capacity(raw_bytes);
+        out.push('[');
         for (i, item) in entries.iter().enumerate() {
             if i > 0 {
-                out.push('\n');
+                out.push(',');
             }
-            out.push_str(item);
+            let item_json = serde_json::to_string(item).map_err(HarnessError::Json)?;
+            out.push_str(&item_json);
         }
+        out.push(']');
         Ok(out)
     }
 
@@ -595,29 +598,37 @@ impl WorkerMcpServer {
                 };
                 let rel = path.strip_prefix(&self.jail.root).unwrap_or(&path);
                 let rel_str = rel.display().to_string();
-                for (idx, line) in text.lines().enumerate() {
-                    if line.contains(pattern) {
-                        if stats.match_count < MAX_SEARCH_MATCHES {
-                            let prefix = format!("{}:{}:", rel_str, idx + 1);
-                            let sep_encoded = if output.is_empty() { 0 } else { 2 };
-                            let add_encoded =
-                                sep_encoded + json_escaped_len(&prefix) + json_escaped_len(line);
-                            if stats.encoded_bytes.saturating_add(add_encoded)
-                                > MAX_SEARCH_ENCODED_BYTES
-                            {
-                                return Err(HarnessError::ResponseTooLarge);
-                            }
-                            let add_raw =
-                                (if output.is_empty() { 0 } else { 1 }) + prefix.len() + line.len();
-                            reserve_bounded_str(output, add_raw, MAX_SEARCH_ENCODED_BYTES);
-                            if !output.is_empty() {
-                                output.push('\n');
-                            }
-                            output.push_str(&prefix);
-                            output.push_str(line);
-                            stats.match_count += 1;
-                            stats.encoded_bytes += add_encoded;
-                        } else {
+                if pattern.contains(['\n', '\r']) {
+                    let mut cur_pos = 0usize;
+                    let mut cur_line = 1usize;
+                    let mut last_reported_line = 0usize;
+                    for (byte_idx, _) in text.match_indices(pattern) {
+                        cur_line += text[cur_pos..byte_idx]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count();
+                        cur_pos = byte_idx;
+                        if cur_line == last_reported_line {
+                            continue;
+                        }
+                        let line_start = text[..byte_idx].rfind('\n').map_or(0, |p| p + 1);
+                        let line_end = text[line_start..]
+                            .find('\n')
+                            .map_or(text.len(), |p| line_start + p);
+                        let line_text = text[line_start..line_end]
+                            .strip_suffix('\r')
+                            .unwrap_or(&text[line_start..line_end]);
+                        if !append_search_match(output, stats, &rel_str, cur_line, line_text)? {
+                            stats.hit_match_limit = true;
+                            return Ok(());
+                        }
+                        last_reported_line = cur_line;
+                    }
+                } else {
+                    for (idx, line) in text.lines().enumerate() {
+                        if line.contains(pattern)
+                            && !append_search_match(output, stats, &rel_str, idx + 1, line)?
+                        {
                             stats.hit_match_limit = true;
                             return Ok(());
                         }
@@ -853,6 +864,34 @@ fn reserve_bounded_str(buf: &mut String, additional: usize, max_cap: usize) {
     }
 }
 
+fn append_search_match(
+    output: &mut String,
+    stats: &mut SearchStats,
+    rel_str: &str,
+    line_no: usize,
+    line_text: &str,
+) -> Result<bool> {
+    if stats.match_count >= MAX_SEARCH_MATCHES {
+        return Ok(false);
+    }
+    let prefix = format!("{rel_str}:{line_no}:");
+    let sep_encoded = if output.is_empty() { 0 } else { 2 };
+    let add_encoded = sep_encoded + json_escaped_len(&prefix) + json_escaped_len(line_text);
+    if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
+        return Err(HarnessError::ResponseTooLarge);
+    }
+    let add_raw = (if output.is_empty() { 0 } else { 1 }) + prefix.len() + line_text.len();
+    reserve_bounded_str(output, add_raw, MAX_SEARCH_ENCODED_BYTES);
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    output.push_str(&prefix);
+    output.push_str(line_text);
+    stats.match_count += 1;
+    stats.encoded_bytes += add_encoded;
+    Ok(true)
+}
+
 struct ProcessGroupGuard {
     pid: Option<u32>,
 }
@@ -965,7 +1004,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "list_dir",
-            "description": "List entries in a directory inside the workspace.",
+            "description": "List entries in a directory inside the workspace as a JSON array of strings (directories end with '/').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1374,7 +1413,7 @@ mod tests {
             .await;
         assert_eq!(
             list_resp.1["result"]["content"][0]["text"].as_str(),
-            Some("a.txt")
+            Some(r#"["a.txt"]"#)
         );
 
         let root_list = srv
@@ -1385,7 +1424,7 @@ mod tests {
             .await;
         assert_eq!(
             root_list.1["result"]["content"][0]["text"].as_str(),
-            Some("seed.txt\nsrc/")
+            Some(r#"["seed.txt","src/"]"#)
         );
 
         let trailing_resp = srv
@@ -2202,5 +2241,116 @@ mod tests {
                 "round {round} lost second edit"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn list_dir_encodes_newline_filenames_unambiguously() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("one")).unwrap();
+        fs::create_dir_all(dir.path().join("two")).unwrap();
+        fs::create_dir_all(dir.path().join("escaped")).unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+
+        for (rel, body) in [
+            ("one/draft\nnotes.txt", "single-file-with-newline"),
+            ("two/draft", "first-file"),
+            ("two/notes.txt", "second-file"),
+            ("escaped/draft\\nnotes.txt", "literal-backslash-n"),
+        ] {
+            let (_, w) = srv
+                .handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "write_file",
+                        "arguments": { "path": rel, "content": body }
+                    }
+                }))
+                .await;
+            assert_eq!(w["result"]["isError"], json!(false), "{w}");
+        }
+
+        async fn call_list_dir(srv: &WorkerMcpServer, rel: &str) -> String {
+            let (_, resp) = srv
+                .handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "list_dir",
+                        "arguments": { "path": rel }
+                    }
+                }))
+                .await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+
+        let one_text = call_list_dir(&srv, "one").await;
+        let two_text = call_list_dir(&srv, "two").await;
+        let escaped_text = call_list_dir(&srv, "escaped").await;
+        assert_ne!(
+            one_text, two_text,
+            "single file with newline must not collide with two separate files: {one_text}"
+        );
+        assert_ne!(
+            one_text, escaped_text,
+            "single file with newline must not collide with backslash-n filename: {one_text}"
+        );
+
+        let one_entries: Vec<String> = serde_json::from_str(&one_text).unwrap();
+        let two_entries: Vec<String> = serde_json::from_str(&two_text).unwrap();
+        let escaped_entries: Vec<String> = serde_json::from_str(&escaped_text).unwrap();
+        assert_eq!(one_entries, vec!["draft\nnotes.txt"]);
+        assert_eq!(two_entries, vec!["draft", "notes.txt"]);
+        assert_eq!(escaped_entries, vec!["draft\\nnotes.txt"]);
+
+        let recovered_rel = format!("one/{}", one_entries[0]);
+        let (_, read_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_file",
+                    "arguments": { "path": recovered_rel }
+                }
+            }))
+            .await;
+        assert_eq!(read_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            read_resp["result"]["content"][0]["text"].as_str(),
+            Some("single-file-with-newline")
+        );
+    }
+
+    #[tokio::test]
+    async fn search_files_matches_multiline_literal_patterns_and_reports_start_line() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("multi.txt"),
+            "header\nalpha\nbeta\ngamma\nalpha\nbeta\n",
+        )
+        .unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+
+        let (_, resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_files",
+                    "arguments": { "pattern": "alpha\nbeta" }
+                }
+            }))
+            .await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, "multi.txt:2:alpha\nmulti.txt:5:alpha");
     }
 }

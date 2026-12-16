@@ -815,3 +815,179 @@ done
 
     core_task.abort();
 }
+
+/// Verifies `GW-ACC-3` (docs/architecture/boundary.md): exact `request_id` recovery stops on a
+/// pending `outbox.sqlite` match without calling Core, locates delivered attempts on a later
+/// `events.since` page, and reaches an empty page when absent from both stores.
+#[tokio::test]
+async fn gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw_state = dir.path().join("gw-state");
+    let gw_run = dir.path().join("gw-run");
+    let gw_runtime = dir.path().join("gw-runtime");
+    let core_state = dir.path().join("core-state");
+    for d in [&gw_state, &gw_run, &gw_runtime, &core_state] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let core_task = spawn_real_core(&core_state).await;
+    let run_id = "exact-req-recovery-job-1";
+    let now = chrono::Utc::now();
+    let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    core_call(
+        &core_state,
+        "job.create",
+        json!({
+            "id": run_id,
+            "kind": "harness_run",
+            "product": "cli",
+            "model_route": "cli:agy"
+        }),
+    )
+    .await;
+
+    // Seed three delivered requests in Core so exact lookup of exact-delivered-3 must page past
+    // multiple limit=1 pages before matching.
+    for req_id in [
+        "exact-delivered-1",
+        "exact-delivered-2",
+        "exact-delivered-3",
+    ] {
+        core_call(
+            &core_state,
+            "request.record",
+            json!({
+                "request_id": req_id,
+                "job_id": run_id,
+                "account": "default/agy-1",
+                "route": "cli:agy",
+                "model": "gemini-4",
+                "status": 200,
+                "time": now_str,
+                "usage": { "normalized": { "input_tokens": 3, "output_tokens": 1 }, "provider": {} },
+                "meter": { "readings": [], "provider": {} }
+            }),
+        )
+        .await;
+    }
+
+    // Create outbox.sqlite via Gateway::open, then insert one overlap row and one pending-only row.
+    let gw_cfg: symbiotic_gateway::GatewayConfig = serde_json::from_value(json!({
+        "state_dir": gw_state,
+        "core_socket_path": core_state.join("core.sock"),
+        "max_secret_bytes": 65536,
+        "max_header_bytes": 65536,
+        "io_timeout_seconds": 5,
+        "passthrough": {
+            "socket_path": gw_run.join("passthrough.sock"),
+            "max_connections": 16,
+            "routes": []
+        },
+        "cli": {
+            "socket_path": gw_run.join("harness.sock"),
+            "group_readable": false,
+            "max_connections": 16,
+            "runtime_root": gw_runtime,
+            "accounts": [{
+                "tenant": "default",
+                "id": "agy-1",
+                "family": "agy",
+                "driver": "agy-print"
+            }]
+        }
+    }))
+    .unwrap();
+    let gw = symbiotic_gateway::Gateway::open(gw_cfg).unwrap();
+    drop(gw);
+
+    let outbox_conn =
+        rusqlite::Connection::open(dir.path().join("gw-state/outbox.sqlite")).unwrap();
+    for (req_id, status) in [("exact-delivered-2", 200u16), ("exact-pending-4", 504u16)] {
+        let rec = json!({
+            "request_id": req_id,
+            "job_id": run_id,
+            "account": "default/agy-1",
+            "route": "cli:agy",
+            "model": "gemini-4",
+            "status": status,
+            "time": now_str,
+            "usage": null,
+            "meter": { "readings": [], "provider": {} }
+        });
+        outbox_conn
+            .execute(
+                "INSERT INTO outbox(request_id, record) VALUES (?1, ?2)",
+                rusqlite::params![req_id, rec.to_string()],
+            )
+            .unwrap();
+    }
+
+    async fn lookup_exact_request_id(
+        outbox_conn: &rusqlite::Connection,
+        core_state: &Path,
+        req_id: &str,
+    ) -> (Option<(&'static str, Value)>, usize) {
+        let mut stmt = outbox_conn
+            .prepare("SELECT record FROM outbox WHERE request_id = ?1")
+            .unwrap();
+        let pending: Option<String> = stmt.query_row([req_id], |r| r.get(0)).ok();
+        if let Some(raw) = pending {
+            return (Some(("pending", serde_json::from_str(&raw).unwrap())), 0);
+        }
+        let mut after = 0i64;
+        let mut pages = 0usize;
+        loop {
+            let page = core_call(
+                core_state,
+                "events.since",
+                json!({"after": after, "limit": 1}),
+            )
+            .await;
+            pages += 1;
+            let events = page["events"].as_array().unwrap();
+            if events.is_empty() {
+                return (None, pages);
+            }
+            for ev in events {
+                if ev["kind"] == "model.request" && ev["payload"]["request_id"] == req_id {
+                    return (Some(("delivered", ev["payload"].clone())), pages);
+                }
+            }
+            after = page["last_seq"].as_i64().unwrap();
+        }
+    }
+
+    // 1. Pending match in outbox.sqlite stops immediately with zero Core calls.
+    let (pending_hit, pending_pages) =
+        lookup_exact_request_id(&outbox_conn, &core_state, "exact-pending-4").await;
+    assert_eq!(pending_pages, 0);
+    let (pending_store, pending_rec) = pending_hit.expect("pending record must be found in outbox");
+    assert_eq!(pending_store, "pending");
+    assert_eq!(pending_rec["status"], 504);
+
+    // 2. Delivered match absent from outbox is found on a later events.since page without reading to EOF.
+    let (delivered_hit, delivered_pages) =
+        lookup_exact_request_id(&outbox_conn, &core_state, "exact-delivered-3").await;
+    assert!(
+        delivered_pages >= 3,
+        "expected exact-delivered-3 on page >= 3 with limit=1, got {delivered_pages}"
+    );
+    let (delivered_store, delivered_rec) =
+        delivered_hit.expect("delivered record must be found in Core events.since");
+    assert_eq!(delivered_store, "delivered");
+    assert_eq!(delivered_rec["status"], 200);
+    assert_eq!(delivered_rec["request_id"], "exact-delivered-3");
+
+    // 3. Absent request_id pages through the empty page and returns None.
+    let (missing_hit, missing_pages) =
+        lookup_exact_request_id(&outbox_conn, &core_state, "exact-missing-999").await;
+    assert!(missing_hit.is_none());
+    assert!(
+        missing_pages > delivered_pages,
+        "absent request_id must read through empty page after delivered rows"
+    );
+
+    core_task.abort();
+}
