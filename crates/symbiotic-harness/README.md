@@ -47,15 +47,19 @@
   unbounded child output, runs in an isolated process group, and kills the
   entire group on timeout or cancellation.
 - **Gateway relay vs worker command deadline contract:** Gateway's `McpRelay`
-  enforces a hard **120 s** per-call HTTP timeout (`HTTP 504 worker_mcp_timeout`)
-  starting when the JSON-RPC request enters the relay queue. On the worker side,
+  separates body collection from its reply timeout: first it reads and decodes
+  up to **16 MiB** (`MAX_MCP_BODY_BYTES` / `MAX_NDJSON_FRAME_BYTES`) for the
+  request body and outgoing frame without a per-upload deadline (bounded by byte
+  size and the outer invocation timeout); only **after** the encoded JSON-RPC
+  request is accepted onto the worker outbound channel does `McpRelay` start its
+  independent **120 s** reply timer (`HTTP 504 worker_mcp_timeout`). On the worker side,
   `WorkerMcpServer` first acquires a bounded in-flight tool-task permit (up to
   **16** active tool tasks per invocation, `MAX_CONCURRENT_MCP_TASKS`) before
   entering `run_command`, where the `1..=120 s` timer (recommended `<= 110 s`
   or lower when running concurrent tool calls to leave headroom for both permit
   queueing and IPC) starts and bounds **both** waiting for the worker shell lock
   and child execution, preventing stale commands from spawning after their
-  `run_command` budget expires. If `McpRelay`'s independent 120 s enqueue timer
+  `run_command` budget expires. If `McpRelay`'s independent 120 s reply timer
   still expires ahead of the worker budget (due to waiting behind 16 active
   tool-task permits or IPC skew) while the stream remains open,
   `worker_mcp_timeout` takes caller-facing precedence on the MCP channel;

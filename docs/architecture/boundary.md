@@ -219,16 +219,19 @@ commit records are not alternative canonical accounting stores.
   timeouts, disconnects, or interruptions. Reconcile uncertain gateway outcomes using the
   rules below ([Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation)):
   - **By `job_id` (all attempts of an operation or retried HTTP request):**
-    1. **Check `outbox.sqlite` first** and collect all matching pending rows.
-    2. **Always paginate Core `events.since` from `"after": 0` through the empty
-       page (`"events": []`)** — even when pending rows exist — matching
+    1. **Target the affected gateway instance's configured `state_dir/outbox.sqlite` and matching Core state directory first:** capture, print, and retain one full pending snapshot (`seq`, `request_id`, complete `record` JSON) before contacting Core so local receipts remain visible and reusable even when Core is slow or unreachable.
+    2. **Paginate Core `events.since` from `"after": 0` through the empty
+       page (`"events": []`) with bounded subprocess timeout** — even when pending rows exist — matching
        `kind == "model.request"` and `payload.job_id`, advancing `"after"` to
        each page's `"last_seq"` (accepted lead decision: full `events.since`
        scan is intentional for infrequent manual incident recovery so PR `#232`
        does not widen Core's RPC surface; indexed `job_id`/`request_id` query
-       APIs remain a standalone future Core enhancement).
-    3. **Deduplicate by `request_id`** across both stores so every attempt
-       (already delivered or still pending) is counted once.
+       APIs remain a standalone future Core enhancement). If Core fails or times
+       out, report the scan as incomplete (`Core delivered records remain unchecked`)
+       rather than treating pending-only output as exhaustive.
+    3. **Deduplicate by `request_id`** across the Step-1 pending snapshot and
+       completed Core scan so every attempt (already delivered or still pending)
+       is counted once.
   - **By exact `request_id` (single attempt lookup):** check pending
     `outbox.sqlite` first (stop if found); otherwise paginate Core
     `events.since` from `"after": 0` and stop at the matching
@@ -319,16 +322,22 @@ commit records are not alternative canonical accounting stores.
     `POST /agent/streams/harness` (already open with HTTP `200`
     `application/x-ndjson`) emits a terminal `ServerFrame::Error { code:
     "quota_exhausted", ... }` NDJSON frame on the stream while persisting
-    `status: 402` (`refused: "quota_exhausted"`) and the attributed account's
-    resolved `default_model` in `RequestRecord`, remaining closed until the
-    applicable window reopens via `window_reset` (when `resets_at` passes), a
-    newer `below_limit` reading, or a Core `allow_over_limit` decision;
+    `status: 402` (`refused: "quota_exhausted"`) in `RequestRecord` with
+    `model` resolved in priority order: (1) caller-requested `invoke.model` when
+    provided, (2) otherwise the attributed exhausted account's configured
+    `default_model` (kept paired with that first exhausted account across
+    heterogeneous exhausted pools in [`cli/mod.rs`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1181-L1185)),
+    (3) otherwise the provider `family` label (`"codex"`). The account gate
+    remains closed until all exhausted `codex.*` windows reopen via
+    `window_reset` (when `resets_at` passes), a newer `below_limit` reading, or
+    a Core `allow_over_limit` decision;
     completed native attempts emit usage-bearing receipts to pass daily
     `reconcile`, while completed turns reporting no provider usage emit
     `usage: null` so Core `reconcile` surfaces them in
     `requests.without_usage` — verified directly at the native CLI + real Core
-    boundary for Core `allow_over_limit` allowance, heterogeneous exhausted-pool
-    `default_model` pairing, and daily `reconcile` by
+    boundary for Core `allow_over_limit` allowance, explicit omitted-model /
+    heterogeneous exhausted-pool `default_model` pairing (priority 2), and
+    daily `reconcile` by
     [`gateway_cli_codex_real_core_refusal_allowance_and_reconcile`](../../crates/symbiotic-gateway/tests/cli_real_core.rs#L69-L502)
     and for empty CLI usage -> `usage: null` -> `requests.without_usage` by
     [`records::tests::request_records_cli_empty_usage_maps_to_none`](../../crates/symbiotic-gateway/src/records.rs#L726-L744)
