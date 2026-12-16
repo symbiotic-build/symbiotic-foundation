@@ -21,10 +21,14 @@ use protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use thiserror::Error;
@@ -347,7 +351,7 @@ impl WorkerMcpServer {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, content.as_bytes())?;
+        write_file_atomically(&path, content.as_bytes())?;
         Ok(format!("wrote {} bytes to {raw}", content.len()))
     }
 
@@ -401,12 +405,12 @@ impl WorkerMcpServer {
                 "edit_file exceeds 2 MiB cap".into(),
             ));
         }
-        fs::write(&path, updated.as_bytes())?;
+        write_file_atomically(&path, updated.as_bytes())?;
         Ok(format!("edited {raw}"))
     }
 
     fn tool_list_dir(&self, args: &Value) -> Result<String> {
-        let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+        let raw = parse_optional_path(args, "list_dir")?;
         let path = self.jail.resolve_existing(raw)?;
         if !path.is_dir() {
             return Err(HarnessError::Workspace(format!("not_a_directory: {raw}")));
@@ -451,7 +455,7 @@ impl WorkerMcpServer {
                 "search_files requires non-empty 'pattern'".into(),
             ));
         }
-        let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+        let raw = parse_optional_path(args, "search_files")?;
         let base = self.jail.resolve_existing(raw)?;
         let mut output = String::new();
         let mut stats = SearchStats::default();
@@ -605,8 +609,11 @@ impl WorkerMcpServer {
             return Err(HarnessError::Workspace("shell_tool_disabled".into()));
         }
         let (command, timeout_secs) = parse_run_command_args(args)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
-        let _lock = self.cmd_lock.lock().await;
+        let _lock = tokio::time::timeout_at(deadline, self.cmd_lock.lock())
+            .await
+            .map_err(|_| HarnessError::Workspace("command_timed_out".into()))?;
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg("-c")
             .arg(command)
@@ -646,7 +653,7 @@ impl WorkerMcpServer {
             Ok::<_, std::io::Error>((status, out_bytes, out_trunc, err_bytes, err_trunc))
         };
 
-        let result = tokio::time::timeout(Duration::from_secs(timeout_secs), wait_fut).await;
+        let result = tokio::time::timeout_at(deadline, wait_fut).await;
         match result {
             Ok(Ok((status, out_bytes, out_trunc, err_bytes, err_trunc))) => {
                 pg_guard.disarm();
@@ -701,6 +708,70 @@ pub fn parse_run_command_args(args: &Value) -> Result<(&str, u64)> {
         }
     };
     Ok((command, timeout_secs))
+}
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    struct TempCleanup(Option<PathBuf>);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            if let Some(tmp) = self.0.take() {
+                let _ = fs::remove_file(tmp);
+            }
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| HarnessError::Workspace("target file has no parent directory".into()))?;
+    let existing_perms = fs::symlink_metadata(path).ok().map(|m| m.permissions());
+
+    let mut file_and_path = None;
+    for _ in 0..64 {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".symbiotic-tmp-{}-{seq}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                file_and_path = Some((file, candidate));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let (mut file, tmp_path) = file_and_path.ok_or_else(|| {
+        HarnessError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted unique temporary filenames",
+        ))
+    })?;
+    let mut cleanup = TempCleanup(Some(tmp_path.clone()));
+
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    if let Some(perms) = existing_perms {
+        fs::set_permissions(&tmp_path, perms)?;
+    }
+    fs::rename(&tmp_path, path)?;
+    cleanup.0 = None;
+    Ok(())
+}
+
+fn parse_optional_path<'a>(args: &'a Value, tool: &str) -> Result<&'a str> {
+    match args.get("path") {
+        None => Ok("."),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(_) => Err(HarnessError::Workspace(format!(
+            "{tool} 'path' must be a string"
+        ))),
+    }
 }
 
 fn parse_positive_line_bound(args: &Value, key: &str) -> Result<Option<usize>> {
@@ -1777,5 +1848,267 @@ mod tests {
             let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
             assert!(!msg.contains("l4"), "must not return full file for {bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn directory_tools_reject_non_string_path_and_default_only_when_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(dir.path().join("root.txt"), "needle\n").unwrap();
+        fs::write(sub.join("nested.txt"), "needle\n").unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+
+        for (tool, extra_args) in [
+            ("list_dir", json!({})),
+            ("search_files", json!({"pattern": "needle"})),
+        ] {
+            let mut omitted = extra_args.as_object().unwrap().clone();
+            let (_, resp) = srv
+                .handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": Value::Object(omitted.clone()) }
+                }))
+                .await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(false),
+                "{tool} omitted failed: {resp}"
+            );
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("root.txt"),
+                "expected root scope for {tool}, got: {text}"
+            );
+
+            omitted.insert("path".into(), json!("sub"));
+            let (_, sub_resp) = srv
+                .handle_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": Value::Object(omitted.clone()) }
+                }))
+                .await;
+            assert_eq!(
+                sub_resp["result"]["isError"],
+                json!(false),
+                "{tool} sub failed: {sub_resp}"
+            );
+            let sub_text = sub_resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                !sub_text.contains("root.txt"),
+                "{tool} sub leaked root: {sub_text}"
+            );
+
+            for bad_path in [
+                json!(["sub"]),
+                json!(123),
+                json!(true),
+                json!({}),
+                json!(null),
+            ] {
+                let mut bad_args = extra_args.as_object().unwrap().clone();
+                bad_args.insert("path".into(), bad_path.clone());
+                let (_, err_resp) = srv
+                    .handle_rpc(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": Value::Object(bad_args) }
+                    }))
+                    .await;
+                assert_eq!(
+                    err_resp["result"]["isError"],
+                    json!(true),
+                    "{tool} must reject non-string path {bad_path}, got: {err_resp}"
+                );
+                let err_msg = err_resp["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    err_msg.contains("'path' must be a string"),
+                    "unexpected message for {tool} with {bad_path}: {err_msg}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.sh");
+        fs::write(&target, "v1\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+
+        #[cfg(unix)]
+        let ino_before = fs::metadata(&target).unwrap().ino();
+
+        let (_, edit_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "edit_file",
+                    "arguments": { "path": "target.sh", "target": "v1", "replacement": "v2" }
+                }
+            }))
+            .await;
+        assert_eq!(edit_resp["result"]["isError"], json!(false), "{edit_resp}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "v2\n");
+        #[cfg(unix)]
+        {
+            let meta_after_edit = fs::metadata(&target).unwrap();
+            assert_eq!(meta_after_edit.permissions().mode() & 0o777, 0o755);
+            assert_ne!(
+                meta_after_edit.ino(),
+                ino_before,
+                "edit_file must replace via rename (new inode), not in-place truncate"
+            );
+        }
+
+        #[cfg(unix)]
+        let ino_after_edit = fs::metadata(&target).unwrap().ino();
+
+        let (_, write_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_file",
+                    "arguments": { "path": "target.sh", "content": "v3\n" }
+                }
+            }))
+            .await;
+        assert_eq!(
+            write_resp["result"]["isError"],
+            json!(false),
+            "{write_resp}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "v3\n");
+        #[cfg(unix)]
+        {
+            let meta_after_write = fs::metadata(&target).unwrap();
+            assert_eq!(meta_after_write.permissions().mode() & 0o777, 0o755);
+            assert_ne!(
+                meta_after_write.ino(),
+                ino_after_edit,
+                "write_file must replace via rename (new inode), not in-place truncate"
+            );
+        }
+
+        // Replacing an existing directory fails on rename without corrupting it and leaves no temp file.
+        let blocked_dir = dir.path().join("blocked_dir");
+        fs::create_dir_all(&blocked_dir).unwrap();
+        let (_, dir_err) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_file",
+                    "arguments": { "path": "blocked_dir", "content": "nope" }
+                }
+            }))
+            .await;
+        assert_eq!(dir_err["result"]["isError"], json!(true), "{dir_err}");
+        assert!(blocked_dir.is_dir());
+
+        #[cfg(unix)]
+        {
+            let locked = dir.path().join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            let locked_file = locked.join("keep.txt");
+            fs::write(&locked_file, "keep-content\n").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            let can_write_readonly = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(locked.join("probe"))
+                .is_ok();
+            if !can_write_readonly {
+                let (_, locked_err) = srv
+                    .handle_rpc(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "write_file",
+                            "arguments": { "path": "locked/keep.txt", "content": "clobbered" }
+                        }
+                    }))
+                    .await;
+                assert_eq!(locked_err["result"]["isError"], json!(true), "{locked_err}");
+                assert_eq!(fs::read_to_string(&locked_file).unwrap(), "keep-content\n");
+            }
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_file(locked.join("probe"));
+        }
+
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".symbiotic-tmp-"),
+                "stale temp file left behind: {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_command_timeout_bounds_shell_lock_wait_without_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+        let sentinel = dir.path().join("should-not-exist.txt");
+
+        let hold_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "run_command",
+                "arguments": { "command": "sleep 2", "timeout_secs": 5 }
+            }
+        });
+        let hold_fut = srv.handle_rpc(&hold_req);
+        let queued_fut = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            srv.handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_command",
+                    "arguments": {
+                        "command": "printf late > should-not-exist.txt",
+                        "timeout_secs": 1
+                    }
+                }
+            }))
+            .await
+        };
+
+        let ((_, hold_resp), (_, queued_resp)) = tokio::join!(hold_fut, queued_fut);
+        assert_eq!(hold_resp["result"]["isError"], json!(false), "{hold_resp}");
+        assert_eq!(
+            queued_resp["result"]["isError"],
+            json!(true),
+            "queued command must time out waiting on cmd_lock: {queued_resp}"
+        );
+        let msg = queued_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(msg.contains("command_timed_out"), "unexpected error: {msg}");
+        assert!(
+            !sentinel.exists(),
+            "timed-out queued command must not spawn after its worker budget expired"
+        );
     }
 }

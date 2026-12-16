@@ -266,14 +266,16 @@ commit records are not alternative canonical accounting stores.
   [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
 
   **Gateway accounting requirements and verification basis (reciprocal links):**
-  - `GW-ACC-1` (**Active** · *Code & socket test*): Every completed native
-    CLI/MCP invocation commits its post-attempt `RequestRecord` to `outbox.sqlite`
-    (`insert_durable`) before returning `ServerFrame::Completed`, returning
-    `receipt_persist_failed` with the generated `request_id` if persistence fails —
-    verified by
-    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3284-L3356)
+  - `GW-ACC-1` (**Active** · *Code & socket test*): Every native CLI/MCP
+    invocation commits its post-attempt `RequestRecord` to `outbox.sqlite`
+    (`insert_durable`) before returning `ServerFrame::Completed` or terminal
+    driver/timeout/shutdown failures, returning `receipt_persist_failed` with
+    the generated `request_id` (and propagating `StateUnavailable` from clean
+    shutdown drain) if persistence fails — verified by
+    [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3312-L3387),
+    [`cli::tests::gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure`](../../crates/symbiotic-gateway/src/cli/mod.rs#L3390-L3512),
     and
-    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2153-L2413).
+    [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2180-L2441).
   - `GW-ACC-2` (**Active** · *Fixture integration against `symbiotic-core-service`*):
     Codex native accounts check Core weekly quota-window gating, enforce
     `402 quota_exhausted` refusals until `allow_over_limit` is answered in Core,
