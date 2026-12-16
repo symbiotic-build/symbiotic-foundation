@@ -7,32 +7,43 @@ use symbiotic_harness::{HarnessError, encode_ndjson_line};
 
 #[test]
 fn encode_ndjson_line_accepted_limit_stays_within_frame_plus_newline_bound() {
-    // Fill payload capacity via many short serialized fragments so capacity doubles
-    // (64 -> ... -> 8 MiB -> 16 MiB) and lands exactly on MAX_NDJSON_FRAME_BYTES
-    // with zero spare capacity before push_newline() writes `\n`.
-    let chunk = "abcd";
-    let base = ClientFrame::McpResponse {
+    // Size a tiny envelope once, then build one string of short chunked writes
+    // separated by `\n` escapes so BoundedVecWriter doubles capacity (64 -> ... ->
+    // 8 MiB -> 16 MiB) and lands on exact MAX_NDJSON_FRAME_BYTES with zero spare
+    // capacity before push_newline() appends `\n`.
+    let template = ClientFrame::McpResponse {
         id: "exact-1".into(),
         status: 200,
         body: json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "result": { "items": vec![chunk; 2_000_000], "pad": "" }
+            "result": { "text": "" }
         }),
     };
-    let base_len = encode_ndjson_line(&base).unwrap().len() - 1;
+    let base_len = encode_ndjson_line(&template).unwrap().len() - 1;
     assert!(
         base_len < MAX_NDJSON_FRAME_BYTES,
         "base_len={base_len} unexpectedly exceeded frame limit"
     );
     let rem = MAX_NDJSON_FRAME_BYTES - base_len;
+    let full_chunks = rem / 32;
+    let tail = rem % 32;
+    let mut chunk = "a".repeat(30);
+    chunk.push('\n');
+    let mut text = String::with_capacity(full_chunks * chunk.len() + tail);
+    for _ in 0..full_chunks {
+        text.push_str(&chunk);
+    }
+    for _ in 0..tail {
+        text.push('a');
+    }
     let exact = ClientFrame::McpResponse {
         id: "exact-1".into(),
         status: 200,
         body: json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "result": { "items": vec![chunk; 2_000_000], "pad": "x".repeat(rem) }
+            "result": { "text": text }
         }),
     };
 
