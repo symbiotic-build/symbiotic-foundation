@@ -180,6 +180,7 @@ pub(crate) fn validate(
             || !valid_family(&acc.family)
             || acc.max_in_flight == 0
             || acc.max_in_flight > Semaphore::MAX_PERMITS
+            || chrono::Duration::from_std(Duration::from_secs(acc.cooldown_secs)).is_err()
         {
             return Err(GatewayError::InvalidRequest);
         }
@@ -207,9 +208,37 @@ pub(crate) fn validate(
     Ok(())
 }
 
+struct CooldownGuard {
+    local_until: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+}
+
+impl CooldownGuard {
+    fn new() -> Self {
+        Self {
+            local_until: Mutex::new(None),
+        }
+    }
+
+    fn note_local_until(&self, target: chrono::DateTime<chrono::Utc>) {
+        let mut guard = self.local_until.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(match *guard {
+            Some(existing) if existing > target => existing,
+            _ => target,
+        });
+    }
+
+    fn is_active(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.local_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| until > now)
+    }
+}
+
 struct AccountSlot {
     config: CliAccountConfig,
     admission: AccountAdmission,
+    cooldown_guard: Arc<CooldownGuard>,
 }
 
 /// Runtime-backed CLI account pool delegating concurrency slots and durable cooldowns to
@@ -218,42 +247,63 @@ struct AccountSlot {
 pub(crate) struct CliPool {
     slots: Arc<Vec<AccountSlot>>,
     cursor: Arc<AtomicUsize>,
+    cooldown_persist_failed: Arc<AtomicBool>,
 }
 
 /// Active lease holding a runtime semaphore permit for a selected CLI account.
 pub(crate) struct CliLease {
     pub account: CliAccountConfig,
     admission: AccountAdmission,
+    cooldown_guard: Arc<CooldownGuard>,
+    pool_cooldown_failed: Arc<AtomicBool>,
     permit: Option<OwnedSemaphorePermit>,
     pub claude_json_schema: Option<String>,
 }
 
 impl CliLease {
-    /// Release the slot and update durable cooldown monotonically on failure.
-    /// Sibling in-flight successes never erase a later failure cooldown already recorded.
+    /// Hold the account slot across durable cooldown persistence on failure and surface
+    /// storage errors so Gateway refuses further admission until storage recovers.
     pub async fn finish(
         mut self,
         success: bool,
         cooldown_override: Option<Duration>,
         now: chrono::DateTime<chrono::Utc>,
-    ) {
-        self.permit.take();
+    ) -> Result<(), String> {
+        let mut persist_result = Ok(());
         if !success {
             let dur = cooldown_override
                 .unwrap_or_else(|| Duration::from_secs(self.account.cooldown_secs));
-            if !dur.is_zero()
-                && let Ok(delta) = chrono::Duration::from_std(dur)
-            {
-                let target = now + delta;
-                if let Err(err) = self.admission.note_cooldown(target).await {
-                    tracing::warn!(
-                        account = %self.account.id,
-                        error = %err,
-                        "failed to persist cli account cooldown"
-                    );
+            if !dur.is_zero() {
+                match chrono::Duration::from_std(dur)
+                    .ok()
+                    .and_then(|delta| now.checked_add_signed(delta))
+                {
+                    None => {
+                        self.pool_cooldown_failed.store(true, Ordering::Release);
+                        tracing::error!(
+                            account = %self.account.id,
+                            cooldown_secs = dur.as_secs(),
+                            "cli account cooldown duration overflow; halting admission"
+                        );
+                        persist_result = Err("cooldown_duration_overflow".to_string());
+                    }
+                    Some(target) => {
+                        self.cooldown_guard.note_local_until(target);
+                        if let Err(err) = self.admission.note_cooldown(target).await {
+                            self.pool_cooldown_failed.store(true, Ordering::Release);
+                            tracing::error!(
+                                account = %self.account.id,
+                                error = %err,
+                                "failed to persist cli account cooldown; halting admission"
+                            );
+                            persist_result = Err(err.to_string());
+                        }
+                    }
                 }
             }
         }
+        self.permit.take();
+        persist_result
     }
 }
 
@@ -273,12 +323,18 @@ impl CliPool {
             slots.push(AccountSlot {
                 config: acc.clone(),
                 admission,
+                cooldown_guard: Arc::new(CooldownGuard::new()),
             });
         }
         Ok(Self {
             slots: Arc::new(slots),
             cursor: Arc::new(AtomicUsize::new(0)),
+            cooldown_persist_failed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub(crate) fn is_cooldown_persist_failed(&self) -> bool {
+        self.cooldown_persist_failed.load(Ordering::Acquire)
     }
 
     /// Select an eligible account slot, checking mode, schema, argv bounds, quota gate, and cooldown.
@@ -292,6 +348,14 @@ impl CliPool {
             return Err((
                 "family_not_configured",
                 format!("no accounts configured for family {}", req.family),
+                None,
+            ));
+        }
+        if self.is_cooldown_persist_failed() {
+            return Err((
+                "cooldown_persist_failed",
+                "dispatch refused: durable cooldown persistence previously failed; admission halted until gateway storage recovery"
+                    .to_string(),
                 None,
             ));
         }
@@ -344,9 +408,16 @@ impl CliPool {
             }
             saw_quota_open = true;
 
-            if let Ok(Some(until)) = slot.admission.cooldown_until().await
-                && until > now
-            {
+            if slot.cooldown_guard.is_active(now) {
+                saw_non_quota_rejection = true;
+                continue;
+            }
+            let on_cooldown = match slot.admission.cooldown_until().await {
+                Ok(Some(until)) => until > now,
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if on_cooldown {
                 saw_non_quota_rejection = true;
                 continue;
             }
@@ -383,12 +454,23 @@ impl CliPool {
                 }
             }
             if let Ok(_gate) = slot.admission.send_gate().await {
+                if self.is_cooldown_persist_failed() {
+                    drop(_gate);
+                    drop(permit);
+                    return Err((
+                        "cooldown_persist_failed",
+                        "dispatch refused: durable cooldown persistence previously failed; admission halted until gateway storage recovery"
+                            .to_string(),
+                        None,
+                    ));
+                }
                 let check_now = (records.clock)();
-                let on_cooldown = match slot.admission.cooldown_until().await {
-                    Ok(Some(until)) => until > check_now,
-                    Ok(None) => false,
-                    Err(_) => true,
-                };
+                let on_cooldown = slot.cooldown_guard.is_active(check_now)
+                    || match slot.admission.cooldown_until().await {
+                        Ok(Some(until)) => until > check_now,
+                        Ok(None) => false,
+                        Err(_) => true,
+                    };
                 if on_cooldown {
                     saw_non_quota_rejection = true;
                     drop(_gate);
@@ -420,6 +502,8 @@ impl CliPool {
             return Ok(CliLease {
                 account: slot.config.clone(),
                 admission: slot.admission.clone(),
+                cooldown_guard: slot.cooldown_guard.clone(),
+                pool_cooldown_failed: self.cooldown_persist_failed.clone(),
                 permit: Some(permit),
                 claude_json_schema,
             });
@@ -814,7 +898,10 @@ async fn handle_request(
             {
                 Ok(()) => false,
                 Err((code, message)) => {
-                    let persist_failed = code == "receipt_persist_failed";
+                    let persist_failed = matches!(
+                        code.as_str(),
+                        "receipt_persist_failed" | "cooldown_persist_failed"
+                    );
                     let _ = tx.send(ServerFrame::Error { code, message }).await;
                     persist_failed
                 }
@@ -1141,11 +1228,25 @@ async fn run_invocation_stream(
     }
 
     if let Ok(_gate) = lease.admission.send_gate().await {
-        let on_cooldown = match lease.admission.cooldown_until().await {
-            Ok(Some(until)) => until > (state.records.clock)(),
-            Ok(None) => false,
-            Err(_) => true,
-        };
+        if state.pool.is_cooldown_persist_failed() {
+            reader_task.abort();
+            cancel_monitor.abort();
+            drop(_gate);
+            drop(relay);
+            drop(lease);
+            return Err((
+                "cooldown_persist_failed".to_string(),
+                "dispatch refused: durable cooldown persistence previously failed; admission halted until gateway storage recovery"
+                    .to_string(),
+            ));
+        }
+        let check_now = (state.records.clock)();
+        let on_cooldown = lease.cooldown_guard.is_active(check_now)
+            || match lease.admission.cooldown_until().await {
+                Ok(Some(until)) => until > check_now,
+                Ok(None) => false,
+                Err(_) => true,
+            };
         if on_cooldown {
             let account_id = lease.account.id.clone();
             reader_task.abort();
@@ -1233,6 +1334,7 @@ async fn run_invocation_stream(
         .or_else(|| lease.account.default_model.clone())
         .unwrap_or_else(|| invoke.family.clone());
     let record_account = lease.account.record_account();
+    let account_id = lease.account.id.clone();
     let now = (state.records.clock)();
 
     match result {
@@ -1267,15 +1369,30 @@ async fn run_invocation_stream(
                 Err(_) => false,
             };
             if !persisted {
-                lease.finish(false, None, now).await;
+                let cooldown_detail = match lease.finish(false, None, now).await {
+                    Ok(()) => String::new(),
+                    Err(err) => {
+                        format!(
+                            "; durable cooldown persistence also failed for account {account_id} ({err})"
+                        )
+                    }
+                };
                 return Err((
                     "receipt_persist_failed".to_string(),
                     format!(
-                        "provider completed request_id={request_id} but durable outbox persistence failed; outcome uncertain — inspect workspace and provider logs before retrying"
+                        "provider completed request_id={request_id} but durable outbox persistence failed{cooldown_detail}; outcome uncertain — inspect workspace and provider logs before retrying"
                     ),
                 ));
             }
-            lease.finish(succeeded, None, now).await;
+            if let Err(err) = lease.finish(succeeded, None, now).await {
+                return Err((
+                    "cooldown_persist_failed".to_string(),
+                    format!(
+                        "provider finished with status={} (request_id={request_id}), but durable cooldown persistence failed for account {account_id} ({err}); admission halted until gateway recovery",
+                        outcome.status
+                    ),
+                ));
+            }
             let _ = tx
                 .send(ServerFrame::Completed {
                     status: outcome.status,
@@ -1313,17 +1430,30 @@ async fn run_invocation_stream(
                     .is_ok(),
                 Err(_) => false,
             };
-            lease.finish(false, None, now).await;
-            if persisted {
-                Err((failure.code.to_string(), failure.message))
-            } else {
-                Err((
+            let cooldown_err = lease.finish(false, None, now).await.err();
+            match (persisted, cooldown_err) {
+                (true, None) => Err((failure.code.to_string(), failure.message)),
+                (true, Some(err)) => Err((
+                    "cooldown_persist_failed".to_string(),
+                    format!(
+                        "{}; durable cooldown persistence failed for account {account_id} (request_id={request_id}, {err}); admission halted until gateway recovery",
+                        failure.message
+                    ),
+                )),
+                (false, None) => Err((
                     "receipt_persist_failed".to_string(),
                     format!(
                         "{}; durable outbox persistence failed for request_id={request_id}; outcome uncertain — inspect workspace and provider logs before retrying",
                         failure.message
                     ),
-                ))
+                )),
+                (false, Some(err)) => Err((
+                    "receipt_persist_failed".to_string(),
+                    format!(
+                        "{}; durable outbox persistence failed for request_id={request_id} and durable cooldown persistence failed for account {account_id} ({err}); outcome uncertain — inspect workspace and provider logs before retrying",
+                        failure.message
+                    ),
+                )),
             }
         }
     }
@@ -3796,6 +3926,289 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
         assert!(
             matches!(srv_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
             "clean shutdown must return StateUnavailable when quota refusal receipt failed to persist"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_slot_remains_held_while_cooldown_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let fake_agy = dir.path().join("fake-agy-fail.sh");
+        fs::write(&fake_agy, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_sock = dir.path().join("harness.sock");
+        let mut acc = test_account("a1", DriverKind::AgyPrint);
+        acc.max_in_flight = 1;
+        acc.cooldown_secs = 60;
+        acc.binary = Some(fake_agy);
+        let cli_cfg = CliConfig {
+            socket_path: cli_sock.clone(),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![acc],
+        };
+        let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
+        let gateway = Gateway::open(gw_cfg).unwrap();
+        let cli_state = gateway.cli_state().unwrap();
+        let outbox_path = gateway.config().state_dir.join("outbox.sqlite");
+        let queue_path = gateway
+            .config()
+            .state_dir
+            .join(symbiotic_ai_runtime::QUEUE_DATABASE);
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(serve_until(
+            gateway,
+            listener,
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+            false,
+        ));
+
+        let lock_conn = rusqlite::Connection::open(&queue_path).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let call_sock = cli_sock.clone();
+        let call_ws = ws.clone();
+        let call1 = tokio::spawn(async move {
+            HarnessClient::invoke(
+                &call_sock,
+                &call_ws,
+                Some("job-cooldown-slot-hold"),
+                InvokeRequest {
+                    family: "agy".into(),
+                    model: None,
+                    mode: Mode::Stateless,
+                    prompt: "fail-once".into(),
+                    system_prompt_append: None,
+                    json_schema: None,
+                    timeout_secs: Some(10),
+                    mcp_tools: vec![],
+                },
+            )
+            .await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut reached_cooldown_write = false;
+        while tokio::time::Instant::now() < deadline {
+            let outbox_rows: i64 = rusqlite::Connection::open(&outbox_path)
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))
+                        .ok()
+                })
+                .unwrap_or(0);
+            if outbox_rows == 1
+                && tokio::time::timeout(
+                    Duration::from_millis(20),
+                    cli_state.pool.slots[0].admission.send_gate(),
+                )
+                .await
+                .is_err()
+            {
+                reached_cooldown_write = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reached_cooldown_write,
+            "expected invocation to reach note_cooldown holding send_gate against locked queue.sqlite"
+        );
+
+        let available_during_write = cli_state.pool.slots[0].admission.available().unwrap();
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        drop(lock_conn);
+
+        assert_eq!(
+            available_during_write, 0,
+            "account slot must remain held until durable cooldown persistence completes"
+        );
+
+        let err1 = call1
+            .await
+            .unwrap()
+            .expect_err("failing CLI invocation must surface driver_failed");
+        assert!(
+            err1.to_string().contains("driver_failed"),
+            "expected driver_failed, got: {err1}"
+        );
+        assert_eq!(
+            cli_state.pool.slots[0].admission.available().unwrap(),
+            1,
+            "slot must be released once cooldown write finishes"
+        );
+
+        let err2 = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-after-cooldown-persisted"),
+            InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "blocked-by-cooldown".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .expect_err("account on persisted cooldown must refuse subsequent dispatch");
+        assert!(
+            err2.to_string().contains("account_unavailable"),
+            "expected account_unavailable on cooldown, got: {err2}"
+        );
+
+        let _ = stop_tx.send(());
+        srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let invocations_log = dir.path().join("invocations.log");
+        let fake_agy = dir.path().join("fake-agy-cooldown-fail.sh");
+        let script = format!(
+            r#"#!/bin/sh
+cat >/dev/null
+echo ran >> "{log}"
+count=$(wc -l < "{log}")
+if [ "$count" -eq 1 ]; then
+  exit 1
+fi
+printf '%s\n' '{{"event":"complete","status":"success","response":"should never run"}}'
+"#,
+            log = invocations_log.display()
+        );
+        fs::write(&fake_agy, script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_sock = dir.path().join("harness.sock");
+        let mut acc = test_account("a1", DriverKind::AgyPrint);
+        acc.max_in_flight = 1;
+        acc.cooldown_secs = 60;
+        acc.binary = Some(fake_agy);
+        let cli_cfg = CliConfig {
+            socket_path: cli_sock.clone(),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![acc],
+        };
+        let gw_cfg = base_gateway_config(dir.path(), cli_cfg);
+        let gateway = Gateway::open(gw_cfg).unwrap();
+        let outbox_path = gateway.config().state_dir.join("outbox.sqlite");
+        let queue_conn = rusqlite::Connection::open(
+            gateway
+                .config()
+                .state_dir
+                .join(symbiotic_ai_runtime::QUEUE_DATABASE),
+        )
+        .unwrap();
+        queue_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_cooldown_insert BEFORE INSERT ON queue_cooldowns BEGIN SELECT RAISE(ABORT, 'simulated queue disk full'); END;",
+            )
+            .unwrap();
+        drop(queue_conn);
+
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(serve_until(
+            gateway,
+            listener,
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+            false,
+        ));
+
+        let err1 = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-cooldown-write-fail-1"),
+            InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "first".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .expect_err(
+            "failed cooldown persistence must fail the invocation with cooldown_persist_failed",
+        );
+        let msg1 = err1.to_string();
+        assert!(
+            msg1.contains("cooldown_persist_failed")
+                && msg1.contains("durable cooldown persistence failed")
+                && msg1.contains("request_id=cli-"),
+            "expected cooldown_persist_failed with request_id, got: {msg1}"
+        );
+
+        let outbox_conn = rusqlite::Connection::open(&outbox_path).unwrap();
+        let status_row: (i64, String) = outbox_conn
+            .query_row(
+                "SELECT json_extract(record, '$.status'), request_id FROM outbox",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status_row.0, 502);
+        drop(outbox_conn);
+
+        let err2 = HarnessClient::invoke(
+            &cli_sock,
+            &ws,
+            Some("job-cooldown-write-fail-2"),
+            InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "second".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+        .expect_err("subsequent dispatch must be refused once cooldown persistence failed");
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("cooldown_persist_failed") && msg2.contains("dispatch refused"),
+            "expected pre-dispatch cooldown_persist_failed refusal, got: {msg2}"
+        );
+        assert_eq!(
+            fs::read_to_string(&invocations_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "second dispatch must never spawn CLI after cooldown persistence failure"
+        );
+
+        let _ = stop_tx.send(());
+        assert!(
+            matches!(srv_task.await.unwrap(), Err(GatewayError::StateUnavailable)),
+            "clean shutdown must return StateUnavailable after cooldown persistence failure"
         );
     }
 }
