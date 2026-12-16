@@ -39,6 +39,7 @@ const MAX_FILE_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_SEARCH_FILES: usize = 2000;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_SEARCH_ENCODED_BYTES: usize = MAX_NDJSON_FRAME_BYTES - 4096;
 const MAX_CONCURRENT_MCP_TASKS: usize = 16;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_CMD_TIMEOUT_SECS: u64 = 120;
@@ -49,6 +50,9 @@ pub enum HarnessError {
     /// Invalid request or CLI input.
     #[error("invalid_input:{0}")]
     InvalidInput(String),
+    /// Encoded tool response exceeds the frame limit before full allocation.
+    #[error("tool_response_too_large")]
+    ResponseTooLarge,
     /// Wire protocol or remote stream failure.
     #[error("protocol_error:{0}")]
     Protocol(String),
@@ -249,6 +253,9 @@ impl WorkerMcpServer {
                         "content": [{ "type": "text", "text": text }],
                         "isError": false,
                     })),
+                    Err(HarnessError::ResponseTooLarge) => {
+                        Err((-32000, "tool_response_too_large".to_string()))
+                    }
                     Err(err) => Ok(json!({
                         "content": [{ "type": "text", "text": err.to_string() }],
                         "isError": true,
@@ -405,6 +412,15 @@ impl WorkerMcpServer {
     }
 
     fn tool_search_files(&self, args: &Value) -> Result<String> {
+        let mut stats = SearchStats::default();
+        self.tool_search_files_with_stats(args, &mut stats)
+    }
+
+    fn tool_search_files_with_stats(
+        &self,
+        args: &Value,
+        stats: &mut SearchStats,
+    ) -> Result<String> {
         let pattern = args
             .get("pattern")
             .and_then(Value::as_str)
@@ -416,31 +432,41 @@ impl WorkerMcpServer {
         }
         let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let base = self.jail.resolve_existing(raw)?;
-        let mut matches = Vec::new();
-        let mut stats = SearchStats::default();
-        self.search_walk(&base, pattern, &mut matches, &mut stats)?;
-        let mut output = matches.join("\n");
+        let mut output = String::new();
+        self.search_walk(&base, pattern, &mut output, stats)?;
         if stats.hit_match_limit || stats.hit_file_limit || stats.skipped_files > 0 {
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(&format!(
+            let footer = format!(
                 "[search incomplete: matches={}, files_scanned={}, hit_match_limit={}, hit_file_limit={}, skipped_files={}, excluded_dirs_skipped={}]",
-                matches.len(),
+                stats.match_count,
                 stats.scanned_files,
                 stats.hit_match_limit,
                 stats.hit_file_limit,
                 stats.skipped_files,
                 stats.skipped_excluded_dirs
-            ));
-        } else if stats.skipped_excluded_dirs > 0 {
+            );
+            let add_encoded = (if output.is_empty() { 0 } else { 2 }) + json_escaped_len(&footer);
+            if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
+                return Err(HarnessError::ResponseTooLarge);
+            }
             if !output.is_empty() {
                 output.push('\n');
             }
-            output.push_str(&format!(
+            output.push_str(&footer);
+            stats.encoded_bytes += add_encoded;
+        } else if stats.skipped_excluded_dirs > 0 {
+            let footer = format!(
                 "[search scope note: excluded_dirs_skipped={} (.git, target)]",
                 stats.skipped_excluded_dirs
-            ));
+            );
+            let add_encoded = (if output.is_empty() { 0 } else { 2 }) + json_escaped_len(&footer);
+            if stats.encoded_bytes.saturating_add(add_encoded) > MAX_SEARCH_ENCODED_BYTES {
+                return Err(HarnessError::ResponseTooLarge);
+            }
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&footer);
+            stats.encoded_bytes += add_encoded;
         }
         Ok(output)
     }
@@ -449,7 +475,7 @@ impl WorkerMcpServer {
         &self,
         dir: &Path,
         pattern: &str,
-        out: &mut Vec<String>,
+        output: &mut String,
         stats: &mut SearchStats,
     ) -> Result<()> {
         if stats.hit_match_limit || stats.hit_file_limit {
@@ -476,7 +502,7 @@ impl WorkerMcpServer {
                     stats.skipped_excluded_dirs += 1;
                     continue;
                 }
-                self.search_walk(&path, pattern, out, stats)?;
+                self.search_walk(&path, pattern, output, stats)?;
             } else if ft.is_file() {
                 if stats.scanned_files >= MAX_SEARCH_FILES {
                     stats.hit_file_limit = true;
@@ -496,10 +522,26 @@ impl WorkerMcpServer {
                     continue;
                 };
                 let rel = path.strip_prefix(&self.jail.root).unwrap_or(&path);
+                let rel_str = rel.display().to_string();
                 for (idx, line) in text.lines().enumerate() {
                     if line.contains(pattern) {
-                        if out.len() < MAX_SEARCH_MATCHES {
-                            out.push(format!("{}:{}:{}", rel.display(), idx + 1, line));
+                        if stats.match_count < MAX_SEARCH_MATCHES {
+                            let prefix = format!("{}:{}:", rel_str, idx + 1);
+                            let sep_encoded = if output.is_empty() { 0 } else { 2 };
+                            let add_encoded =
+                                sep_encoded + json_escaped_len(&prefix) + json_escaped_len(line);
+                            if stats.encoded_bytes.saturating_add(add_encoded)
+                                > MAX_SEARCH_ENCODED_BYTES
+                            {
+                                return Err(HarnessError::ResponseTooLarge);
+                            }
+                            if !output.is_empty() {
+                                output.push('\n');
+                            }
+                            output.push_str(&prefix);
+                            output.push_str(line);
+                            stats.match_count += 1;
+                            stats.encoded_bytes += add_encoded;
                         } else {
                             stats.hit_match_limit = true;
                             return Ok(());
@@ -606,10 +648,24 @@ pub fn parse_run_command_args(args: &Value) -> Result<(&str, u64)> {
 #[derive(Default)]
 struct SearchStats {
     scanned_files: usize,
+    match_count: usize,
+    encoded_bytes: usize,
     hit_match_limit: bool,
     hit_file_limit: bool,
     skipped_files: usize,
     skipped_excluded_dirs: usize,
+}
+
+fn json_escaped_len(s: &str) -> usize {
+    let mut len = 0usize;
+    for b in s.bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
 }
 
 struct ProcessGroupGuard {
@@ -1425,5 +1481,48 @@ mod tests {
                 "descendant write end of FIFO must already be closed at tool timeout return"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn search_files_aborts_early_when_reply_exceeds_frame_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let line_payload = format!("needle {}\n", "x".repeat(1_950_000));
+        // 15 files (~29 MiB total) exceed MAX_SEARCH_ENCODED_BYTES around the 9th file.
+        for i in 0..15 {
+            fs::write(dir.path().join(format!("big-{i:02}.txt")), &line_payload).unwrap();
+        }
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        let search_args = json!({ "pattern": "needle" });
+        let mut stats = SearchStats::default();
+        let err = srv
+            .tool_search_files_with_stats(&search_args, &mut stats)
+            .unwrap_err();
+        assert!(
+            matches!(err, HarnessError::ResponseTooLarge),
+            "expected ResponseTooLarge when search matches exceed frame budget, got: {err}"
+        );
+        assert!(
+            stats.scanned_files <= 10,
+            "search_files must stop before scanning remaining files: scanned_files={}",
+            stats.scanned_files
+        );
+
+        let rpc = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": { "name": "search_files", "arguments": { "pattern": "needle" } }
+            }))
+            .await;
+        assert_eq!(rpc.0, 200);
+        assert_eq!(
+            rpc.1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "error": { "code": -32000, "message": "tool_response_too_large" }
+            })
+        );
     }
 }

@@ -411,7 +411,7 @@ impl Records {
             .map_err(|_| GatewayError::StateUnavailable)?;
         Ok(gate.closed(name, (self.clock)()))
     }
-    fn budgets(&self, value: &Value) -> Result<()> {
+    pub(crate) fn budgets(&self, value: &Value) -> Result<()> {
         let budgets: Vec<Budget> =
             serde_json::from_value(value.clone()).map_err(|_| GatewayError::InvalidProviderJson)?;
         for budget in budgets {
@@ -444,6 +444,20 @@ impl Records {
         }
         Ok(())
     }
+
+    /// Synchronously inspect whether the account's cached/Core quota gate is closed right now.
+    pub fn is_closed_now(&self, name: &str) -> Result<bool> {
+        let account = self
+            .accounts
+            .get(name)
+            .ok_or(GatewayError::StateUnavailable)?;
+        let mut gate = account
+            .gate
+            .lock()
+            .map_err(|_| GatewayError::StateUnavailable)?;
+        Ok(gate.closed(name, (self.clock)()))
+    }
+
     pub async fn closed(&self, name: &str, usage_reader: Option<UsageRead<'_>>) -> Result<bool> {
         let account = self
             .accounts

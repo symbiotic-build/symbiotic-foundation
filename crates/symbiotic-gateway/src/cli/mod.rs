@@ -302,6 +302,7 @@ impl CliPool {
         let mut saw_schema_compat = false;
         let mut saw_argv_ok = false;
         let mut saw_quota_open = false;
+        let mut saw_non_quota_rejection = false;
         let mut exhausted_account: Option<String> = None;
         let mut candidates: Vec<(u8, usize, usize)> = Vec::new();
 
@@ -341,10 +342,12 @@ impl CliPool {
             if let Ok(Some(until)) = slot.admission.cooldown_until().await
                 && until > now
             {
+                saw_non_quota_rejection = true;
                 continue;
             }
             let available = slot.admission.available().unwrap_or(0);
             if available == 0 {
+                saw_non_quota_rejection = true;
                 continue;
             }
             let max = slot.admission.max_in_flight();
@@ -360,14 +363,55 @@ impl CliPool {
 
         for (_, _, idx) in candidates {
             let slot = &self.slots[idx];
-            if let Ok(Some(permit)) = slot.admission.try_acquire() {
-                self.cursor.store((idx + 1) % len, Ordering::Relaxed);
-                return Ok(CliLease {
-                    account: slot.config.clone(),
-                    admission: slot.admission.clone(),
-                    permit: Some(permit),
-                });
+            let Ok(Some(permit)) = slot.admission.try_acquire() else {
+                saw_non_quota_rejection = true;
+                continue;
+            };
+            if requires_quota_gate(&slot.config) {
+                let scope = slot.config.record_account();
+                if records.closed(&scope, None).await.unwrap_or(true) {
+                    if exhausted_account.is_none() {
+                        exhausted_account = Some(scope);
+                    }
+                    drop(permit);
+                    continue;
+                }
             }
+            if let Ok(_gate) = slot.admission.send_gate().await {
+                let check_now = (records.clock)();
+                let on_cooldown = match slot.admission.cooldown_until().await {
+                    Ok(Some(until)) => until > check_now,
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
+                if on_cooldown {
+                    saw_non_quota_rejection = true;
+                    drop(_gate);
+                    drop(permit);
+                    continue;
+                }
+                if requires_quota_gate(&slot.config) {
+                    let scope = slot.config.record_account();
+                    if records.is_closed_now(&scope).unwrap_or(true) {
+                        if exhausted_account.is_none() {
+                            exhausted_account = Some(scope);
+                        }
+                        drop(_gate);
+                        drop(permit);
+                        continue;
+                    }
+                }
+            } else {
+                saw_non_quota_rejection = true;
+                drop(permit);
+                continue;
+            }
+            self.cursor.store((idx + 1) % len, Ordering::Relaxed);
+            return Ok(CliLease {
+                account: slot.config.clone(),
+                admission: slot.admission.clone(),
+                permit: Some(permit),
+            });
         }
 
         if !saw_family {
@@ -407,7 +451,7 @@ impl CliPool {
                 None,
             ));
         }
-        if !saw_quota_open {
+        if !saw_non_quota_rejection && (!saw_quota_open || exhausted_account.is_some()) {
             return Err((
                 "quota_exhausted",
                 format!("quota exhausted for family {}", req.family),
@@ -956,6 +1000,72 @@ async fn run_invocation_stream(
         return Err((
             "gateway_stopping".to_string(),
             "gateway is shutting down".to_string(),
+        ));
+    }
+
+    if requires_quota_gate(&lease.account)
+        && state
+            .records
+            .is_closed_now(&lease.account.record_account())
+            .unwrap_or(true)
+    {
+        let account = lease.account.record_account();
+        let model = invoke
+            .model
+            .clone()
+            .or_else(|| lease.account.default_model.clone())
+            .unwrap_or_else(|| invoke.family.clone());
+        reader_task.abort();
+        cancel_monitor.abort();
+        drop(relay);
+        drop(lease);
+        let record = RequestRecord {
+            request_id,
+            job_id,
+            account,
+            route: format!("cli:{}", invoke.family),
+            model,
+            status: 402,
+            time: (state.records.clock)(),
+            refused: Some("quota_exhausted"),
+            usage: None,
+            meter: Meter::default(),
+        };
+        if let Ok(body) = serde_json::to_string(&record) {
+            state.records.outbox.insert(record.request_id, body);
+        }
+        return Err((
+            "quota_exhausted".to_string(),
+            format!("quota exhausted for family {}", invoke.family),
+        ));
+    }
+
+    if let Ok(_gate) = lease.admission.send_gate().await {
+        let on_cooldown = match lease.admission.cooldown_until().await {
+            Ok(Some(until)) => until > (state.records.clock)(),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if on_cooldown {
+            let account_id = lease.account.id.clone();
+            reader_task.abort();
+            cancel_monitor.abort();
+            drop(_gate);
+            drop(relay);
+            drop(lease);
+            return Err((
+                "account_unavailable".to_string(),
+                format!("account {account_id} entered cooldown before dispatch"),
+            ));
+        }
+    } else {
+        reader_task.abort();
+        cancel_monitor.abort();
+        drop(relay);
+        drop(lease);
+        return Err((
+            "account_unavailable".to_string(),
+            "failed to acquire account send gate before dispatch".to_string(),
         ));
     }
 
@@ -2632,5 +2742,206 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
         let _ = stop_tx.send(());
         srv_task.await.unwrap().unwrap();
         core_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cli_pool_rechecks_quota_and_cooldown_after_selection_delay() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        async fn run_case(late_cooldown: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let core_sock = dir.path().join("core.sock");
+            let core_listener = tokio::net::UnixListener::bind(&core_sock).unwrap();
+            let (codex2_entered_tx, codex2_entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (codex2_release_tx, codex2_release_rx) = tokio::sync::oneshot::channel::<()>();
+            let entered_slot = Arc::new(Mutex::new(Some(codex2_entered_tx)));
+            let release_slot = Arc::new(Mutex::new(Some(codex2_release_rx)));
+            let core_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = core_listener.accept().await else {
+                        break;
+                    };
+                    let entered = Arc::clone(&entered_slot);
+                    let release = Arc::clone(&release_slot);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(stream);
+                        loop {
+                            let mut line = String::new();
+                            let Ok(n) = reader.read_line(&mut line).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            let req_val: serde_json::Value = serde_json::from_str(line.trim())
+                                .unwrap_or(serde_json::Value::Null);
+                            let acc = req_val
+                                .pointer("/args/account")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let now = chrono::Utc::now();
+                            let reset = now + chrono::Duration::hours(2);
+                            let budgets = if acc == "default/codex-2" {
+                                let entered_tx = entered.lock().unwrap().take();
+                                if let Some(tx) = entered_tx {
+                                    let _ = tx.send(());
+                                }
+                                let release_rx = release.lock().unwrap().take();
+                                if let Some(rx) = release_rx {
+                                    let _ = rx.await;
+                                }
+                                serde_json::json!([{
+                                    "id": "default/codex-2/codex.secondary",
+                                    "account": "default/codex-2",
+                                    "name": "codex.secondary",
+                                    "unit": "percent",
+                                    "limit": 100.0,
+                                    "spent": 100.0,
+                                    "warn_at": 0.9,
+                                    "state": "exhausted",
+                                    "over_limit_allowed": false,
+                                    "open_decision_ids": [],
+                                    "reading": {
+                                        "name": "codex.secondary",
+                                        "unit": "percent",
+                                        "used": 100.0,
+                                        "limit": 100.0,
+                                        "window_minutes": 10080,
+                                        "read_at": now,
+                                        "resets_at": reset
+                                    },
+                                    "updated": now
+                                }])
+                            } else {
+                                serde_json::json!([{
+                                    "id": "default/codex-1/codex.secondary",
+                                    "account": "default/codex-1",
+                                    "name": "codex.secondary",
+                                    "unit": "percent",
+                                    "limit": 100.0,
+                                    "spent": 10.0,
+                                    "warn_at": 0.9,
+                                    "state": "open",
+                                    "over_limit_allowed": false,
+                                    "open_decision_ids": [],
+                                    "reading": {
+                                        "name": "codex.secondary",
+                                        "unit": "percent",
+                                        "used": 10.0,
+                                        "limit": 100.0,
+                                        "window_minutes": 10080,
+                                        "read_at": now,
+                                        "resets_at": reset
+                                    },
+                                    "updated": now
+                                }])
+                            };
+                            let reply = serde_json::json!({ "ok": { "budgets": budgets } });
+                            let _ = reader
+                                .get_mut()
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await;
+                        }
+                    });
+                }
+            });
+
+            let mut c1 = test_account("codex-1", DriverKind::Codex);
+            c1.family = "codex".into();
+            let mut c2 = test_account("codex-2", DriverKind::Codex);
+            c2.family = "codex".into();
+            let mut cfg = base_gateway_config(
+                dir.path(),
+                CliConfig {
+                    socket_path: dir.path().join("harness.sock"),
+                    group_readable: false,
+                    max_connections: 16,
+                    runtime_root: dir.path().join("runtime"),
+                    egress_proxy: None,
+                    accounts: vec![c1, c2],
+                },
+            );
+            cfg.core_socket_path = core_sock;
+            let gateway = Gateway::open(cfg).unwrap();
+            let cli = gateway.cli_state().unwrap();
+            let pool = cli.pool.clone();
+            let records = cli.records.clone();
+            let admission_c1 = pool.slots[0].admission.clone();
+
+            let req = InvokeRequest {
+                family: "codex".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "hello".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(5),
+                mcp_tools: vec![],
+            };
+
+            let acquire_task = tokio::spawn({
+                let pool = pool.clone();
+                let records = records.clone();
+                let req = req.clone();
+                async move { pool.acquire(&req, &records).await }
+            });
+
+            codex2_entered_rx.await.unwrap();
+            if late_cooldown {
+                admission_c1
+                    .note_cooldown(chrono::Utc::now() + chrono::Duration::seconds(60))
+                    .await
+                    .unwrap();
+            } else {
+                let now = chrono::Utc::now();
+                let reset = now + chrono::Duration::hours(2);
+                records
+                    .budgets(&serde_json::json!([{
+                        "id": "default/codex-1/codex.secondary",
+                        "account": "default/codex-1",
+                        "name": "codex.secondary",
+                        "unit": "percent",
+                        "limit": 100.0,
+                        "spent": 100.0,
+                        "warn_at": 0.9,
+                        "state": "exhausted",
+                        "over_limit_allowed": false,
+                        "open_decision_ids": [],
+                        "reading": {
+                            "name": "codex.secondary",
+                            "unit": "percent",
+                            "used": 100.0,
+                            "limit": 100.0,
+                            "window_minutes": 10080,
+                            "read_at": now,
+                            "resets_at": reset
+                        },
+                        "updated": now
+                    }]))
+                    .unwrap();
+            }
+            let _ = codex2_release_tx.send(());
+
+            let Err(err) = acquire_task.await.unwrap() else {
+                panic!("codex-1 must not be leased after late state change");
+            };
+            if late_cooldown {
+                assert_eq!(err.0, "account_unavailable");
+            } else {
+                assert_eq!(err.0, "quota_exhausted");
+                assert!(
+                    matches!(
+                        err.2.as_deref(),
+                        Some("default/codex-1" | "default/codex-2")
+                    ),
+                    "expected configured account attribution on quota refusal, got: {:?}",
+                    err.2
+                );
+            }
+            core_task.abort();
+        }
+
+        run_case(false).await;
+        run_case(true).await;
     }
 }

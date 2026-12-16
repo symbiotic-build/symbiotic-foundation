@@ -1696,6 +1696,7 @@ dependencies = [
  "socket2",
  "symbiotic-ai-runtime",
  "symbiotic-core",
+ "symbiotic-core-service",
  "symbiotic-harness",
  "symbiotic-queue",
  "symbiotic-supervise",

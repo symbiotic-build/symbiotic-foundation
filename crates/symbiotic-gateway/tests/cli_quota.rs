@@ -81,4 +81,21 @@ fn gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_arg
         stderr.contains("invalid egress request"),
         "expected InvalidRequest diagnostic on stderr, got: {stderr}"
     );
+
+    let non_utf8 = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
+    let non_utf8_out = Command::new(exe)
+        .arg("quota")
+        .arg(non_utf8)
+        .env("PATH", &joined_path)
+        .output()
+        .unwrap();
+    assert!(
+        !non_utf8_out.status.success(),
+        "unexpected non-UTF-8 quota argument must fail instead of falling back to default binary"
+    );
+    let non_utf8_stderr = String::from_utf8_lossy(&non_utf8_out.stderr);
+    assert!(
+        non_utf8_stderr.contains("invalid egress request"),
+        "expected InvalidRequest diagnostic on non-UTF-8 arg, got: {non_utf8_stderr}"
+    );
 }
