@@ -540,6 +540,16 @@ pub(crate) async fn serve_until(
     shutdown: impl Future<Output = Result<(), GatewayError>>,
     drain_outbox: bool,
 ) -> Result<(), GatewayError> {
+    serve_until_with_flush_hook(process, listener, shutdown, drain_outbox, None).await
+}
+
+pub(crate) async fn serve_until_with_flush_hook(
+    process: Gateway,
+    listener: UnixListener,
+    shutdown: impl Future<Output = Result<(), GatewayError>>,
+    drain_outbox: bool,
+    mut before_flush: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<(), GatewayError> {
     let Some(state) = process.cli_state() else {
         return Err(GatewayError::InvalidRequest);
     };
@@ -591,6 +601,9 @@ pub(crate) async fn serve_until(
                 if grace_flush.is_err() {
                     connections.abort_all();
                     while connections.join_next().await.is_some() {}
+                }
+                if let Some(tx) = before_flush.take() {
+                    let _ = tx.send(());
                 }
                 state.records.outbox.flush().await?;
                 if timed_out {
@@ -1993,9 +2006,10 @@ sleep 10
         let gateway = Gateway::open(cfg.clone()).unwrap();
         let listener = bind(&gateway).unwrap().unwrap();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (flush_ready_tx, flush_ready_rx) = tokio::sync::oneshot::channel::<()>();
         let gw_clone = gateway.clone();
-        let srv_task = tokio::spawn(async move {
-            serve_until(
+        let mut srv_task = tokio::spawn(async move {
+            serve_until_with_flush_hook(
                 gw_clone,
                 listener,
                 async move {
@@ -2003,6 +2017,7 @@ sleep 10
                     Ok(())
                 },
                 false,
+                Some(flush_ready_tx),
             )
             .await
         });
@@ -2145,8 +2160,8 @@ sleep 10
         .unwrap();
         assert_eq!(err2, "gateway_stopping");
 
-        // Finish both client connections so serve_until clears its connection-drain stage
-        // and is parked specifically at outbox.flush().await before checking the SQLite lock.
+        // Finish both client connections and wait for the server's explicit flush-ready signal so
+        // connection draining is guaranteed complete before probing the SQLite write-lock barrier.
         drop(tx1);
         drop(tx2);
         drop(reader1);
@@ -2157,12 +2172,17 @@ sleep 10
         })
         .await
         .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), flush_ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
 
-        // While the independent SQLite write transaction is still held, serve_until must stay open
-        // waiting on its outbox flush rather than returning early.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // While the independent SQLite write transaction is still held, serve_until must block at
+        // outbox.flush().await rather than returning early.
         assert!(
-            !srv_task.is_finished(),
+            tokio::time::timeout(Duration::from_millis(200), &mut srv_task)
+                .await
+                .is_err(),
             "serve_until returned before outbox.sqlite write lock released"
         );
         lock_conn.execute_batch("ROLLBACK;").unwrap();

@@ -215,9 +215,20 @@ commit records are not alternative canonical accounting stores.
   Core quota-window gating (Codex), and durable post-attempt `outbox.sqlite` ->
   `symbiotic-core-service` (`RequestRecord`) accounting, with no automatic
   same-attempt replay after uncertain timeouts, disconnects, or interruptions.
-  Operators reconcile uncertain gateway outcomes manually per
-  [gateway recovery actions](../../crates/symbiotic-gateway/README.md#naming-conventions-failure-modes-and-acceptance-evidence);
-  a durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss
+  Reconcile uncertain gateway outcomes per transport in Core/outbox:
+  - HTTP passthrough (owner socket): see
+    [Request records and the quota gate](../../crates/symbiotic-gateway/README.md#request-records-and-the-quota-gate)
+    and match `request_id` (caller `x-symbiotic-request-id`, `<request_id>.<n>`, or
+    generated local UUID) or its derived `job_id`.
+  - HTTP passthrough (forwarder socket): see
+    [Forwarder socket](../../crates/symbiotic-gateway/README.md#forwarder-socket)
+    and match the connection's `run <identity>` as `job_id` (and
+    `<identity>-<32-hex-uuid>` as `request_id`).
+  - Native CLI/MCP sessions (`cli`): see
+    [Native CLI recovery actions](../../crates/symbiotic-gateway/README.md#naming-conventions-failure-modes-and-acceptance-evidence)
+    and match `--run-id` (`x-symbiotic-run`, or validated `x-symbiotic-machine`
+    fallback) as `job_id` (and `cli-<uuid>` as `request_id`).
+  A durable pre-launch `in_flight` crash journal for `SIGKILL`/host power-loss
   recovery is tracked in
   [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
 
