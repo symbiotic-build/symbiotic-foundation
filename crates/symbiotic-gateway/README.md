@@ -169,9 +169,10 @@ before dispatch produces one local record. A quota refusal before a later attemp
 uses that attempt's numbered id. Unmatched requests produce none. A job's cost in
 the core is the sum of its attempts' records, so a retried or continued answer is
 counted once per upstream call. For manual HTTP passthrough receipt lookup and
-deduplication by `job_id` or exact attempt `request_id` (caller
-`x-symbiotic-request-id`, local UUID, forwarder `<identity>-<32-hex-uuid>`, or
-retry `.<n>`), see **Procedure A** and **Procedure B** under [Receipt Lookup and Reconciliation](#receipt-lookup-and-reconciliation).
+deduplication by `job_id` (using the recorded passthrough `job_id` as `RUN_ID`)
+or exact attempt `request_id` (caller `x-symbiotic-request-id`, local UUID,
+forwarder `<identity>-<32-hex-uuid>`, or retry `.<n>`), see **Procedure A** and
+**Procedure B** under [Receipt Lookup and Reconciliation](#receipt-lookup-and-reconciliation).
 
 Records contain the attempt's account and route, served model (falling back to
 the requested model), upstream HTTP status and end time in UTC. An attempt cut off
@@ -321,13 +322,22 @@ HTTP passthrough:
      (**16 MiB**), and enqueue onto the worker outbound channel (return HTTP
      `200` JSON-RPC `-32000` `tool_request_too_large` before enqueueing if the
      frame wrapper pushes a near-limit call over 16 MiB, keeping the Harness
-     stream open so the session can retry smaller edits). Body collection and
-     worker-channel enqueue have **no separate per-upload or enqueue timer**:
-     when the caller passes `--timeout-secs`, the outer invocation deadline
-     (`invocation_timed_out`) bounds **driver execution and relay/tool activity
-     during that execution** (with account admission and queueing occurring
-     before the timer starts, and terminal receipt persistence
-     `outbox.insert_durable` + cooldown writes occurring after the timer ends);
+     stream open so the session can retry smaller edits). These concurrency caps
+     (`MAX_RELAY_CONNECTIONS = 32`, `MAX_PENDING_MCP_CALLS = 16`, and worker
+     `MAX_CONCURRENT_MCP_TASKS = 16`) are provisional unmeasured settings rather
+     than proven capacity or operator-chosen constants: allowing up to **16**
+     in-flight 16 MiB payloads per invocation bounds worst-case buffered payload
+     memory to **`16 * 16 MiB = 256 MiB` per active invocation** before
+     framing/transport overhead, while **32** loopback connections preserve
+     headroom for HTTP/1.1 connection churn above the 16-request cap. Body
+     collection and worker-channel enqueue have **no separate per-upload or
+     enqueue timer**: when the caller passes `--timeout-secs`, the outer
+     invocation deadline (`invocation_timed_out`) bounds **driver execution**
+     between admission and terminal accounting — closing the relay at driver
+     expiry while any already-admitted worker command can continue up to its
+     own `run_command` deadline or until `symbiotic-harness` cleanup/`SIGINT`/`SIGTERM`
+     kills its process group (with terminal receipt persistence
+     `outbox.insert_durable` and cooldown writes occurring after the timer ends);
      runs omitting `--timeout-secs` await the driver without an outer invocation
      timeout.
   2. **120 s reply timer (starts only after worker channel enqueue):** Only
@@ -628,7 +638,7 @@ symbiotic-core --state /var/lib/symbiotic-core job.create \
   "{\"id\":\"$RUN_ID\",\"kind\":\"harness_run\",\"product\":\"cli\",\"model_route\":\"cli:agy\"}"
 ```
 
-14. **Invoke `symbiotic-harness` with `"$RUN_ID"` (as `symbiotic`):** execute the bridged CLI run against `/var/lib/symbiotic-gateway/run/harness.sock` (`--timeout-secs` is optional and bounds driver execution and relay activity during that execution, with admission before it and terminal accounting afterward; omitting it awaits the driver without an outer invocation timeout; expected result: exits `0` and prints the assistant response or `--json` `HarnessResult`).
+14. **Invoke `symbiotic-harness` with `"$RUN_ID"` (as `symbiotic`):** execute the bridged CLI run against `/var/lib/symbiotic-gateway/run/harness.sock` (`--timeout-secs` is optional and bounds driver execution between admission and terminal accounting, closing the relay when expired while admitted worker commands remain bounded by their own `run_command` deadline or `symbiotic-harness` cleanup; omitting `--timeout-secs` awaits the driver without an outer invocation timeout; expected result: exits `0` and prints the assistant response or `--json` `HarnessResult`).
 
 ```sh
 set -eu
@@ -647,21 +657,29 @@ Passing `--run-id "$RUN_ID"` sets `x-symbiotic-run`, which `symbiotic-gateway` p
 #### Receipt Lookup and Reconciliation
 
 Authoritative inputs before querying any store:
-- **Run key / attempt key:** for direct invocations, retain `RUN_ID` from Step 12; for Spaceport-forwarded invocations, `spaceport-control` replaces worker-supplied `x-symbiotic-run` / `--run-id` with the control-plane run identity (the exact retrieval command, audit source, and operator role for reading that control run ID are defined by the external `spaceport` deployment documentation outside this repository). Use **Procedure A** to reconstruct all attempts for a run, or **Procedure B** when debugging a single attempt identified by `request_id=cli-<uuid>`.
+- **Run key / attempt key (`RUN_ID` = recorded `job_id`):** set `RUN_ID` to the recorded `RequestRecord.job_id` across whichever transport originated the attempt:
+  - *Direct native CLI:* the `RUN_ID` passed via `--run-id` / `x-symbiotic-run` (from Step 12), or the validated `x-symbiotic-machine` / default `local-worker` fallback when `--run-id` was omitted.
+  - *Spaceport-forwarded native CLI:* the control-plane run identity forwarded by `spaceport-control` replacing worker-supplied `x-symbiotic-run` (retrieved from your external `spaceport` deployment audit/run record).
+  - *HTTP passthrough owner socket:* the caller's `x-symbiotic-request-id` trimmed after its final `-` (or full value when hyphenless), or the gateway-generated local UUID trimmed after its final `-`.
+  - *HTTP passthrough forwarder socket:* the `<identity>` prefix stripped before `-<32-hex-uuid>`.
+  Use **Procedure A** with `RUN_ID` (`job_id`) to reconstruct all attempts for a run/job, or **Procedure B** with an exact attempt `request_id`.
 - **Target gateway & Core instance paths:** set `GATEWAY_STATE_DIR` to the affected gateway instance's configured `state_dir` (outbox path `"$GATEWAY_STATE_DIR/outbox.sqlite"`, `/var/lib/symbiotic-gateway/state` in the single-instance example above) and `CORE_STATE_DIR` to the Core state directory serving that gateway's configured `core_socket_path` (`/var/lib/symbiotic-core` in the example above). Never rely on hardcoded defaults when multiple gateway/Core instances coexist; both procedures fail fast if either variable is unset or if `"$GATEWAY_STATE_DIR/outbox.sqlite"` does not exist.
 
 ##### Procedure A — Operation / `job_id` lookup (all attempts of a run)
 
+Set `RUN_ID` to the recorded `job_id` for the target transport (direct native CLI `--run-id`/`x-symbiotic-run` or machine fallback, Spaceport control run ID, HTTP owner socket trimmed/full `x-symbiotic-request-id` or local UUID, or HTTP forwarder `<identity>`).
+
 1. **Print and retain one full pending snapshot from `"$GATEWAY_STATE_DIR/outbox.sqlite"` first (as `symbiotic`):** bind `"$RUN_ID"` cleanly (`WHERE json_extract(record, '$.job_id') = ?`), print each pending receipt to `stdout` as `<request_id> {"source": "pending:seq=<seq>", "record": <full RequestRecord JSON>}` followed by `snapshot_saved: <path> (<N> pending row(s))`, and write `"$OUTBOX_SNAPSHOT"` as a single JSON object keyed by `request_id` (`{"<request_id>": {"source": "pending:seq=<seq>", "record": <full RequestRecord JSON>}}`) before contacting Core. If Step 14 exited non-zero under `set -eu` or Core is down/slow, full pending receipt details remain printed and saved on disk.
 
 ```sh
-# If recovering in a new shell, set RUN_ID (Step 12 or Spaceport control run ID)
+# If recovering in a new shell, set RUN_ID to the recorded job_id (direct CLI RUN_ID,
+# Spaceport control run ID, HTTP owner trimmed/full caller/local ID, or forwarder identity)
 # plus the affected gateway state_dir and a snapshot output path:
-# export RUN_ID='demo-<uuid-from-step-12>'
+# export RUN_ID='<recorded-job_id>'
 # export GATEWAY_STATE_DIR='/path/to/affected-gateway/state'   # e.g. /var/lib/symbiotic-gateway/state
 # export OUTBOX_SNAPSHOT="$(mktemp)"
 set -eu
-: "${RUN_ID:?set RUN_ID to the value printed in Step 12 (or Spaceport control run ID)}"
+: "${RUN_ID:?set RUN_ID to the recorded job_id for the native CLI or HTTP passthrough transport}"
 : "${GATEWAY_STATE_DIR:?set GATEWAY_STATE_DIR to the affected gateway state_dir}"
 : "${OUTBOX_SNAPSHOT:?set OUTBOX_SNAPSHOT to a writable snapshot file path}"
 python3 - "$RUN_ID" "$GATEWAY_STATE_DIR" "$OUTBOX_SNAPSHOT" <<'PY'
@@ -1045,40 +1063,42 @@ workers at `/run/spaceport/harness/harness.sock` (`spaceport-agent`
     [`protocol::tests::invoke_request_validation_rejects_flag_injection_and_invalid_bounds`](../symbiotic-harness/src/protocol.rs#L434-L470),
     [`harness_binary_rejects_oversized_files_and_null_schema_before_socket_connect`](../symbiotic-harness/tests/cli_admission.rs#L4-L99),
     [`harness_binary_sigint_kills_running_shell_process_group_before_exit`](../symbiotic-harness/tests/cli_admission.rs#L101-L289).
-  - Worker confinement, checked UTF-8 workspace discovery (`non_utf8_filename` / `skipped_non_utf8_paths`), strict `read_file` line & directory `path` bounds, `list_dir` JSON array filename encoding, bounded `serde_json` `search_files` encoding (eliminating newline/colon delimiter collisions & unterminated `\r` stripping) & overlapping multiline search, serialized atomic file replacement (`not_a_file` refusal on non-regular files), overlapping-edit rejection, 16 MiB bounded encoder & incremental `search_files` / `list_dir` frame/dir bounds, exact-200/201 search caps, strict shell timeout & queue-wait bounds & seeded scrubbing / FIFO group kill (`cargo test --locked -p symbiotic-harness` and `--test encoder_bounds`; plus Linux-only `#[cfg(target_os = "linux")]` non-UTF-8 test on Linux CI):
-    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1478-L1501),
-    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1503-L1611),
-    [`tests::list_dir_encodes_newline_filenames_unambiguously`](../symbiotic-harness/src/lib.rs#L2451-L2534),
-    [`tests::search_files_matches_multiline_literal_patterns_and_reports_start_line`](../symbiotic-harness/src/lib.rs#L2536-L2670),
-    [`tests::search_files_encodes_newline_and_colon_paths_unambiguously`](../symbiotic-harness/src/lib.rs#L2672-L2819),
-    [`tests::list_dir_and_search_files_report_non_utf8_filenames_explicitly`](../symbiotic-harness/src/lib.rs#L2821-L2908),
-    [`tests::read_file_validates_line_bounds_through_tool_handler`](../symbiotic-harness/src/lib.rs#L2074-L2119),
-    [`tests::directory_tools_reject_non_string_path_and_default_only_when_omitted`](../symbiotic-harness/src/lib.rs#L2121-L2203),
-    [`tests::write_and_edit_file_replace_atomically_and_preserve_permissions`](../symbiotic-harness/src/lib.rs#L2205-L2331),
-    [`tests::parallel_edits_on_same_file_preserve_both_mutations`](../symbiotic-harness/src/lib.rs#L2383-L2449),
-    [`tests::edit_file_rejects_overlapping_target_ambiguity`](../symbiotic-harness/src/lib.rs#L1937-L1985),
+  - Worker confinement, checked UTF-8 workspace discovery (`non_utf8_filename` / `skipped_non_utf8_paths`), bounded streaming 2 MiB file reads (`read_file` / `edit_file` / `search_files`), strict `read_file` line & directory `path` bounds, `list_dir` JSON array filename encoding, bounded `serde_json` `search_files` encoding (eliminating newline/colon delimiter collisions & unterminated `\r` stripping) & overlapping multiline search, serialized atomic file replacement (`not_a_file` refusal on non-regular targets including named pipes), overlapping-edit rejection, 16 MiB bounded encoder & incremental `search_files` / `list_dir` frame/dir bounds, exact-200/201 search caps, strict shell timeout & queue-wait bounds & seeded scrubbing / FIFO group kill (`cargo test --locked -p symbiotic-harness` and `--test encoder_bounds`; plus Linux-only `#[cfg(target_os = "linux")]` non-UTF-8 test on Linux CI):
+    [`tests::workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths`](../symbiotic-harness/src/lib.rs#L1535-L1558),
+    [`tests::worker_mcp_server_exercises_all_tools`](../symbiotic-harness/src/lib.rs#L1560-L1668),
+    [`tests::list_dir_encodes_newline_filenames_unambiguously`](../symbiotic-harness/src/lib.rs#L2508-L2591),
+    [`tests::search_files_matches_multiline_literal_patterns_and_reports_start_line`](../symbiotic-harness/src/lib.rs#L2593-L2727),
+    [`tests::search_files_encodes_newline_and_colon_paths_unambiguously`](../symbiotic-harness/src/lib.rs#L2729-L2876),
+    [`tests::list_dir_and_search_files_report_non_utf8_filenames_explicitly`](../symbiotic-harness/src/lib.rs#L2878-L2965),
+    [`tests::write_file_rejects_existing_named_pipe_without_replacing_it`](../symbiotic-harness/src/lib.rs#L2967-L3015),
+    [`tests::bounded_workspace_reader_stops_at_2mib_plus_one_and_tools_reject_or_skip_oversized_files`](../symbiotic-harness/src/lib.rs#L3017-L3120),
+    [`tests::read_file_validates_line_bounds_through_tool_handler`](../symbiotic-harness/src/lib.rs#L2131-L2176),
+    [`tests::directory_tools_reject_non_string_path_and_default_only_when_omitted`](../symbiotic-harness/src/lib.rs#L2178-L2260),
+    [`tests::write_and_edit_file_replace_atomically_and_preserve_permissions`](../symbiotic-harness/src/lib.rs#L2262-L2388),
+    [`tests::parallel_edits_on_same_file_preserve_both_mutations`](../symbiotic-harness/src/lib.rs#L2440-L2506),
+    [`tests::edit_file_rejects_overlapping_target_ambiguity`](../symbiotic-harness/src/lib.rs#L1994-L2042),
     [`encode_ndjson_line_accepted_limit_stays_within_frame_plus_newline_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L8-L59),
     [`encode_ndjson_line_overflow_stops_before_allocating_past_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L61-L87),
     [`search_files_oversized_reply_stays_within_allocation_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L89-L129),
     [`list_dir_oversized_directory_stops_within_allocation_bound`](../symbiotic-harness/tests/encoder_bounds.rs#L131-L171),
-    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1613-L1685),
-    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1687-L1725),
-    [`tests::search_files_aborts_early_when_reply_exceeds_frame_budget`](../symbiotic-harness/src/lib.rs#L1902-L1935),
-    [`tests::search_files_bounds_large_directory_enumeration`](../symbiotic-harness/src/lib.rs#L2038-L2072),
-    [`tests::parse_run_command_args_rejects_invalid_and_out_of_range_timeouts`](../symbiotic-harness/src/lib.rs#L1987-L2036),
-    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1727-L1752),
-    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1754-L1787),
-    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1789-L1812)
-    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1814-L1900)),
-    [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2333-L2381).
-  - Gateway config, `health_path` route requirement, header validation, silent-socket & stalled initial upload `io_timeout`, shared-account policy, Claude `--json-schema` launch-boundary delivery & single-encode reuse, and quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
+    [`tests::search_files_reports_incomplete_when_match_bound_reached`](../symbiotic-harness/src/lib.rs#L1670-L1742),
+    [`tests::search_files_searches_regular_file_named_target_and_skips_excluded_dirs`](../symbiotic-harness/src/lib.rs#L1744-L1782),
+    [`tests::search_files_aborts_early_when_reply_exceeds_frame_budget`](../symbiotic-harness/src/lib.rs#L1959-L1992),
+    [`tests::search_files_bounds_large_directory_enumeration`](../symbiotic-harness/src/lib.rs#L2095-L2129),
+    [`tests::parse_run_command_args_rejects_invalid_and_out_of_range_timeouts`](../symbiotic-harness/src/lib.rs#L2044-L2093),
+    [`tests::run_command_caps_both_stdout_and_stderr_through_tool_handler`](../symbiotic-harness/src/lib.rs#L1784-L1809),
+    [`tests::invoke_rejects_near_limit_request_after_attaching_default_mcp_tools_before_connect`](../symbiotic-harness/src/lib.rs#L1811-L1844),
+    [`tests::run_command_scrubs_inherited_secrets_and_kills_process_group_on_timeout`](../symbiotic-harness/src/lib.rs#L1846-L1869)
+    (spawns [`tests::scrub_and_pgroup_child_entrypoint`](../symbiotic-harness/src/lib.rs#L1871-L1957)),
+    [`tests::run_command_timeout_bounds_shell_lock_wait_without_spawning`](../symbiotic-harness/src/lib.rs#L2390-L2438).
+  - Gateway config, `health_path` route requirement, `x-symbiotic-machine` / `x-symbiotic-run` header validation, silent-socket & stalled initial upload `io_timeout`, shared-account policy, Claude `--json-schema` launch-boundary delivery & single-encode reuse, and quota executable (`cargo test --locked -p symbiotic-gateway cli::` and `--test cli_quota`):
     [`cli::tests::driver_kind_deserializes_canonical_documented_names`](src/cli/mod.rs#L1635-L1653),
     [`cli::tests::cli_config_rejects_duplicates_socket_collisions_and_agy_key_file`](src/cli/mod.rs#L1655-L1701),
     [`cli::tests::cli_config_rejects_passthrough_health_path_without_routes`](src/cli/mod.rs#L1703-L1726),
     [`cli::tests::cli_config_validates_shared_account_policies_with_passthrough`](src/cli/mod.rs#L2061-L2121),
     [`cli::tests::cli_pool_classifies_unsupported_requests_and_accounts`](src/cli/mod.rs#L1728-L1775),
-    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](src/cli/mod.rs#L4764-L4936),
-    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](src/cli/mod.rs#L4938-L5107),
+    [`cli::tests::gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent`](src/cli/mod.rs#L4764-L4961),
+    [`cli::tests::gateway_cli_stalled_initial_upload_times_out_and_releases_connection_permit`](src/cli/mod.rs#L4963-L5132),
     [`cli::tests::gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](src/cli/mod.rs#L3901-L4016)
     (covering launch-boundary behavior of single pre-encoding & reuse in [`CliPool::acquire`](src/cli/mod.rs#L354-L576) and [`drivers::claude::build_command`](src/cli/drivers/claude.rs#L18-L80)),
     [`gateway_quota_command_runs_default_path_binary_override_and_rejects_extra_args`](tests/cli_quota.rs#L5-L101).
@@ -1086,7 +1106,7 @@ workers at `/run/spaceport/harness/harness.sock` (`spaceport-agent`
     [`cli::tests::full_duplex_harness_and_gateway_cli_records_restart_unique_outbox_entry`](src/cli/mod.rs#L1885-L2059),
     [`cli::tests::full_duplex_harness_and_gateway_cli_transfers_escape_heavy_2mib_write_file`](src/cli/mod.rs#L2123-L2240),
     [`cli::tests::full_duplex_harness_substitutes_compact_error_when_tool_reply_exceeds_frame_limit`](src/cli/mod.rs#L2242-L2380),
-    [`cli::tests::full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blocking_stream`](src/cli/mod.rs#L5109-L5268),
+    [`cli::tests::full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blocking_stream`](src/cli/mod.rs#L5134-L5293),
     [`cli::mcp_relay::tests::mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream`](src/cli/mcp_relay.rs#L419-L489),
     [`cli::mcp_relay::tests::mcp_relay_rejects_17th_request_before_reading_body_and_applies_to_notifications`](src/cli/mcp_relay.rs#L491-L621),
     [`cli::tests::gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_fails`](src/cli/mod.rs#L3659-L3773),
@@ -1114,7 +1134,7 @@ workers at `/run/spaceport/harness/harness.sock` (`spaceport-agent`
     [`gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_events`](tests/cli_real_core.rs#L504-L677),
     [`gateway_cli_terminal_response_without_usage_appears_in_core_reconcile_without_usage`](tests/cli_real_core.rs#L679-L866),
     [`gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_core`](tests/cli_real_core.rs#L868-L1042),
-    [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](tests/cli_real_core.rs#L1044-L1211).
+    [`gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure`](tests/cli_real_core.rs#L1044-L1229).
   - Timeout error code, partial usage capture & connection-drained SQLite flush shutdown barrier (`cargo test --locked -p symbiotic-gateway cli::`):
     [`cli::tests::gateway_cli_emits_invocation_timed_out_and_preserves_usage`](src/cli/mod.rs#L2915-L3009),
     [`cli::tests::gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](src/cli/mod.rs#L2526-L2789).

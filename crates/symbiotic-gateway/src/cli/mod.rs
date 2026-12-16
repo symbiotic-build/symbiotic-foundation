@@ -4761,7 +4761,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         );
     }
 
-    /// Verifies `GW-ACC-4` (docs/architecture/boundary.md): non-ASCII `x-symbiotic-machine` rejection and `local-worker` default `job_id` when absent.
+    /// Verifies [`GW-ACC-4`](docs/architecture/boundary.md#req-gw-acc-4): invalid/non-ASCII `x-symbiotic-machine` and `x-symbiotic-run` rejection and `local-worker` default `job_id` when absent.
     #[tokio::test]
     async fn gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent() {
         use bytes::Bytes;
@@ -4826,7 +4826,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             .await
         });
 
-        let open_h2 = |machine: Option<HeaderValue>| {
+        let open_h2 = |machine: Option<HeaderValue>, run: Option<HeaderValue>| {
             let sock = cli_sock.clone();
             async move {
                 let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
@@ -4856,6 +4856,9 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
                 if let Some(val) = machine {
                     headers.insert(protocol::MACHINE, val);
                 }
+                if let Some(val) = run {
+                    headers.insert(protocol::RUN, val);
+                }
                 let mut builder = Request::builder().method(Method::POST).uri(protocol::ROUTE);
                 *builder.headers_mut().unwrap() = headers;
                 let req = builder.body(StreamBody::new(body_stream)).unwrap();
@@ -4866,7 +4869,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
 
         // 1. Non-ASCII x-symbiotic-machine must fail with 400 machine_identity_invalid and spawn zero CLIs.
         let (tx_bad, resp_bad, conn_bad) =
-            open_h2(Some(HeaderValue::from_bytes(b"\xff").unwrap())).await;
+            open_h2(Some(HeaderValue::from_bytes(b"\xff").unwrap()), None).await;
         assert_eq!(
             resp_bad.status(),
             StatusCode::BAD_REQUEST,
@@ -4882,8 +4885,30 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         drop(tx_bad);
         conn_bad.abort();
 
+        // 1b. Non-ASCII and invalid x-symbiotic-run must fail with 400 run_identity_invalid and spawn zero CLIs.
+        for bad_run in [
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+            HeaderValue::from_static("bad/run id"),
+        ] {
+            let (tx_bad_run, resp_bad_run, conn_bad_run) = open_h2(None, Some(bad_run)).await;
+            assert_eq!(
+                resp_bad_run.status(),
+                StatusCode::BAD_REQUEST,
+                "invalid or non-ASCII x-symbiotic-run must return 400 Bad Request"
+            );
+            let bad_run_bytes = resp_bad_run.into_body().collect().await.unwrap().to_bytes();
+            let bad_run_json: serde_json::Value = serde_json::from_slice(&bad_run_bytes).unwrap();
+            assert_eq!(bad_run_json["error"]["code"], "run_identity_invalid");
+            assert!(
+                !invocations_log.exists(),
+                "rejected x-symbiotic-run header must never spawn CLI"
+            );
+            drop(tx_bad_run);
+            conn_bad_run.abort();
+        }
+
         // 2. Absent x-symbiotic-machine defaults to "local-worker" and executes normally.
-        let (tx_ok, resp_ok, conn_ok) = open_h2(None).await;
+        let (tx_ok, resp_ok, conn_ok) = open_h2(None, None).await;
         assert_eq!(resp_ok.status(), StatusCode::OK);
         let mut invoke_line = serde_json::to_vec(&ClientFrame::Invoke(InvokeRequest {
             family: "agy".into(),

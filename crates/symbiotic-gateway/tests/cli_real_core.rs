@@ -1185,11 +1185,29 @@ else:
         String::from_utf8_lossy(&out_a2_ok.stderr)
     );
     let std_a2_ok = String::from_utf8_lossy(&out_a2_ok.stdout);
-    assert!(
-        std_a2_ok.contains("cli-111")
-            && std_a2_ok.contains("cli-222")
-            && std_a2_ok.contains("cli-333"),
-        "expected deduplicated cli-111/222/333 in stdout, got: {std_a2_ok}"
+    let parsed_rows: Vec<(String, String, i64)> = std_a2_ok
+        .lines()
+        .map(|line| {
+            let (req_id, json_str) = line
+                .split_once(' ')
+                .unwrap_or_else(|| panic!("expected '<request_id> <json>' line, got: {line}"));
+            let row: Value = serde_json::from_str(json_str)
+                .unwrap_or_else(|e| panic!("invalid JSON in row '{line}': {e}"));
+            let source = row["source"].as_str().unwrap_or_default().to_string();
+            let status = row["record"]["status"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("missing integer record.status in row: {row}"));
+            (req_id.to_string(), source, status)
+        })
+        .collect();
+    assert_eq!(
+        parsed_rows,
+        vec![
+            ("cli-111".to_string(), "core".to_string(), 200),
+            ("cli-222".to_string(), "core".to_string(), 504),
+            ("cli-333".to_string(), "pending:seq=2".to_string(), 402),
+        ],
+        "expected exact deduplicated 3-row output without duplicates, got: {std_a2_ok}"
     );
 
     // Procedure B Step 1 pending hit, Step 2 delivered hit (0), miss (1), and page-2 failure (2).
