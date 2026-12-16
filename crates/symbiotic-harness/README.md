@@ -58,10 +58,14 @@
   `run_command` budget expires. If `McpRelay`'s independent 120 s enqueue timer
   still expires ahead of the worker budget (due to waiting behind 16 active
   tool-task permits or IPC skew) while the stream remains open,
-  `worker_mcp_timeout` takes caller-facing precedence on the MCP channel and the
-  worker task retains its tool-task permit until its own `run_command` deadline
-  completes (with its reply discarded by the relay) or the stream closes/cancels
-  (which kills the worker's process group immediately).
+  `worker_mcp_timeout` takes caller-facing precedence on the MCP channel;
+  `McpRelay` drops its reply waiter (discarding any later reply), while on the
+  worker side any already-running task continues until its own `run_command`
+  deadline completes and any queued tool call still waiting on the 16-permit
+  `MAX_CONCURRENT_MCP_TASKS` semaphore or worker shell lock can still acquire it
+  and execute later while the stream stays open (so workspace side effects
+  remain uncertain until inspected or the stream closes/cancels, which kills
+  running process groups and aborts worker handlers).
 - **Dependency boundary & frame limits (`protocol`, `ndjson`, CLI admission):** Uses Hyper's HTTP/2 client only for local Unix socket framing with zero outbound provider clients, TLS stacks, credentials, or SQLite state. CLI admission bounds `--prompt-file` reads at 4 MiB (`MAX_PROMPT_BYTES`) and raw `--json-schema` reads at 16 MiB (`MAX_NDJSON_FRAME_BYTES`) and rejects explicit JSON `null` schemas before parsing or transport. Both encoded client invocations and individual NDJSON lines (excluding newline) are capped at 16 MiB (`MAX_NDJSON_FRAME_BYTES`) so worst-case 6x JSON escaping of 2 MiB file writes fits with room for envelope overhead. `edit_file` sends both `target` and `replacement` inside one 16 MiB frame (suitable for targeted hunks; near-2 MiB full-file rewrites with heavy escaping can exceed 16 MiB and should use `write_file` or smaller hunks). `search_files` and `list_dir` track encoded output incrementally against the 16 MiB frame budget (`MAX_NDJSON_FRAME_BYTES - 4096`) and stop early with JSON-RPC `-32000` `tool_response_too_large` rather than retaining oversized replies.
 
 ## CLI

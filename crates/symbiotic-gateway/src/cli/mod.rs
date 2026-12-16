@@ -309,7 +309,7 @@ impl CliLease {
 pub struct QuotaRefusalScope {
     /// Configured Core budget account scope (`<tenant>/<id>`).
     pub account: String,
-    /// Configured default model of the exhausted account when unique across refused accounts.
+    /// Configured default model of the attributed exhausted account.
     pub default_model: Option<String>,
 }
 
@@ -318,17 +318,11 @@ fn note_exhausted_scope(
     scope: String,
     default_model: &Option<String>,
 ) {
-    match dst {
-        None => {
-            *dst = Some(QuotaRefusalScope {
-                account: scope,
-                default_model: default_model.clone(),
-            });
-        }
-        Some(existing) if existing.default_model.as_ref() != default_model.as_ref() => {
-            existing.default_model = None;
-        }
-        Some(_) => {}
+    if dst.is_none() {
+        *dst = Some(QuotaRefusalScope {
+            account: scope,
+            default_model: default_model.clone(),
+        });
     }
 }
 

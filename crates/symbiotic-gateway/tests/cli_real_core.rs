@@ -75,6 +75,7 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
     let gw_run = dir.path().join("gw-run");
     let gw_runtime = dir.path().join("gw-runtime");
     let codex_home = dir.path().join("codex-home");
+    let codex_home_2 = dir.path().join("codex-home-2");
     let ws = dir.path().join("workspace");
     let empty_warden = dir.path().join("warden-state");
     for d in [
@@ -83,6 +84,7 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
         &gw_run,
         &gw_runtime,
         &codex_home,
+        &codex_home_2,
         &ws,
         &empty_warden,
     ] {
@@ -142,6 +144,38 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
         }),
     )
     .await;
+    // Also seed a second exhausted account with a different default_model so pool-level refusal
+    // exercises heterogeneous exhausted accounts while keeping step 1 deterministic on codex-1.
+    core_call(
+        &core_state,
+        "request.record",
+        json!({
+            "request_id": "seed-meter-codex2-exhausted-0",
+            "job_id": run_id,
+            "account": "research/codex-2",
+            "route": "passthrough:codex",
+            "model": "gpt-5.4-mini",
+            "status": 200,
+            "time": now_str,
+            "usage": {
+                "normalized": { "input_tokens": 5, "output_tokens": 2 },
+                "provider": {}
+            },
+            "meter": {
+                "readings": [{
+                    "name": "codex.secondary",
+                    "unit": "percent",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "window_minutes": 10080,
+                    "read_at": now_str,
+                    "resets_at": reset_str
+                }],
+                "provider": {}
+            }
+        }),
+    )
+    .await;
 
     let fake_codex = dir.path().join("fake-codex.sh");
     fs::write(
@@ -173,15 +207,26 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
             "group_readable": false,
             "max_connections": 16,
             "runtime_root": gw_runtime,
-            "accounts": [{
-                "tenant": "research",
-                "id": "codex-1",
-                "family": "codex",
-                "driver": "codex-exec",
-                "binary": fake_codex,
-                "home_dir": codex_home,
-                "default_model": "gpt-5.4"
-            }]
+            "accounts": [
+                {
+                    "tenant": "research",
+                    "id": "codex-1",
+                    "family": "codex",
+                    "driver": "codex-exec",
+                    "binary": fake_codex,
+                    "home_dir": codex_home,
+                    "default_model": "gpt-5.4"
+                },
+                {
+                    "tenant": "research",
+                    "id": "codex-2",
+                    "family": "codex",
+                    "driver": "codex-exec",
+                    "binary": fake_codex,
+                    "home_dir": codex_home_2,
+                    "default_model": "gpt-5.4-mini"
+                }
+            ]
         }
     });
     fs::write(&gw_cfg_path, serde_json::to_vec_pretty(&gw_cfg).unwrap()).unwrap();
@@ -320,12 +365,15 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
         )
         .await;
         let found_402 = evs["events"].as_array().unwrap().iter().any(|e| {
+            let p = &e["payload"];
+            let acct_model_matches = (p["account"] == "research/codex-1"
+                && p["model"] == "gpt-5.4")
+                || (p["account"] == "research/codex-2" && p["model"] == "gpt-5.4-mini");
             e["kind"] == "model.request"
-                && e["payload"]["account"] == "research/codex-1"
-                && e["payload"]["job_id"] == run_id
-                && e["payload"]["model"] == "gpt-5.4"
-                && e["payload"]["status"] == 402
-                && e["payload"]["refused"] == "quota_exhausted"
+                && p["job_id"] == run_id
+                && p["status"] == 402
+                && p["refused"] == "quota_exhausted"
+                && acct_model_matches
         });
         if found_402 {
             break;
