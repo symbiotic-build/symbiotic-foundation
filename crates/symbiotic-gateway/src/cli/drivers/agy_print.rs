@@ -13,7 +13,7 @@ use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport}
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
-    sync::{mpsc, watch},
+    sync::watch,
 };
 
 pub(crate) fn prompt_bytes_for(req: &InvokeRequest) -> usize {
@@ -182,10 +182,10 @@ fn parse_snake_usage(v: &Value) -> Option<(UsageReport, CliUsage)> {
     ))
 }
 
-pub async fn run(
+pub(crate) async fn run(
     ctx: &DriverContext,
     req: &InvokeRequest,
-    tx: mpsc::Sender<ServerFrame>,
+    tx: crate::cli::FrameSender,
     mut cancel: watch::Receiver<bool>,
     latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {

@@ -15,11 +15,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use symbiotic_harness::protocol::{InvokeRequest, ServerFrame, UsageReport};
+use symbiotic_harness::protocol::{InvokeRequest, UsageReport};
 use tokio::{
     io::AsyncReadExt,
     process::{ChildStderr, Command},
-    sync::{mpsc, watch},
+    sync::watch,
     task::JoinHandle,
 };
 use zeroize::Zeroizing;
@@ -100,11 +100,11 @@ pub(crate) fn record_latest_usage(tracker: &LatestUsage, cli_usage: &CliUsage) {
 }
 
 /// Dispatch an invocation to the selected native CLI driver.
-pub async fn run_driver(
+pub(crate) async fn run_driver(
     kind: DriverKind,
     ctx: &DriverContext,
     req: &InvokeRequest,
-    tx: mpsc::Sender<ServerFrame>,
+    tx: crate::cli::FrameSender,
     cancel: watch::Receiver<bool>,
     latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {

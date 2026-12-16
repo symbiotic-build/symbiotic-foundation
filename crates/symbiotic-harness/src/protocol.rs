@@ -16,7 +16,8 @@ pub const RUN: &str = "x-symbiotic-run";
 
 const MAX_FAMILY_LEN: usize = 64;
 const MAX_MODEL_LEN: usize = 128;
-const MAX_PROMPT_BYTES: usize = 4 * 1024 * 1024;
+/// Shared maximum prompt byte size enforced by admission and `--prompt-file` reads.
+pub const MAX_PROMPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SYSTEM_APPEND_BYTES: usize = 256 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 /// Shared maximum serialized NDJSON frame size in bytes (excluding trailing `\n`).

@@ -211,18 +211,22 @@ commit records are not alternative canonical accounting stores.
   Direct gateway transports — legacy HTTP passthrough (tracked in
   [`#187`](https://github.com/symbiotic-build/symbiotic-foundation/issues/187)) and
   native CLI/MCP sessions (`symbiotic-gateway` `cli`, PR `#232`) — operate outside the
-  queued reservation engine: they enforce `AccountAdmission` capacity and cooldowns,
-  Core quota-window gating (Codex), and durable post-attempt `outbox.sqlite` ->
-  `symbiotic-core-service` (`RequestRecord`) accounting, with no automatic
-  same-attempt replay after uncertain timeouts, disconnects, or interruptions.
-  Reconcile uncertain gateway outcomes using the rules below
-  ([Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation)):
+  queued reservation engine under the 2026-12-16 operator spend-scope decision
+  ([`e3f6fff`](https://github.com/symbiotic-build/symbiotic-foundation/commit/e3f6fff)):
+  they enforce `AccountAdmission` capacity and cooldowns, Core quota-window gating
+  (Codex), and durable post-attempt `outbox.sqlite` -> `symbiotic-core-service`
+  (`RequestRecord`) accounting, with no automatic same-attempt replay after uncertain
+  timeouts, disconnects, or interruptions. Reconcile uncertain gateway outcomes using the
+  rules below ([Receipt Lookup and Reconciliation](../../crates/symbiotic-gateway/README.md#receipt-lookup-and-reconciliation)):
   - **By `job_id` (all attempts of an operation or retried HTTP request):**
     1. **Check `outbox.sqlite` first** and collect all matching pending rows.
     2. **Always paginate Core `events.since` from `"after": 0` through the empty
        page (`"events": []`)** — even when pending rows exist — matching
        `kind == "model.request"` and `payload.job_id`, advancing `"after"` to
-       each page's `"last_seq"`.
+       each page's `"last_seq"` (accepted lead decision: full `events.since`
+       scan is intentional for infrequent manual incident recovery so PR `#232`
+       does not widen Core's RPC surface; indexed `job_id`/`request_id` query
+       APIs remain a standalone future Core enhancement).
     3. **Deduplicate by `request_id`** across both stores so every attempt
        (already delivered or still pending) is counted once.
   - **By exact `request_id` (single attempt lookup):** check pending

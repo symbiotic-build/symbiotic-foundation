@@ -27,7 +27,7 @@ use std::{
 use symbiotic_harness::protocol::{MAX_NDJSON_FRAME_BYTES, ServerFrame};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::oneshot,
     task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
@@ -97,8 +97,8 @@ impl Drop for McpRelay {
 
 impl McpRelay {
     /// Bind an ephemeral `127.0.0.1:0` HTTP/1.1 MCP endpoint forwarding requests into `tx_to_worker`.
-    pub async fn start(
-        tx_to_worker: mpsc::Sender<ServerFrame>,
+    pub(crate) async fn start(
+        tx_to_worker: crate::cli::FrameSender,
     ) -> Result<(Self, McpRelayHandle), GatewayError> {
         let mut token_bytes = [0u8; 32];
         token_bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -184,7 +184,7 @@ struct RelayState {
     bearer: String,
     next_id: AtomicU64,
     pending: PendingMap,
-    tx_to_worker: mpsc::Sender<ServerFrame>,
+    tx_to_worker: crate::cli::FrameSender,
 }
 
 impl RelayState {
@@ -240,19 +240,22 @@ impl RelayState {
             id: relay_id.clone(),
             body: payload,
         };
-        if symbiotic_harness::encode_ndjson_line(&frame).is_err() {
-            return json_response(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": rpc_id,
-                    "error": {
-                        "code": -32000,
-                        "message": "tool_request_too_large: MCP request frame exceeds 16 MiB transport limit"
-                    }
-                }),
-            );
-        }
+        let encoded = match symbiotic_harness::encode_ndjson_line(&frame) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": -32000,
+                            "message": "tool_request_too_large: MCP request frame exceeds 16 MiB transport limit"
+                        }
+                    }),
+                );
+            }
+        };
 
         let (tx, rx) = oneshot::channel();
         {
@@ -266,7 +269,7 @@ impl RelayState {
             guard.insert(relay_id.clone(), tx);
         }
 
-        if self.tx_to_worker.send(frame).await.is_err() {
+        if self.tx_to_worker.send_encoded(encoded).await.is_err() {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -349,7 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_relay_enforces_bearer_and_routes_rpc() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = crate::cli::frame_channel(4);
         let (relay, handle) = McpRelay::start(tx).await.unwrap();
         let endpoint = relay.endpoint().clone();
 
@@ -364,7 +367,14 @@ mod tests {
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
         let respond_task = tokio::spawn(async move {
-            let Some(ServerFrame::McpRequest { id, body }) = rx.recv().await else {
+            let Some(crate::cli::OutboundFrame::Encoded(bytes)) = rx.recv().await else {
+                panic!("expected pre-encoded mcp request frame");
+            };
+            assert!(bytes.ends_with(b"\n"));
+            assert!(bytes.len() <= MAX_NDJSON_FRAME_BYTES + 1);
+            let ServerFrame::McpRequest { id, body } =
+                serde_json::from_slice(&bytes[..bytes.len() - 1]).unwrap()
+            else {
                 panic!("expected mcp request");
             };
             assert_eq!(body["method"], "tools/list");
@@ -390,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = crate::cli::frame_channel(4);
         let (relay, handle) = McpRelay::start(tx).await.unwrap();
         let endpoint = relay.endpoint().clone();
 
@@ -428,8 +438,15 @@ mod tests {
         );
 
         let respond_task = tokio::spawn(async move {
-            let Some(ServerFrame::McpRequest { id, body }) = rx.recv().await else {
-                panic!("expected follow-up mcp request on open stream");
+            let Some(crate::cli::OutboundFrame::Encoded(bytes)) = rx.recv().await else {
+                panic!("expected pre-encoded follow-up mcp request on open stream");
+            };
+            assert!(bytes.ends_with(b"\n"));
+            assert!(bytes.len() <= MAX_NDJSON_FRAME_BYTES + 1);
+            let ServerFrame::McpRequest { id, body } =
+                serde_json::from_slice(&bytes[..bytes.len() - 1]).unwrap()
+            else {
+                panic!("expected mcp request");
             };
             assert_eq!(body["method"], "tools/list");
             handle.deliver_response(
