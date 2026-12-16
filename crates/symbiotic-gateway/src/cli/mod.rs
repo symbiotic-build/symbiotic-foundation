@@ -304,7 +304,7 @@ impl CliPool {
         let mut saw_quota_open = false;
         let mut saw_non_quota_rejection = false;
         let mut exhausted_account: Option<String> = None;
-        let mut candidates: Vec<(u8, usize, usize)> = Vec::new();
+        let mut candidates: Vec<(u8, usize, usize, bool)> = Vec::new();
 
         for offset in 0..len {
             let idx = (start + offset) % len;
@@ -327,14 +327,17 @@ impl CliPool {
             }
             saw_argv_ok = true;
 
+            let mut refreshed_in_rank = false;
             if requires_quota_gate(acc) {
                 let scope = acc.record_account();
-                let closed = records.closed_native(&scope).await.unwrap_or(true);
-                if closed {
-                    if exhausted_account.is_none() {
-                        exhausted_account = Some(scope);
+                if records.is_closed(&scope).unwrap_or(true) {
+                    refreshed_in_rank = true;
+                    if records.closed_native(&scope).await.unwrap_or(true) {
+                        if exhausted_account.is_none() {
+                            exhausted_account = Some(scope);
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
             saw_quota_open = true;
@@ -356,18 +359,18 @@ impl CliPool {
                 (Mode::Stateless, DriverKind::AgyAcp) => 1,
                 _ => 0,
             };
-            candidates.push((tier, in_flight, idx));
+            candidates.push((tier, in_flight, idx, refreshed_in_rank));
         }
 
         candidates.sort_by_key(|c| (c.0, c.1));
 
-        for (_, _, idx) in candidates {
+        for (_, _, idx, refreshed_in_rank) in candidates {
             let slot = &self.slots[idx];
             let Ok(Some(permit)) = slot.admission.try_acquire() else {
                 saw_non_quota_rejection = true;
                 continue;
             };
-            if requires_quota_gate(&slot.config) {
+            if requires_quota_gate(&slot.config) && !refreshed_in_rank {
                 let scope = slot.config.record_account();
                 if records.closed_native(&scope).await.unwrap_or(true) {
                     if exhausted_account.is_none() {
@@ -818,16 +821,18 @@ fn encode_server_frames(
 {
     poll_fn(move |cx| match rx.poll_recv(cx) {
         std::task::Poll::Ready(Some(frame)) => {
-            let mut line = serde_json::to_string(&frame).unwrap_or_else(|e| {
-                serde_json::json!({
-                    "type": "error",
-                    "code": "encode_failed",
-                    "message": e.to_string(),
+            let bytes = symbiotic_harness::encode_ndjson_line(&frame).unwrap_or_else(|e| {
+                symbiotic_harness::encode_ndjson_line(&ServerFrame::Error {
+                    code: "encode_failed".into(),
+                    message: e.to_string(),
                 })
-                .to_string()
+                .unwrap_or_else(|_| {
+                    Bytes::from_static(
+                        b"{\"type\":\"error\",\"code\":\"encode_failed\",\"message\":\"frame_exceeds_limit\"}\n",
+                    )
+                })
             });
-            line.push('\n');
-            std::task::Poll::Ready(Some(Ok(Frame::data(Bytes::from(line)))))
+            std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
         }
         std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
         std::task::Poll::Pending => std::task::Poll::Pending,
@@ -2781,7 +2786,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
                                 .unwrap_or("");
                             let now = chrono::Utc::now();
                             let reset = now + chrono::Duration::hours(2);
-                            let budgets = if acc == "default/codex-2" {
+                            let budgets = if acc == "default/codex-1" {
                                 let entered_tx = entered.lock().unwrap().take();
                                 if let Some(tx) = entered_tx {
                                     let _ = tx.send(());
@@ -2790,29 +2795,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
                                 if let Some(rx) = release_rx {
                                     let _ = rx.await;
                                 }
-                                serde_json::json!([{
-                                    "id": "default/codex-2/codex.secondary",
-                                    "account": "default/codex-2",
-                                    "name": "codex.secondary",
-                                    "unit": "percent",
-                                    "limit": 100.0,
-                                    "spent": 100.0,
-                                    "warn_at": 0.9,
-                                    "state": "exhausted",
-                                    "over_limit_allowed": false,
-                                    "open_decision_ids": [],
-                                    "reading": {
-                                        "name": "codex.secondary",
-                                        "unit": "percent",
-                                        "used": 100.0,
-                                        "limit": 100.0,
-                                        "window_minutes": 10080,
-                                        "read_at": now,
-                                        "resets_at": reset
-                                    },
-                                    "updated": now
-                                }])
-                            } else {
                                 serde_json::json!([{
                                     "id": "default/codex-1/codex.secondary",
                                     "account": "default/codex-1",
@@ -2828,6 +2810,29 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
                                         "name": "codex.secondary",
                                         "unit": "percent",
                                         "used": 10.0,
+                                        "limit": 100.0,
+                                        "window_minutes": 10080,
+                                        "read_at": now,
+                                        "resets_at": reset
+                                    },
+                                    "updated": now
+                                }])
+                            } else {
+                                serde_json::json!([{
+                                    "id": "default/codex-2/codex.secondary",
+                                    "account": "default/codex-2",
+                                    "name": "codex.secondary",
+                                    "unit": "percent",
+                                    "limit": 100.0,
+                                    "spent": 100.0,
+                                    "warn_at": 0.9,
+                                    "state": "exhausted",
+                                    "over_limit_allowed": false,
+                                    "open_decision_ids": [],
+                                    "reading": {
+                                        "name": "codex.secondary",
+                                        "unit": "percent",
+                                        "used": 100.0,
                                         "limit": 100.0,
                                         "window_minutes": 10080,
                                         "read_at": now,
@@ -2893,8 +2898,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
                     .await
                     .unwrap();
             } else {
-                let now = chrono::Utc::now();
-                let reset = now + chrono::Duration::hours(2);
+                let future = chrono::Utc::now() + chrono::Duration::seconds(5);
+                let reset = future + chrono::Duration::hours(2);
                 records
                     .budgets(&serde_json::json!([{
                         "id": "default/codex-1/codex.secondary",
@@ -2913,10 +2918,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
                             "used": 100.0,
                             "limit": 100.0,
                             "window_minutes": 10080,
-                            "read_at": now,
+                            "read_at": future,
                             "resets_at": reset
                         },
-                        "updated": now
+                        "updated": future
                     }]))
                     .unwrap();
             }
@@ -2943,5 +2948,165 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
 
         run_case(false).await;
         run_case(true).await;
+    }
+
+    #[tokio::test]
+    async fn cli_pool_fetches_open_codex_budget_once_per_acquire() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core_sock = dir.path().join("core.sock");
+        let core_listener = tokio::net::UnixListener::bind(&core_sock).unwrap();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let allow_over_limit = Arc::new(AtomicBool::new(false));
+        let gets_task = Arc::clone(&gets);
+        let allow_task = Arc::clone(&allow_over_limit);
+        let core_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = core_listener.accept().await else {
+                    break;
+                };
+                let gets = Arc::clone(&gets_task);
+                let allow = Arc::clone(&allow_task);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let req_val: serde_json::Value =
+                            serde_json::from_str(line.trim()).unwrap_or(serde_json::Value::Null);
+                        assert_eq!(req_val["call"], "budget.get");
+                        gets.fetch_add(1, Ordering::SeqCst);
+                        let now = chrono::Utc::now();
+                        let reset = now + chrono::Duration::hours(2);
+                        let (spent, state, over_limit) = if allow.load(Ordering::SeqCst) {
+                            (100.0, "exhausted", true)
+                        } else {
+                            (10.0, "open", false)
+                        };
+                        let reply = serde_json::json!({
+                            "ok": {
+                                "budgets": [{
+                                    "id": "default/codex-1/codex.secondary",
+                                    "account": "default/codex-1",
+                                    "name": "codex.secondary",
+                                    "unit": "percent",
+                                    "limit": 100.0,
+                                    "spent": spent,
+                                    "warn_at": 0.9,
+                                    "state": state,
+                                    "over_limit_allowed": over_limit,
+                                    "open_decision_ids": [],
+                                    "reading": {
+                                        "name": "codex.secondary",
+                                        "unit": "percent",
+                                        "used": spent,
+                                        "limit": 100.0,
+                                        "window_minutes": 10080,
+                                        "read_at": now,
+                                        "resets_at": reset
+                                    },
+                                    "updated": now
+                                }]
+                            }
+                        });
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let mut c1 = test_account("codex-1", DriverKind::Codex);
+        c1.family = "codex".into();
+        let mut cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: dir.path().join("harness.sock"),
+                group_readable: false,
+                max_connections: 16,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![c1],
+            },
+        );
+        cfg.core_socket_path = core_sock;
+
+        let req = InvokeRequest {
+            family: "codex".into(),
+            model: None,
+            mode: Mode::Stateless,
+            prompt: "hello".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: Some(5),
+            mcp_tools: vec![],
+        };
+
+        let gateway = Gateway::open(cfg.clone()).unwrap();
+        let cli = gateway.cli_state().unwrap();
+        let pool = cli.pool.clone();
+        let records = cli.records.clone();
+
+        // 1. Cold start: acquires open slot and runs exactly one Core budget lookup.
+        let lease1 = pool.acquire(&req, &records).await.unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        drop(lease1);
+
+        // 2. Warm open cache: still performs exactly one Core budget lookup per acquire.
+        let lease2 = pool.acquire(&req, &records).await.unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+        drop(lease2);
+
+        // 3. Persist exhausted gate, restart Gateway so last_refresh is None, then grant
+        // allow_over_limit in Core: ranking refreshes once and slot-claim does not re-fetch.
+        let now = chrono::Utc::now();
+        let reset = now + chrono::Duration::hours(2);
+        records
+            .budgets(&serde_json::json!([{
+                "id": "default/codex-1/codex.secondary",
+                "account": "default/codex-1",
+                "name": "codex.secondary",
+                "unit": "percent",
+                "limit": 100.0,
+                "spent": 100.0,
+                "warn_at": 0.9,
+                "state": "exhausted",
+                "over_limit_allowed": false,
+                "open_decision_ids": [],
+                "reading": {
+                    "name": "codex.secondary",
+                    "unit": "percent",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "window_minutes": 10080,
+                    "read_at": now,
+                    "resets_at": reset
+                },
+                "updated": now
+            }]))
+            .unwrap();
+        records.outbox.flush().await.unwrap();
+        drop(records);
+        drop(pool);
+        drop(cli);
+        drop(gateway);
+
+        allow_over_limit.store(true, Ordering::SeqCst);
+        let restarted = Gateway::open(cfg).unwrap();
+        let cli2 = restarted.cli_state().unwrap();
+        let lease3 = cli2.pool.acquire(&req, &cli2.records).await.unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 3);
+        drop(lease3);
+
+        core_task.abort();
     }
 }

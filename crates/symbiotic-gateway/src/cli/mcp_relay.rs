@@ -235,6 +235,25 @@ impl RelayState {
         }
 
         let relay_id = format!("mcp-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let rpc_id = payload.get("id").cloned().unwrap_or(Value::Null);
+        let frame = ServerFrame::McpRequest {
+            id: relay_id.clone(),
+            body: payload,
+        };
+        if symbiotic_harness::encode_ndjson_line(&frame).is_err() {
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32000,
+                        "message": "tool_request_too_large: MCP request frame exceeds 16 MiB transport limit"
+                    }
+                }),
+            );
+        }
+
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -247,15 +266,7 @@ impl RelayState {
             guard.insert(relay_id.clone(), tx);
         }
 
-        if self
-            .tx_to_worker
-            .send(ServerFrame::McpRequest {
-                id: relay_id.clone(),
-                body: payload,
-            })
-            .await
-            .is_err()
-        {
+        if self.tx_to_worker.send(frame).await.is_err() {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -374,6 +385,71 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
         let json: Value = ok.json().await.unwrap();
         assert_eq!(json["result"]["tools"], serde_json::json!([]));
+        respond_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let (relay, handle) = McpRelay::start(tx).await.unwrap();
+        let endpoint = relay.endpoint().clone();
+
+        // Construct a valid JSON-RPC body slightly below MAX_MCP_BODY_BYTES (16 MiB) whose
+        // ServerFrame::McpRequest envelope pushes the encoded NDJSON line past MAX_NDJSON_FRAME_BYTES.
+        let prefix = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":"big.txt","replacement":""#;
+        let suffix = r#"","target":"x"}}}"#;
+        let pad_len = MAX_MCP_BODY_BYTES - 16 - prefix.len() - suffix.len();
+        let raw_body = format!("{prefix}{}{suffix}", "a".repeat(pad_len));
+        assert!(raw_body.len() < MAX_MCP_BODY_BYTES);
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let too_large = client
+            .post(&endpoint.url)
+            .timeout(Duration::from_secs(2))
+            .header("Authorization", format!("Bearer {}", endpoint.bearer_token))
+            .header("Content-Type", "application/json")
+            .body(raw_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_large.status(), StatusCode::OK);
+        let err_json: Value = too_large.json().await.unwrap();
+        assert_eq!(err_json["id"], 7);
+        assert_eq!(err_json["error"]["code"], -32000);
+        assert!(
+            err_json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("tool_request_too_large")),
+            "expected tool_request_too_large error, got: {err_json}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "oversized MCP request must not be enqueued onto worker frame channel"
+        );
+
+        let respond_task = tokio::spawn(async move {
+            let Some(ServerFrame::McpRequest { id, body }) = rx.recv().await else {
+                panic!("expected follow-up mcp request on open stream");
+            };
+            assert_eq!(body["method"], "tools/list");
+            handle.deliver_response(
+                &id,
+                200,
+                serde_json::json!({"jsonrpc":"2.0","id":8,"result":{"tools":[]}}),
+            );
+        });
+
+        let ok = client
+            .post(&endpoint.url)
+            .header("Authorization", format!("Bearer {}", endpoint.bearer_token))
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok_json: Value = ok.json().await.unwrap();
+        assert_eq!(ok_json["id"], 8);
+        assert_eq!(ok_json["result"]["tools"], serde_json::json!([]));
         respond_task.await.unwrap();
     }
 }
