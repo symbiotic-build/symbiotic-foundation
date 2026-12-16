@@ -76,6 +76,7 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
     let gw_runtime = dir.path().join("gw-runtime");
     let codex_home = dir.path().join("codex-home");
     let codex_home_2 = dir.path().join("codex-home-2");
+    let codex_home_alias = dir.path().join("codex-home-alias");
     let ws = dir.path().join("workspace");
     let empty_warden = dir.path().join("warden-state");
     for d in [
@@ -85,6 +86,7 @@ async fn gateway_cli_codex_real_core_refusal_allowance_and_reconcile() {
         &gw_runtime,
         &codex_home,
         &codex_home_2,
+        &codex_home_alias,
         &ws,
         &empty_warden,
     ] {
@@ -225,6 +227,14 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
                     "binary": fake_codex,
                     "home_dir": codex_home_2,
                     "default_model": "gpt-5.4-mini"
+                },
+                {
+                    "tenant": "research",
+                    "id": "codex-alias",
+                    "family": "coding",
+                    "driver": "codex-exec",
+                    "binary": fake_codex,
+                    "home_dir": codex_home_alias
                 }
             ]
         }
@@ -497,6 +507,88 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
     .await;
     assert_eq!(report["passed"], json!(true), "reconcile failed: {report}");
     assert_eq!(report["requests"]["unknown_job"], json!([]));
+
+    // 5. Custom family alias with both request model and account default_model omitted falls back to the configured family ("coding").
+    core_call(
+        &core_state,
+        "request.record",
+        json!({
+            "request_id": "seed-meter-exhausted-alias",
+            "job_id": run_id,
+            "account": "research/codex-alias",
+            "route": "passthrough:coding",
+            "model": "gpt-5.4",
+            "status": 200,
+            "time": exhausted_time,
+            "usage": {
+                "normalized": { "input_tokens": 10, "output_tokens": 3 },
+                "provider": {}
+            },
+            "meter": {
+                "readings": [{
+                    "name": "codex.secondary",
+                    "unit": "percent",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "window_minutes": 10080,
+                    "read_at": exhausted_time,
+                    "resets_at": reset_str
+                }],
+                "provider": {}
+            }
+        }),
+    )
+    .await;
+
+    let alias_err = HarnessClient::invoke(
+        &cli_sock,
+        &ws,
+        Some(run_id),
+        InvokeRequest {
+            family: "coding".into(),
+            model: None,
+            mode: Mode::Stateless,
+            prompt: "hello-alias".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: Some(10),
+            mcp_tools: vec![],
+        },
+    )
+    .await
+    .expect_err("exhausted research/codex-alias under custom family must refuse");
+    assert!(
+        alias_err.to_string().contains("quota_exhausted:"),
+        "expected quota_exhausted refusal for custom family, got: {alias_err}"
+    );
+
+    let alias_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let evs = core_call(
+            &core_state,
+            "events.since",
+            json!({"after": 0, "limit": 100}),
+        )
+        .await;
+        let found_alias_402 = evs["events"].as_array().unwrap().iter().any(|e| {
+            let p = &e["payload"];
+            e["kind"] == "model.request"
+                && p["job_id"] == run_id
+                && p["account"] == "research/codex-alias"
+                && p["route"] == "cli:coding"
+                && p["model"] == "coding"
+                && p["status"] == 402
+                && p["refused"] == "quota_exhausted"
+        });
+        if found_alias_402 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < alias_deadline,
+            "timed out waiting for custom-family 402 record delivery to real Core"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     core_task.abort();
 }
@@ -1088,10 +1180,70 @@ fn gateway_cli_documented_recovery_scripts_handle_dedup_and_later_page_failure()
     std::fs::create_dir_all(&core_state).unwrap();
     std::fs::create_dir_all(&bin_dir).unwrap();
 
+    let rec_cli_111_core = serde_json::json!({
+        "request_id": "cli-111",
+        "job_id": "run-1",
+        "account": "default/codex-1",
+        "status": 200,
+        "usage": {
+            "normalized": { "input_tokens": 12, "output_tokens": 4 },
+            "provider": { "total_tokens": 16 }
+        }
+    });
+    let rec_cli_111_pending = serde_json::json!({
+        "request_id": "cli-111",
+        "job_id": "run-1",
+        "account": "default/codex-1",
+        "status": 200,
+        "usage": {
+            "normalized": { "input_tokens": 11, "output_tokens": 3 },
+            "provider": { "total_tokens": 14 }
+        }
+    });
+    let rec_cli_222_core = serde_json::json!({
+        "request_id": "cli-222",
+        "job_id": "run-1",
+        "account": "default/codex-1",
+        "status": 504,
+        "usage": {
+            "normalized": { "input_tokens": 22, "output_tokens": 5 },
+            "provider": { "total_tokens": 27 }
+        }
+    });
+    let rec_cli_333_pending = serde_json::json!({
+        "request_id": "cli-333",
+        "job_id": "run-1",
+        "account": "default/codex-1",
+        "status": 402,
+        "refused": "quota_exhausted",
+        "usage": null
+    });
+    let rec_retry_core = serde_json::json!({
+        "request_id": "-retry",
+        "job_id": "",
+        "account": "default/codex-1",
+        "status": 502,
+        "usage": {
+            "normalized": { "input_tokens": 31, "output_tokens": 0 },
+            "provider": { "total_tokens": 31 }
+        }
+    });
+    let rec_retry2_pending = serde_json::json!({
+        "request_id": "-retry.2",
+        "job_id": "",
+        "account": "default/codex-1",
+        "status": 502,
+        "usage": {
+            "normalized": { "input_tokens": 41, "output_tokens": 0 },
+            "provider": { "total_tokens": 41 }
+        }
+    });
+
     let fake_core = bin_dir.join("symbiotic-core");
     std::fs::write(
         &fake_core,
-        r#"#!/usr/bin/env python3
+        format!(
+            r#"#!/usr/bin/env python3
 import json, os, sys
 mode = os.environ.get("FAKE_CORE_MODE", "ok")
 req = json.loads(sys.argv[4])
@@ -1100,17 +1252,21 @@ if mode == "fail_page2" and after > 0:
     print("mock page 2 failure", file=sys.stderr)
     sys.exit(1)
 if after == 0:
-    print(json.dumps({
+    print(json.dumps({{
         "events": [
-            {"seq": 1, "kind": "model.request", "payload": {"request_id": "cli-111", "job_id": "run-1", "account": "default/codex-1", "status": 200}},
-            {"seq": 2, "kind": "model.request", "payload": {"request_id": "cli-222", "job_id": "run-1", "account": "default/codex-1", "status": 504}},
-            {"seq": 3, "kind": "model.request", "payload": {"request_id": "-retry", "job_id": "", "account": "default/codex-1", "status": 502}},
+            {{"seq": 1, "kind": "model.request", "payload": {c111}}},
+            {{"seq": 2, "kind": "model.request", "payload": {c222}}},
+            {{"seq": 3, "kind": "model.request", "payload": {retry}}},
         ],
         "last_seq": 3,
-    }))
+    }}))
 else:
-    print(json.dumps({"events": [], "last_seq": 3}))
+    print(json.dumps({{"events": [], "last_seq": 3}}))
 "#,
+            c111 = rec_cli_111_core,
+            c222 = rec_cli_222_core,
+            retry = rec_retry_core,
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&fake_core, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1124,29 +1280,17 @@ else:
     .unwrap();
     conn.execute(
         "INSERT INTO outbox (seq, request_id, record) VALUES (?1, ?2, ?3)",
-        (
-            1i64,
-            "cli-111",
-            serde_json::json!({"request_id": "cli-111", "job_id": "run-1", "account": "default/codex-1", "status": 200}).to_string(),
-        ),
+        (1i64, "cli-111", rec_cli_111_pending.to_string()),
     )
     .unwrap();
     conn.execute(
         "INSERT INTO outbox (seq, request_id, record) VALUES (?1, ?2, ?3)",
-        (
-            2i64,
-            "cli-333",
-            serde_json::json!({"request_id": "cli-333", "job_id": "run-1", "account": "default/codex-1", "status": 402, "refused": "quota_exhausted"}).to_string(),
-        ),
+        (2i64, "cli-333", rec_cli_333_pending.to_string()),
     )
     .unwrap();
     conn.execute(
         "INSERT INTO outbox (seq, request_id, record) VALUES (?1, ?2, ?3)",
-        (
-            3i64,
-            "-retry.2",
-            serde_json::json!({"request_id": "-retry.2", "job_id": "", "account": "default/codex-1", "status": 502}).to_string(),
-        ),
+        (3i64, "-retry.2", rec_retry2_pending.to_string()),
     )
     .unwrap();
     drop(conn);
@@ -1172,7 +1316,7 @@ else:
             .unwrap()
     };
 
-    // Procedure A Step 1 saves 2 pending receipts to OUTBOX_SNAPSHOT.
+    // Procedure A Step 1 saves 2 complete pending receipts (including usage) to OUTBOX_SNAPSHOT.
     let out_a1 = run_script(&scripts[0], "", "ok");
     assert!(
         out_a1.status.success(),
@@ -1181,7 +1325,13 @@ else:
     );
     let snap_raw = std::fs::read_to_string(&snap_path).unwrap();
     let snap_json: Value = serde_json::from_str(&snap_raw).unwrap();
-    assert_eq!(snap_json.as_object().unwrap().len(), 2);
+    assert_eq!(
+        snap_json,
+        serde_json::json!({
+            "cli-111": { "source": "pending:seq=1", "record": rec_cli_111_pending },
+            "cli-333": { "source": "pending:seq=2", "record": rec_cli_333_pending },
+        })
+    );
 
     // Procedure A Step 2 failing on page 2 after page 1 added cli-222 must still exit 2 and report 2 pending receipts.
     let out_a2_p2 = run_script(&scripts[1], "", "fail_page2");
@@ -1203,7 +1353,7 @@ else:
         String::from_utf8_lossy(&out_a2_ok.stderr)
     );
     let std_a2_ok = String::from_utf8_lossy(&out_a2_ok.stdout);
-    let parsed_rows: Vec<(String, String, i64)> = std_a2_ok
+    let parsed_rows: Vec<(String, Value)> = std_a2_ok
         .lines()
         .map(|line| {
             let (req_id, json_str) = line
@@ -1211,31 +1361,48 @@ else:
                 .unwrap_or_else(|| panic!("expected '<request_id> <json>' line, got: {line}"));
             let row: Value = serde_json::from_str(json_str)
                 .unwrap_or_else(|e| panic!("invalid JSON in row '{line}': {e}"));
-            let source = row["source"].as_str().unwrap_or_default().to_string();
-            let status = row["record"]["status"]
-                .as_i64()
-                .unwrap_or_else(|| panic!("missing integer record.status in row: {row}"));
-            (req_id.to_string(), source, status)
+            (req_id.to_string(), row)
         })
         .collect();
     assert_eq!(
         parsed_rows,
         vec![
-            ("cli-111".to_string(), "core".to_string(), 200),
-            ("cli-222".to_string(), "core".to_string(), 504),
-            ("cli-333".to_string(), "pending:seq=2".to_string(), 402),
+            (
+                "cli-111".to_string(),
+                serde_json::json!({ "source": "core", "record": rec_cli_111_core })
+            ),
+            (
+                "cli-222".to_string(),
+                serde_json::json!({ "source": "core", "record": rec_cli_222_core })
+            ),
+            (
+                "cli-333".to_string(),
+                serde_json::json!({ "source": "pending:seq=2", "record": rec_cli_333_pending })
+            ),
         ],
-        "expected exact deduplicated 3-row output without duplicates, got: {std_a2_ok}"
+        "expected exact deduplicated 3-row output with complete usage and fields, got: {std_a2_ok}"
     );
 
     // Procedure B Step 1 pending hit, Step 2 delivered hit (0), miss (1), and page-2 failure (2).
     let out_b1 = run_script(&scripts[2], "cli-333", "ok");
     assert!(out_b1.status.success());
-    assert!(String::from_utf8_lossy(&out_b1.stdout).contains("pending: 2 cli-333"));
+    let b1_line = String::from_utf8_lossy(&out_b1.stdout);
+    let b1_json_str = b1_line
+        .trim_end()
+        .strip_prefix("pending: 2 cli-333 ")
+        .unwrap_or_else(|| panic!("expected 'pending: 2 cli-333 <json>', got: {b1_line}"));
+    let b1_record: Value = serde_json::from_str(b1_json_str).unwrap();
+    assert_eq!(b1_record, rec_cli_333_pending);
 
     let out_b2_hit = run_script(&scripts[3], "cli-222", "ok");
     assert!(out_b2_hit.status.success());
-    assert!(String::from_utf8_lossy(&out_b2_hit.stdout).contains("delivered:"));
+    let b2_line = String::from_utf8_lossy(&out_b2_hit.stdout);
+    let b2_json_str = b2_line
+        .trim_end()
+        .strip_prefix("delivered: ")
+        .unwrap_or_else(|| panic!("expected 'delivered: <json>', got: {b2_line}"));
+    let b2_record: Value = serde_json::from_str(b2_json_str).unwrap();
+    assert_eq!(b2_record, rec_cli_222_core);
 
     let out_b2_miss = run_script(&scripts[3], "cli-999", "ok");
     assert_eq!(out_b2_miss.status.code(), Some(1));
@@ -1275,25 +1442,27 @@ else:
         String::from_utf8_lossy(&out_empty_a2.stderr)
     );
     let empty_stdout = String::from_utf8_lossy(&out_empty_a2.stdout);
-    let empty_rows: Vec<(String, String, i64)> = empty_stdout
+    let empty_rows: Vec<(String, Value)> = empty_stdout
         .lines()
         .map(|line| {
             let (req_id, json_str) = line
                 .split_once(' ')
                 .unwrap_or_else(|| panic!("expected '<request_id> <json>' line, got: {line}"));
             let row: Value = serde_json::from_str(json_str).unwrap();
-            (
-                req_id.to_string(),
-                row["source"].as_str().unwrap_or_default().to_string(),
-                row["record"]["status"].as_i64().unwrap(),
-            )
+            (req_id.to_string(), row)
         })
         .collect();
     assert_eq!(
         empty_rows,
         vec![
-            ("-retry".to_string(), "core".to_string(), 502),
-            ("-retry.2".to_string(), "pending:seq=3".to_string(), 502),
+            (
+                "-retry".to_string(),
+                serde_json::json!({ "source": "core", "record": rec_retry_core })
+            ),
+            (
+                "-retry.2".to_string(),
+                serde_json::json!({ "source": "pending:seq=3", "record": rec_retry2_pending })
+            ),
         ]
     );
 

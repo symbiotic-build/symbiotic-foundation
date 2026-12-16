@@ -315,6 +315,9 @@ impl WorkerMcpServer {
         if !meta.is_file() {
             return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
         }
+        if meta.len() > MAX_FILE_READ_BYTES {
+            return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
+        }
         let content = read_workspace_utf8_file(&path, raw, MAX_FILE_READ_BYTES)?;
         if start.is_none() && end.is_none() {
             return Ok(content);
@@ -387,6 +390,11 @@ impl WorkerMcpServer {
             let meta = fs::metadata(&read_path)?;
             if !meta.is_file() {
                 return Err(HarnessError::Workspace(format!("not_a_file: {raw_name}")));
+            }
+            if meta.len() > MAX_FILE_READ_BYTES {
+                return Err(HarnessError::Workspace(format!(
+                    "file_too_large: {raw_name}"
+                )));
             }
             read_workspace_utf8_file(&read_path, &raw_name, MAX_FILE_READ_BYTES)
         })
@@ -580,7 +588,7 @@ impl WorkerMcpServer {
                     stats.skipped_files += 1;
                     continue;
                 };
-                if !meta.is_file() {
+                if !meta.is_file() || meta.len() > MAX_FILE_READ_BYTES {
                     stats.skipped_files += 1;
                     continue;
                 }
