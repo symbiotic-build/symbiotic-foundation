@@ -22,7 +22,7 @@ const EGRESS_ROUTE_HEADER: &str = "spaceport-egress-route";
 
 /// Parse an `egress_proxy` string as either an HTTP(S) proxy URL (`Ok(None)`)
 /// or a `unix:///abs/path` Spaceport egress socket (`Ok(Some(path))`).
-pub(crate) fn parse_unix_proxy_url(raw: &str) -> Result<Option<PathBuf>, String> {
+pub fn parse_unix_proxy_url(raw: &str) -> Result<Option<PathBuf>, String> {
     if let Some(path) = raw.strip_prefix("unix://") {
         if !path.starts_with('/')
             || path.len() < 2
@@ -52,15 +52,32 @@ fn valid_route_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    hash
+}
+
+/// Format a Spaceport `spaceport-egress-route` header (`<= 64` bytes) for a valid CLI family.
+///
+/// Families up to 60 bytes preserve `cli-<family>` verbatim; 61–64 byte families map
+/// deterministically to a 64-byte `cli-<prefix43>-<fnv1a_16hex>` route token so Spaceport's
+/// 64-byte limit never rejects valid 64-character families.
+pub(crate) fn format_cli_route_label(family: &str) -> Result<String, String> {
+    if !symbiotic_harness::protocol::valid_family(family) {
+        return Err("invalid CLI family for spaceport-egress-route".into());
     }
-    diff == 0
+    if family.len() <= 60 {
+        return Ok(format!("cli-{family}"));
+    }
+    Ok(format!(
+        "cli-{}-{:016x}",
+        &family[..43],
+        fnv1a_64(family.as_bytes())
+    ))
 }
 
 /// Authenticated per-invocation loopback HTTP `CONNECT` proxy forwarding to a Unix socket.
@@ -149,6 +166,91 @@ async fn run_accept_loop(
     }
 }
 
+/// Validate, authenticate, strip proxy/route headers, and format the forwarded HTTP `CONNECT` head.
+///
+/// Returns `(forwarded_head, header_end_offset)` or an `(http_status, response_headers)` error.
+#[allow(clippy::type_complexity)]
+pub fn parse_connect_head(
+    buf: &[u8],
+    expected_auth: &str,
+    route_label: Option<&str>,
+) -> Result<(String, usize), (&'static str, &'static [(&'static str, &'static str)])> {
+    const BAD_REQUEST: (&str, &[(&str, &str)]) = ("400 Bad Request", &[]);
+    const METHOD_NOT_ALLOWED: (&str, &[(&str, &str)]) = ("405 Method Not Allowed", &[]);
+    const PROXY_AUTH_REQUIRED: (&str, &[(&str, &str)]) = (
+        "407 Proxy Authentication Required",
+        &[("Proxy-Authenticate", "Basic realm=\"symbiotic\"")],
+    );
+
+    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(BAD_REQUEST);
+    };
+    let header_end = pos + 4;
+    if header_end > MAX_HEADER_BYTES {
+        return Err(BAD_REQUEST);
+    }
+    let Ok(header_text) = std::str::from_utf8(&buf[..pos]) else {
+        return Err(BAD_REQUEST);
+    };
+    let mut lines = header_text.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return Err(BAD_REQUEST);
+    };
+    let parts: Vec<&str> = request_line.split_ascii_whitespace().collect();
+    if parts.len() != 3 || !matches!(parts[2], "HTTP/1.1" | "HTTP/1.0") {
+        return Err(BAD_REQUEST);
+    }
+    if !parts[0].eq_ignore_ascii_case("CONNECT") {
+        return Err(METHOD_NOT_ALLOWED);
+    }
+
+    let mut auth_count = 0usize;
+    let mut auth_ok = false;
+    let mut forwarded_headers = String::with_capacity(header_end);
+    forwarded_headers.push_str(request_line);
+    forwarded_headers.push_str("\r\n");
+
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(BAD_REQUEST);
+        };
+        let trimmed_name = name.trim();
+        let trimmed_val = val.trim();
+        if trimmed_name.eq_ignore_ascii_case("proxy-authorization") {
+            auth_count += 1;
+            auth_ok = auth_count == 1
+                && super::mcp_relay::constant_time_eq(
+                    trimmed_val.as_bytes(),
+                    expected_auth.as_bytes(),
+                );
+            continue;
+        }
+        if trimmed_name.eq_ignore_ascii_case("proxy-connection")
+            || trimmed_name.eq_ignore_ascii_case(EGRESS_ROUTE_HEADER)
+        {
+            continue;
+        }
+        forwarded_headers.push_str(trimmed_name);
+        forwarded_headers.push_str(": ");
+        forwarded_headers.push_str(trimmed_val);
+        forwarded_headers.push_str("\r\n");
+    }
+
+    if !auth_ok {
+        return Err(PROXY_AUTH_REQUIRED);
+    }
+
+    if let Some(label) = route_label {
+        forwarded_headers.push_str(EGRESS_ROUTE_HEADER);
+        forwarded_headers.push_str(": ");
+        forwarded_headers.push_str(label);
+        forwarded_headers.push_str("\r\n");
+    }
+    forwarded_headers.push_str("\r\n");
+
+    Ok((forwarded_headers, header_end))
+}
+
 async fn handle_connect(
     mut tcp: TcpStream,
     socket_path: Arc<PathBuf>,
@@ -158,10 +260,10 @@ async fn handle_connect(
 ) {
     let mut buf = Vec::with_capacity(1024);
     let mut scratch = [0u8; 2048];
-    let header_end = match tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+    let ok_read = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
         loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                return Ok::<usize, ()>(pos + 4);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok::<(), ()>(());
             }
             if buf.len() >= MAX_HEADER_BYTES {
                 return Err(());
@@ -178,80 +280,20 @@ async fn handle_connect(
             buf.extend_from_slice(&scratch[..n]);
         }
     })
-    .await
-    {
-        Ok(Ok(end)) => end,
-        _ => {
-            let _ = write_http_error(&mut tcp, "400 Bad Request", &[]).await;
-            return;
-        }
-    };
-
-    let Ok(header_text) = std::str::from_utf8(&buf[..header_end - 4]) else {
-        let _ = write_http_error(&mut tcp, "400 Bad Request", &[]).await;
-        return;
-    };
-    let mut lines = header_text.split("\r\n");
-    let Some(request_line) = lines.next() else {
-        let _ = write_http_error(&mut tcp, "400 Bad Request", &[]).await;
-        return;
-    };
-    let parts: Vec<&str> = request_line.split_ascii_whitespace().collect();
-    if parts.len() != 3 || !matches!(parts[2], "HTTP/1.1" | "HTTP/1.0") {
+    .await;
+    if !matches!(ok_read, Ok(Ok(()))) {
         let _ = write_http_error(&mut tcp, "400 Bad Request", &[]).await;
         return;
     }
-    if !parts[0].eq_ignore_ascii_case("CONNECT") {
-        let _ = write_http_error(&mut tcp, "405 Method Not Allowed", &[]).await;
-        return;
-    }
 
-    let mut auth_count = 0usize;
-    let mut auth_ok = false;
-    let mut forwarded_headers = String::with_capacity(header_end);
-    forwarded_headers.push_str(request_line);
-    forwarded_headers.push_str("\r\n");
-
-    for line in lines {
-        let Some((name, val)) = line.split_once(':') else {
-            let _ = write_http_error(&mut tcp, "400 Bad Request", &[]).await;
-            return;
+    let (forwarded_headers, header_end) =
+        match parse_connect_head(&buf, expected_auth.as_str(), route_label.as_deref()) {
+            Ok(parsed) => parsed,
+            Err((status, extra)) => {
+                let _ = write_http_error(&mut tcp, status, extra).await;
+                return;
+            }
         };
-        let trimmed_name = name.trim();
-        let trimmed_val = val.trim();
-        if trimmed_name.eq_ignore_ascii_case("proxy-authorization") {
-            auth_count += 1;
-            auth_ok = auth_count == 1 && ct_eq(trimmed_val.as_bytes(), expected_auth.as_bytes());
-            continue;
-        }
-        if trimmed_name.eq_ignore_ascii_case("proxy-connection")
-            || trimmed_name.eq_ignore_ascii_case(EGRESS_ROUTE_HEADER)
-        {
-            continue;
-        }
-        forwarded_headers.push_str(trimmed_name);
-        forwarded_headers.push_str(": ");
-        forwarded_headers.push_str(trimmed_val);
-        forwarded_headers.push_str("\r\n");
-    }
-
-    if !auth_ok {
-        let _ = write_http_error(
-            &mut tcp,
-            "407 Proxy Authentication Required",
-            &[("Proxy-Authenticate", "Basic realm=\"symbiotic\"")],
-        )
-        .await;
-        return;
-    }
-
-    if let Some(label) = route_label {
-        forwarded_headers.push_str(EGRESS_ROUTE_HEADER);
-        forwarded_headers.push_str(": ");
-        forwarded_headers.push_str(&label);
-        forwarded_headers.push_str("\r\n");
-    }
-    forwarded_headers.push_str("\r\n");
 
     let Ok(mut unix) = UnixStream::connect(&*socket_path as &Path).await else {
         let _ = write_http_error(&mut tcp, "502 Bad Gateway", &[]).await;
@@ -285,7 +327,6 @@ async fn write_http_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::UnixListener;
 
     #[test]
@@ -305,6 +346,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn format_cli_route_label_supports_full_64_char_family_names_and_starts_bridge() {
+        let f60 = "a".repeat(60);
+        let l60 = format_cli_route_label(&f60).unwrap();
+        assert_eq!(l60, format!("cli-{f60}"));
+        assert_eq!(l60.len(), 64);
+
+        let f61 = format!("{}-1", "a".repeat(59));
+        let l61 = format_cli_route_label(&f61).unwrap();
+        assert!(valid_route_label(&l61));
+
+        let f64_a = format!("{}a", "x".repeat(63));
+        let f64_b = format!("{}b", "x".repeat(63));
+        let l64_a = format_cli_route_label(&f64_a).unwrap();
+        let l64_b = format_cli_route_label(&f64_b).unwrap();
+        assert_eq!(l64_a.len(), 64);
+        assert!(valid_route_label(&l64_a));
+        assert_ne!(l64_a, l64_b);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = EgressBridge::start(dir.path().join("exit.sock"), Some(l64_a))
+            .await
+            .unwrap();
+        drop(bridge);
+    }
+
+    #[tokio::test]
     async fn egress_bridge_authenticates_strips_proxy_auth_and_tunnels_connect_to_unix_socket() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("exit-a.sock");
@@ -319,18 +386,22 @@ mod tests {
                 hdr_buf.push(byte[0]);
             }
             let req = String::from_utf8(hdr_buf).unwrap();
-            assert!(
-                req.starts_with("CONNECT api.example.com:443 HTTP/1.1\r\n"),
-                "{req}"
-            );
-            assert!(req.contains("spaceport-egress-route: cli-agy\r\n"), "{req}");
-            assert!(
-                !req.to_ascii_lowercase().contains("proxy-authorization"),
-                "{req}"
-            );
-            assert!(
-                !req.to_ascii_lowercase().contains("proxy-connection"),
-                "{req}"
+            let mut lines = req.trim_end_matches("\r\n\r\n").split("\r\n");
+            let request_line = lines.next().unwrap();
+            assert_eq!(request_line, "CONNECT api.example.com:443 HTTP/1.1");
+            let mut parsed_headers = Vec::new();
+            for line in lines {
+                let (name, val) = line.split_once(':').unwrap();
+                parsed_headers.push((name.trim().to_ascii_lowercase(), val.trim().to_owned()));
+            }
+            let header_names: Vec<&str> = parsed_headers.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(
+                parsed_headers,
+                vec![
+                    ("host".to_owned(), "api.example.com:443".to_owned()),
+                    ("spaceport-egress-route".to_owned(), "cli-agy".to_owned()),
+                ],
+                "unexpected forwarded header names: {header_names:?}"
             );
 
             unix.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -383,14 +454,8 @@ mod tests {
     async fn egress_bridge_rejects_missing_or_wrong_auth_without_dialing_unix_socket() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("exit-a.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let accepts_bg = Arc::clone(&accepts);
-        let _bg = tokio::spawn(async move {
-            while listener.accept().await.is_ok() {
-                accepts_bg.fetch_add(1, Ordering::Relaxed);
-            }
-        });
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
 
         let bridge = EgressBridge::start(sock_path, Some("cli-claude".into()))
             .await
@@ -410,8 +475,10 @@ mod tests {
             let mut out = String::new();
             client.read_to_string(&mut out).await.unwrap();
             assert!(out.starts_with("HTTP/1.1 407"), "{out}");
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "bridge must not dial Unix socket on rejected proxy auth"
+            );
         }
-
-        assert_eq!(accepts.load(Ordering::Relaxed), 0);
     }
 }

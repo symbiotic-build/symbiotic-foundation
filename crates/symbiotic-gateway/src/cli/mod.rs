@@ -7,7 +7,7 @@
 //! and records token/usage telemetry into `symbiotic-gateway`'s durable `outbox.sqlite` (`RequestRecord`).
 
 pub mod drivers;
-mod egress_bridge;
+pub mod egress_bridge;
 pub mod mcp_relay;
 
 use crate::{
@@ -77,7 +77,7 @@ pub struct CliConfig {
     pub max_connections: usize,
     /// Root directory for ephemeral `0700` per-run CLI working directories and temp files.
     pub runtime_root: PathBuf,
-    /// Optional outbound HTTP(S) proxy inherited by CLI accounts unless overridden.
+    /// Optional outbound proxy (`http://`, `https://`, or Spaceport `unix:///abs/path`) inherited by CLI accounts unless overridden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy: Option<String>,
     /// Configured native CLI account pool entries.
@@ -103,6 +103,7 @@ pub struct CliAccountConfig {
     pub api_key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Optional per-account outbound proxy (`http://`, `https://`, or `unix:///abs/path`), overriding `cli.egress_proxy` and `account.env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy: Option<String>,
     #[serde(default)]
@@ -1301,12 +1302,11 @@ async fn run_invocation_stream(
     let (egress_proxy, _egress_bridge) = match raw_egress_proxy {
         Some(ref raw) => match egress_bridge::parse_unix_proxy_url(raw) {
             Ok(Some(unix_path)) => {
-                let bridge = egress_bridge::EgressBridge::start(
-                    unix_path,
-                    Some(format!("cli-{}", invoke.family)),
-                )
-                .await
-                .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
+                let route_label = egress_bridge::format_cli_route_label(&invoke.family)
+                    .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
+                let bridge = egress_bridge::EgressBridge::start(unix_path, Some(route_label))
+                    .await
+                    .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
                 let url = bridge.proxy_url().to_string();
                 (Some(url), Some(bridge))
             }
