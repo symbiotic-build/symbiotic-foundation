@@ -4331,3 +4331,130 @@ async fn gateway_cli_skips_codex_launch_when_caller_disconnects_during_core_look
         .unwrap();
     assert_eq!(outbox_count, 0);
 }
+
+#[tokio::test]
+async fn dispatch_unix_egress_bridge_maps_64_char_family_to_bounded_route_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let egress_sock = dir.path().join("egress.sock");
+    let listener = tokio::net::UnixListener::bind(&egress_sock).unwrap();
+    let family = format!("{}z", "f".repeat(63));
+    let expected_route = egress_bridge::format_cli_route_label(&family).unwrap();
+    assert_eq!(expected_route.len(), 64);
+
+    let egress_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut unix, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(unix.read(&mut byte).await.unwrap(), 1);
+            head.push(byte[0]);
+        }
+        let head_str = String::from_utf8(head).unwrap();
+        let mut lines = head_str.trim_end_matches("\r\n\r\n").split("\r\n");
+        assert_eq!(lines.next(), Some("CONNECT api.example.com:443 HTTP/1.1"));
+
+        let mut saw_route = None;
+        let mut saw_proxy_auth = false;
+        for line in lines {
+            let (name, val) = line.split_once(':').unwrap();
+            let lower = name.trim().to_ascii_lowercase();
+            if lower == "proxy-authorization" {
+                saw_proxy_auth = true;
+            }
+            if lower == "spaceport-egress-route" {
+                saw_route = Some(val.trim().to_owned());
+            }
+        }
+        assert!(!saw_proxy_auth, "bridge must strip Proxy-Authorization");
+        assert_eq!(saw_route.as_deref(), Some(expected_route.as_str()));
+
+        unix.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut inner = Vec::new();
+        while !inner.ends_with(b"\r\n\r\n") {
+            assert_eq!(unix.read(&mut byte).await.unwrap(), 1);
+            inner.push(byte[0]);
+        }
+        let inner_str = String::from_utf8(inner).unwrap();
+        assert!(
+            inner_str.starts_with("GET /ping HTTP/1.1\r\n"),
+            "{inner_str}"
+        );
+
+        unix.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let _ = unix.shutdown().await;
+    });
+
+    let fake_agy = dir.path().join("fake-agy-egress.sh");
+    fs::write(
+        &fake_agy,
+        r#"#!/bin/sh
+OUT=$(curl -sS --proxytunnel --proxy "$HTTPS_PROXY" http://api.example.com:443/ping)
+[ "$OUT" = "ok" ] || exit 2
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"egress-64-ok","duration_seconds":0.1,"num_turns":1}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sock_dir = dir.path().join("sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut acc = test_account("agy-64", DriverKind::AgyPrint);
+    acc.family = family.clone();
+    acc.binary = Some(fake_agy);
+    acc.egress_proxy = Some(format!("unix://{}", egress_sock.display()));
+
+    let cfg = base_gateway_config(
+        dir.path(),
+        CliConfig {
+            socket_path: sock_dir.join("harness.sock"),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![acc],
+        },
+    );
+
+    let gateway = Gateway::open(cfg.clone()).unwrap();
+    let listener = bind(&gateway).unwrap().unwrap();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_clone = gateway.clone();
+    let srv_task = tokio::spawn(async move {
+        serve_until(
+            gw_clone,
+            listener,
+            async move {
+                let _ = (&mut stop_rx).await;
+                Ok(())
+            },
+            false,
+        )
+        .await
+    });
+
+    let res = HarnessClient::invoke(
+        &cfg.cli.as_ref().unwrap().socket_path,
+        &ws,
+        Some("run-egress-64"),
+        test_invoke(&family, Mode::Stateless),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.response, "egress-64-ok");
+
+    egress_task.await.unwrap();
+    let _ = stop_tx.send(());
+    srv_task.await.unwrap().unwrap();
+}

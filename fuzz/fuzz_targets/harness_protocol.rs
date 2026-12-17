@@ -3,6 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 use symbiotic_gateway::cli::{
     drivers::{agy_acp, agy_print, claude, codex},
+    egress_bridge::{parse_connect_head, parse_unix_proxy_url},
     mcp_relay::decode_mcp_body,
 };
 use symbiotic_harness::{
@@ -31,6 +32,7 @@ thread_local! {
 }
 
 fuzz_target!(|data: &[u8]| {
+    let _ = parse_connect_head(data, "Basic dGVzdDp0b2tlbg==", "cli-agy");
     let mcp_val = decode_mcp_body(data).ok().flatten();
 
     let mid = data.len() / 2;
@@ -46,6 +48,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(text) = std::str::from_utf8(data) {
+        let _ = parse_unix_proxy_url(text);
         let _ = agy_print::parse_stream_line(text);
         let _ = claude::parse_stream_line(text);
         let _ = codex::parse_stream_line(text);

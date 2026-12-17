@@ -312,6 +312,19 @@ Memory's data authorization. Under the two-plane spend contract above, both shar
 reservations or same-attempt replay recovery; callers must not blindly resubmit
 interrupted or timed-out runs.
 
+When a CLI account or `[cli]` configuration specifies a Spaceport
+`unix:///absolute/path` egress socket, `symbiotic-gateway`'s
+`cli::egress_bridge` binds an ephemeral loopback HTTP `CONNECT` listener
+(`127.0.0.1:0`) and treats local loopback peers as untrusted callers. Each
+invocation mints an ephemeral Basic credential passed only in the child CLI's
+proxy environment; `EgressBridge` authenticates requests in constant time
+(returning `407` without dialing the Unix socket on mismatch), bounds request
+headers (`16 KiB`, `10 s`) and concurrency (`64` tunnels), strips caller
+`Proxy-Authorization`, `Proxy-Connection`, and `spaceport-egress-route` headers,
+and unconditionally injects `spaceport-egress-route` (`cli-<family>` up to 60
+chars, or 64-byte `cli-<prefix43>-<fnv1a_16hex>` for 61–64 char families) before
+forwarding over the Spaceport Unix socket.
+
 Foundation supports embedded and service use, local and remote provider bindings,
 and keyless providers. Model execution does not require end-user login. Provider
 authentication (such as an API key) is distinct from gateway authentication of callers.
