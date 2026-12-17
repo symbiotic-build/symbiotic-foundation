@@ -108,19 +108,22 @@ symbiotic-core --state "$CORE_STATE_DIR" job.create \
   "{\"id\":\"$RUN_ID\",\"kind\":\"harness_run\",\"product\":\"cli\",\"model_route\":\"cli:agy\"}"
 ```
 
-3. Invoke `symbiotic-harness run` with `"$RUN_ID"`:
+3. Invoke `symbiotic-harness run` with `"$RUN_ID"` (wrapped in a conditional under `set -eu` so a nonzero exit preserves `"$RUN_ID"` in the current shell for Gateway **Procedure A**):
 
 ```sh
 set -eu
 : "${RUN_ID:?set RUN_ID from step 1}"
-symbiotic-harness run \
+if ! symbiotic-harness run \
   --socket /var/lib/symbiotic-gateway/run/harness.sock \
   --workspace /path/to/workspace \
   --family agy \
   --mode mcp-bridge \
   --run-id "$RUN_ID" \
   --timeout-secs 300 \
-  --prompt "Read hello.txt and summarize"
+  --prompt "Read hello.txt and summarize"; then
+  HARNESS_STATUS=$?
+  printf 'harness failed (exit %d); inspect workspace and run Procedure A with RUN_ID=%s before retrying\n' "$HARNESS_STATUS" "$RUN_ID" >&2
+fi
 ```
 
 ### Over Spaceport's worker socket inside an isolated sandbox

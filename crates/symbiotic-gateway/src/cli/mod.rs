@@ -830,6 +830,56 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
+struct TrackedIo<T> {
+    inner: T,
+    activity: Arc<tokio::sync::Notify>,
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackedIo<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.activity.notify_one();
+        }
+        poll
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TrackedIo<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.activity.notify_one();
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn serve_connection(
     stream: UnixStream,
     state: Arc<CliState>,
@@ -840,17 +890,25 @@ async fn serve_connection(
     let (active_tx, mut active_rx) = watch::channel(0usize);
     let (drain_close_tx, mut drain_close_rx) = watch::channel(false);
     let svc_drain_close = drain_close_tx.clone();
-    let io = TokioIo::new(stream);
+    let saw_non_timeout = Arc::new(AtomicBool::new(false));
+    let svc_saw_non_timeout = Arc::clone(&saw_non_timeout);
+    let io_activity = Arc::new(tokio::sync::Notify::new());
+    let io = TokioIo::new(TrackedIo {
+        inner: stream,
+        activity: Arc::clone(&io_activity),
+    });
     let svc = service_fn(move |req: Request<Incoming>| {
         handle_request(
             req,
             state.clone(),
             active_tx.clone(),
             svc_drain_close.clone(),
+            Arc::clone(&svc_saw_non_timeout),
         )
     });
-    let conn =
-        hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc);
+    let mut h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    h2.max_send_buf_size(16 * 1024);
+    let conn = h2.serve_connection(io, svc);
     tokio::pin!(conn);
     let mut draining_after_timeout = false;
     loop {
@@ -860,7 +918,27 @@ async fn serve_connection(
         }
         let active = *active_rx.borrow_and_update();
         if draining_after_timeout && active == 0 {
-            let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
+            if !saw_non_timeout.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
+                break;
+            }
+            let idle_deadline = tokio::time::sleep(io_timeout);
+            tokio::pin!(idle_deadline);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut conn => break,
+                    _ = drivers::wait_cancelled(&mut shutdown_rx) => {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = tokio::time::timeout(Duration::from_secs(1), &mut conn).await;
+                        break;
+                    }
+                    _ = &mut idle_deadline => break,
+                    _ = io_activity.notified() => {
+                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + io_timeout);
+                    }
+                }
+            }
             break;
         }
         let is_idle = active == 0;
@@ -897,6 +975,7 @@ async fn handle_request(
     state: Arc<CliState>,
     active_tx: watch::Sender<usize>,
     drain_close_tx: watch::Sender<bool>,
+    saw_non_timeout: Arc<AtomicBool>,
 ) -> std::result::Result<Response<NdjsonBody>, std::convert::Infallible> {
     if state.is_stopping() {
         return Ok(simple_json_error(
@@ -967,9 +1046,9 @@ async fn handle_request(
             state.note_invocation_result(res);
         }
         let inv_state = state.clone();
-        let stream_guard = ActiveStreamGuard::acquire(active_tx);
+        let stream_guard = Arc::new(Mutex::new(Some(ActiveStreamGuard::acquire(active_tx))));
+        let task_stream_guard = Arc::clone(&stream_guard);
         set.spawn(async move {
-            let mut stream_guard = Some(stream_guard);
             match run_invocation_stream(
                 incoming,
                 inv_state,
@@ -981,8 +1060,9 @@ async fn handle_request(
             .await
             {
                 Ok(()) => {
+                    saw_non_timeout.store(true, Ordering::Release);
                     drop(tx);
-                    drop(stream_guard.take());
+                    drop(task_stream_guard);
                     false
                 }
                 Err((code, message)) => {
@@ -991,26 +1071,61 @@ async fn handle_request(
                         "receipt_persist_failed" | "cooldown_persist_failed"
                     );
                     let timed_out_io = code == "io_timeout";
+                    if !timed_out_io {
+                        saw_non_timeout.store(true, Ordering::Release);
+                    }
                     let _ = tx.send(ServerFrame::Error { code, message }).await;
                     drop(tx);
-                    drop(stream_guard.take());
                     if timed_out_io {
+                        let _ = task_stream_guard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
                         let _ = drain_close_tx.send_replace(true);
                     }
+                    drop(task_stream_guard);
                     persist_failed
                 }
             }
         });
+        let body_stream: NdjsonBoxStream = Box::pin(GuardedBodyStream {
+            inner: Box::pin(encode_server_frames(rx)),
+            guard: stream_guard,
+        });
+        let mut response = Response::new(StreamBody::new(body_stream));
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/x-ndjson"),
+        );
+        Ok(response)
     }
+}
 
-    let body_stream: NdjsonBoxStream = Box::pin(encode_server_frames(rx));
-    let mut response = Response::new(StreamBody::new(body_stream));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/x-ndjson"),
-    );
-    Ok(response)
+struct GuardedBodyStream {
+    inner: NdjsonBoxStream,
+    guard: Arc<Mutex<Option<ActiveStreamGuard>>>,
+}
+
+impl futures_util::Stream for GuardedBodyStream {
+    type Item = std::result::Result<Frame<Bytes>, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        if matches!(poll, std::task::Poll::Ready(None)) {
+            let _ = self.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        poll
+    }
+}
+
+impl Drop for GuardedBodyStream {
+    fn drop(&mut self) {
+        let _ = self.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }
 
 fn simple_json_error(status: StatusCode, reason: &str) -> Response<NdjsonBody> {
@@ -1056,6 +1171,10 @@ impl FrameSender {
     pub(crate) async fn closed(&self) {
         self.0.closed().await
     }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
 }
 
 pub(crate) fn frame_channel(cap: usize) -> (FrameSender, mpsc::Receiver<OutboundFrame>) {
@@ -1067,26 +1186,34 @@ fn encode_server_frames(
     mut rx: mpsc::Receiver<OutboundFrame>,
 ) -> impl futures_util::Stream<Item = std::result::Result<Frame<Bytes>, std::io::Error>> + Send + 'static
 {
-    poll_fn(move |cx| match rx.poll_recv(cx) {
-        std::task::Poll::Ready(Some(OutboundFrame::Encoded(bytes))) => {
-            std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
+    const CHUNK_BYTES: usize = 16 * 1024;
+    let mut pending = Bytes::new();
+    poll_fn(move |cx| {
+        if pending.is_empty() {
+            match rx.poll_recv(cx) {
+                std::task::Poll::Ready(Some(OutboundFrame::Encoded(bytes))) => {
+                    pending = bytes;
+                }
+                std::task::Poll::Ready(Some(OutboundFrame::Frame(frame))) => {
+                    pending = symbiotic_harness::encode_ndjson_line(&frame).unwrap_or_else(|e| {
+                        symbiotic_harness::encode_ndjson_line(&ServerFrame::Error {
+                            code: "encode_failed".into(),
+                            message: e.to_string(),
+                        })
+                        .unwrap_or_else(|_| {
+                            Bytes::from_static(
+                                b"{\"type\":\"error\",\"code\":\"encode_failed\",\"message\":\"frame_exceeds_limit\"}\n",
+                            )
+                        })
+                    });
+                }
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
         }
-        std::task::Poll::Ready(Some(OutboundFrame::Frame(frame))) => {
-            let bytes = symbiotic_harness::encode_ndjson_line(&frame).unwrap_or_else(|e| {
-                symbiotic_harness::encode_ndjson_line(&ServerFrame::Error {
-                    code: "encode_failed".into(),
-                    message: e.to_string(),
-                })
-                .unwrap_or_else(|_| {
-                    Bytes::from_static(
-                        b"{\"type\":\"error\",\"code\":\"encode_failed\",\"message\":\"frame_exceeds_limit\"}\n",
-                    )
-                })
-            });
-            std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
-        }
-        std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-        std::task::Poll::Pending => std::task::Poll::Pending,
+        let take = pending.len().min(CHUNK_BYTES);
+        let chunk = pending.split_to(take);
+        std::task::Poll::Ready(Some(Ok(Frame::data(chunk))))
     })
 }
 
@@ -1218,6 +1345,13 @@ async fn run_invocation_stream(
             "gateway is shutting down".to_string(),
         ));
     }
+    if tx.is_closed() {
+        drop(lease);
+        return Err((
+            "cancelled".to_string(),
+            "caller disconnected before dispatch".to_string(),
+        ));
+    }
 
     let runtime_temp = tempfile::Builder::new()
         .prefix("run-")
@@ -1256,12 +1390,22 @@ async fn run_invocation_stream(
     };
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let protocol_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mode = invoke.mode;
     let cancel_reader_tx = cancel_tx.clone();
+    let reader_protocol_err = Arc::clone(&protocol_err);
     let reader_task = tokio::spawn(async move {
         while let Ok(Some(line)) = reader.next_line().await {
-            let Ok(frame) = serde_json::from_str::<ClientFrame>(&line) else {
-                continue;
+            let frame = match serde_json::from_str::<ClientFrame>(&line) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    *reader_protocol_err
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("malformed client frame: {err}"));
+                    let _ = cancel_reader_tx.send(true);
+                    return;
+                }
             };
             match frame {
                 ClientFrame::McpResponse { id, status, body } => {
@@ -1296,15 +1440,32 @@ async fn run_invocation_stream(
         }
     });
 
-    if *cancel_tx.borrow() || state.is_stopping() {
+    let pre_launch_cancel_err = |proto_opt: Option<String>| -> (String, String) {
+        if state.is_stopping() {
+            (
+                "gateway_stopping".to_string(),
+                "gateway is shutting down".to_string(),
+            )
+        } else if let Some(msg) = proto_opt {
+            ("protocol_error".to_string(), msg)
+        } else {
+            (
+                "cancelled".to_string(),
+                "caller disconnected before dispatch".to_string(),
+            )
+        }
+    };
+
+    if *cancel_tx.borrow() || tx.is_closed() || state.is_stopping() {
         reader_task.abort();
         cancel_monitor.abort();
         drop(relay);
         drop(lease);
-        return Err((
-            "gateway_stopping".to_string(),
-            "gateway is shutting down".to_string(),
-        ));
+        let proto_opt = protocol_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        return Err(pre_launch_cancel_err(proto_opt));
     }
 
     if requires_quota_gate(&lease.account)
@@ -1388,14 +1549,26 @@ async fn run_invocation_stream(
         ));
     }
 
-    let _ = tx
+    let started_send_failed = tx
         .send(ServerFrame::Started {
             run_id: run_id.clone(),
             family: invoke.family.clone(),
             account_id: lease.account.id.clone(),
             driver: lease.account.driver.as_str().to_string(),
         })
-        .await;
+        .await
+        .is_err();
+    if *cancel_tx.borrow() || started_send_failed || state.is_stopping() {
+        reader_task.abort();
+        cancel_monitor.abort();
+        drop(relay);
+        drop(lease);
+        let proto_opt = protocol_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        return Err(pre_launch_cancel_err(proto_opt));
+    }
 
     struct DriverFailure {
         code: &'static str,
@@ -1445,6 +1618,10 @@ async fn run_invocation_stream(
     reader_task.abort();
     cancel_monitor.abort();
     drop(relay);
+    let post_dispatch_protocol_err = protocol_err
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
 
     let model_name = invoke
         .model
@@ -1457,8 +1634,11 @@ async fn run_invocation_stream(
 
     match result {
         Ok(outcome) => {
-            let succeeded = matches!(outcome.status.as_str(), "success" | "end_turn");
-            let status_code = if succeeded {
+            let succeeded = matches!(outcome.status.as_str(), "success" | "end_turn")
+                && post_dispatch_protocol_err.is_none();
+            let status_code = if post_dispatch_protocol_err.is_some() {
+                400
+            } else if succeeded {
                 200
             } else if outcome.status == "cancelled" {
                 499
@@ -1511,6 +1691,9 @@ async fn run_invocation_stream(
                     ),
                 ));
             }
+            if let Some(proto_msg) = post_dispatch_protocol_err {
+                return Err(("protocol_error".to_string(), proto_msg));
+            }
             let _ = tx
                 .send(ServerFrame::Completed {
                     status: outcome.status,
@@ -1521,7 +1704,14 @@ async fn run_invocation_stream(
                 .await;
             Ok(())
         }
-        Err(failure) => {
+        Err(mut failure) => {
+            if let Some(proto_msg) = post_dispatch_protocol_err
+                && failure.code != "invocation_timed_out"
+            {
+                failure.code = "protocol_error";
+                failure.status = 400;
+                failure.message = proto_msg;
+            }
             let captured = latest_usage
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5102,12 +5292,16 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         let ws = dir.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
         let invocations_log = dir.path().join("invocations.log");
+        let sibling_ready = dir.path().join("sibling.ready");
+        let sibling_release = dir.path().join("sibling.release");
         let fake_agy = dir.path().join("fake-agy.sh");
         fs::write(
             &fake_agy,
             format!(
-                "#!/bin/sh\necho ran >> \"{}\"\ncase \"$*\" in\n  *slow-sibling*)\n    sleep 1.8\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"sibling-ok\",\"duration_seconds\":1.8,\"num_turns\":1}}}}'\n    ;;\n  *)\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n    ;;\nesac\n",
-                invocations_log.display()
+                "#!/bin/sh\necho ran >> \"{}\"\ncase \"$*\" in\n  *slow-sibling*)\n    : > \"{}\"\n    n=0\n    while [ ! -f \"{}\" ] && [ \"$n\" -lt 200 ]; do\n      sleep 0.05\n      n=$((n + 1))\n    done\n    pad=$(head -c 163840 /dev/zero | tr '\\0' 'S')\n    printf '%s\\n' \"{{\\\"event\\\":\\\"result\\\",\\\"result\\\":{{\\\"status\\\":\\\"SUCCESS\\\",\\\"response\\\":\\\"${{pad}}sibling-ok\\\",\\\"duration_seconds\\\":0.2,\\\"num_turns\\\":1}}}}\"\n    ;;\n  *)\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n    ;;\nesac\n",
+                invocations_log.display(),
+                sibling_ready.display(),
+                sibling_release.display(),
             ),
         )
         .unwrap();
@@ -5257,7 +5451,10 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         // still complete cleanly, and once Stream A finishes the max_connections=1 permit must be free.
         let shared_sock = tokio::net::UnixStream::connect(&cli_sock).await.unwrap();
         let (mut sender_shared, conn_shared) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(shared_sock))
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(1024)
+                .initial_connection_window_size(4096)
+                .handshake(TokioIo::new(shared_sock))
                 .await
                 .unwrap();
         let _conn_shared_task = tokio::spawn(async move {
@@ -5325,6 +5522,15 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         .await;
         assert!(started_a.is_ok(), "Stream A failed to start");
 
+        // Wait deterministically for the sibling driver child to start before issuing Stream B.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !sibling_ready.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sibling driver must signal readiness");
+
         let (_tx_b, rx_b) = mpsc::channel::<Bytes>(4);
         let req_b = Request::builder()
             .method(Method::POST)
@@ -5357,6 +5563,12 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
             other => panic!("expected io_timeout on Stream B, got {other:?}"),
         }
 
+        // Only release Stream A's completion gate AFTER observing Stream B's io_timeout, then
+        // pause 400ms (>250ms drain timeout) before draining reader_a so the 160 KiB reply sits
+        // flow-controlled in HTTP/2 buffers and proves transport completion keeps the connection alive.
+        fs::write(&sibling_release, b"go").unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
         let a_completed = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let line = reader_a
@@ -5379,7 +5591,12 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         .await
         .expect("sibling Stream A must complete cleanly after Stream B io_timeout");
         assert_eq!(a_completed.0, "success");
-        assert_eq!(a_completed.1, "sibling-ok");
+        assert!(
+            a_completed.1.len() >= 163840 && a_completed.1.ends_with("sibling-ok"),
+            "expected 160 KiB sibling-ok payload, got len={}",
+            a_completed.1.len()
+        );
+        drop(reader_a);
         drop(tx_a);
 
         // Even while _tx_b and sender_shared remain alive, closing after GOAWAY+active==0 frees the permit.
@@ -5569,5 +5786,351 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         assert_eq!(result.response, "done");
 
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_rejects_malformed_post_dispatch_frame_cancels_driver_and_persists_receipt()
+    {
+        use bytes::Bytes;
+        use http_body_util::StreamBody;
+        use hyper::{Request, StatusCode, body::Frame};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use symbiotic_harness::{
+            ndjson::NdjsonReader,
+            protocol::{self, MAX_NDJSON_FRAME_BYTES, ServerFrame},
+        };
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("driver.ready");
+        let fake_agy = dir.path().join("fake-agy.sh");
+        fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\n: > \"{}\"\nsleep 2\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"should-not-succeed\",\"duration_seconds\":2.0,\"num_turns\":1}}}}'\n",
+                ready_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_sock = dir.path().join("harness.sock");
+        let mut acc = test_account("agy-1", DriverKind::AgyPrint);
+        acc.binary = Some(fake_agy);
+        let cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: cli_sock.clone(),
+                group_readable: false,
+                max_connections: 4,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![acc],
+            },
+        );
+        let outbox_db = cfg.state_dir.join("outbox.sqlite");
+        let gateway = Gateway::open(cfg).unwrap();
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            serve_until(
+                gateway,
+                listener,
+                async move {
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+                false,
+            )
+            .await
+        });
+
+        let sock = tokio::net::UnixStream::connect(&cli_sock).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(sock))
+                .await
+                .unwrap();
+        let _conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let (tx, mut rx) = mpsc::channel::<Bytes>(8);
+        tx.send(
+            symbiotic_harness::encode_ndjson_line(&protocol::ClientFrame::Invoke(InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "malformed post-dispatch cancel".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let body_stream = poll_fn(move |cx| match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(b)) => {
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(b))))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(protocol::ROUTE)
+            .header(hyper::header::HOST, "localhost")
+            .header("content-type", "application/x-ndjson")
+            .header(protocol::RUN, "run-malformed-cancel")
+            .body(StreamBody::new(body_stream))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = NdjsonReader::new(resp.into_body(), MAX_NDJSON_FRAME_BYTES);
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let line = reader.next_line().await.unwrap().unwrap();
+                let frame: ServerFrame = serde_json::from_str(&line).unwrap();
+                if matches!(frame, ServerFrame::Started { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !ready_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Send malformed cancel frame (unknown field "extra"); must fail invocation cleanly.
+        tx.send(Bytes::from_static(b"{\"type\":\"cancel\",\"extra\":1}\n"))
+            .await
+            .unwrap();
+
+        let terminal = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let line = reader
+                    .next_line()
+                    .await
+                    .expect("expected terminal frame")
+                    .expect("stream closed before terminal frame");
+                let frame: ServerFrame = serde_json::from_str(&line).unwrap();
+                match frame {
+                    ServerFrame::Completed { .. } | ServerFrame::Error { .. } => break frame,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("malformed post-dispatch frame must abort invocation cleanly");
+
+        match terminal {
+            ServerFrame::Error { code, .. } => assert_eq!(code, "protocol_error"),
+            other => panic!("expected protocol_error on malformed cancel frame, got {other:?}"),
+        }
+        drop(tx);
+
+        let _ = stop_tx.send(true);
+        srv_task.await.unwrap().unwrap();
+
+        let conn_db = rusqlite::Connection::open(&outbox_db).unwrap();
+        let (job_id, status): (String, i64) = conn_db
+            .query_row(
+                "SELECT json_extract(record, '$.job_id'), json_extract(record, '$.status') FROM outbox LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(job_id, "run-malformed-cancel");
+        assert_eq!(status, 400);
+    }
+
+    #[tokio::test]
+    async fn gateway_cli_skips_codex_launch_when_caller_disconnects_during_core_lookup() {
+        use bytes::Bytes;
+        use http_body_util::StreamBody;
+        use hyper::{Request, StatusCode, body::Frame};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use symbiotic_harness::protocol;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let launched_log = dir.path().join("codex.launched");
+        let fake_codex = dir.path().join("fake-codex.sh");
+        fs::write(
+            &fake_codex,
+            format!(
+                "#!/bin/sh\nprintf 'launched\\n' >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"unexpected-launch\"}}}}'\nprintf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}'\n",
+                launched_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sock_dir = dir.path().join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut codex = test_account("codex-1", DriverKind::Codex);
+        codex.family = "codex".into();
+        codex.binary = Some(fake_codex);
+
+        let cfg = base_gateway_config(
+            dir.path(),
+            CliConfig {
+                socket_path: sock_dir.join("harness.sock"),
+                group_readable: false,
+                max_connections: 4,
+                runtime_root: dir.path().join("runtime"),
+                egress_proxy: None,
+                accounts: vec![codex],
+            },
+        );
+        let core_sock = cfg.core_socket_path.clone();
+        let outbox_db = cfg.state_dir.join("outbox.sqlite");
+        let cli_sock = cfg.cli.as_ref().unwrap().socket_path.clone();
+
+        // Bind Core AFTER Gateway::open so startup check skips quickly and only the runtime
+        // budget.get hits our mock gate.
+        let gateway = Gateway::open(cfg).unwrap();
+        let core_listener = tokio::net::UnixListener::bind(&core_sock).unwrap();
+        let (core_hit_tx, core_hit_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_core_tx, release_core_rx) = tokio::sync::oneshot::channel::<()>();
+        let core_hit_tx = Arc::new(std::sync::Mutex::new(Some(core_hit_tx)));
+        let release_core_rx = Arc::new(tokio::sync::Mutex::new(Some(release_core_rx)));
+        let core_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = core_listener.accept().await else {
+                    break;
+                };
+                let hit_tx = Arc::clone(&core_hit_tx);
+                let rel_rx = Arc::clone(&release_core_rx);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(tx) = hit_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let maybe_rx = rel_rx.lock().await.take();
+                        if let Some(rx) = maybe_rx {
+                            let _ = rx.await;
+                        }
+                        let reply = serde_json::json!({ "ok": { "budgets": [] } });
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let listener = bind(&gateway).unwrap().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            serve_until(
+                gateway,
+                listener,
+                async move {
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+                false,
+            )
+            .await
+        });
+
+        let sock = tokio::net::UnixStream::connect(&cli_sock).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(sock))
+                .await
+                .unwrap();
+        let conn_task = tokio::spawn(conn);
+
+        let (tx, mut rx) = mpsc::channel::<Bytes>(4);
+        tx.send(
+            symbiotic_harness::encode_ndjson_line(&protocol::ClientFrame::Invoke(InvokeRequest {
+                family: "codex".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: "disconnect during core lookup".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(10),
+                mcp_tools: vec![],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let body_stream = poll_fn(move |cx| match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(b)) => {
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(b))))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(protocol::ROUTE)
+            .header(hyper::header::HOST, "localhost")
+            .header("content-type", "application/x-ndjson")
+            .body(StreamBody::new(body_stream))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        tokio::time::timeout(Duration::from_secs(4), core_hit_rx)
+            .await
+            .expect("Gateway must query Core budget.get during codex admission")
+            .unwrap();
+
+        // Simulate caller aborting and closing the connection while Core lookup is still pending.
+        drop(resp);
+        drop(tx);
+        drop(sender);
+        conn_task.abort();
+        let _ = conn_task.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let _ = release_core_tx.send(());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let _ = stop_tx.send(true);
+        srv_task.await.unwrap().unwrap();
+        core_task.abort();
+
+        assert!(
+            !launched_log.exists(),
+            "Codex must not be launched after caller disconnects during Core lookup"
+        );
+        let conn_db = rusqlite::Connection::open(&outbox_db).unwrap();
+        let outbox_count: i64 = conn_db
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(outbox_count, 0);
     }
 }
