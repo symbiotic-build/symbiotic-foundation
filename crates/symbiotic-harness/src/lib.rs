@@ -690,8 +690,13 @@ impl WorkerMcpServer {
 
         struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
         impl<T> AbortOnDrop<T> {
-            fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
-                self.0.take()
+            async fn join(&mut self) -> Option<std::result::Result<T, tokio::task::JoinError>> {
+                let res = match self.0.as_mut() {
+                    Some(handle) => Some(handle.await),
+                    None => None,
+                };
+                self.0 = None;
+                res
             }
         }
         impl<T> Drop for AbortOnDrop<T> {
@@ -730,17 +735,13 @@ impl WorkerMcpServer {
                 Some(status) => status,
                 None => child.wait().await?,
             };
-            let stdout_handle = stdout_guard
-                .take()
-                .ok_or_else(|| std::io::Error::other("stdout task missing"))?;
-            let stderr_handle = stderr_guard
-                .take()
-                .ok_or_else(|| std::io::Error::other("stderr task missing"))?;
-            let (stdout_join, stderr_join) = tokio::join!(stdout_handle, stderr_handle);
-            let (out_bytes, out_trunc) =
-                stdout_join.map_err(|e| std::io::Error::other(format!("stdout join: {e}")))??;
-            let (err_bytes, err_trunc) =
-                stderr_join.map_err(|e| std::io::Error::other(format!("stderr join: {e}")))??;
+            let (stdout_res, stderr_res) = tokio::join!(stdout_guard.join(), stderr_guard.join());
+            let (out_bytes, out_trunc) = stdout_res
+                .ok_or_else(|| std::io::Error::other("stdout task missing"))?
+                .map_err(|e| std::io::Error::other(format!("stdout join: {e}")))??;
+            let (err_bytes, err_trunc) = stderr_res
+                .ok_or_else(|| std::io::Error::other("stderr task missing"))?
+                .map_err(|e| std::io::Error::other(format!("stderr join: {e}")))??;
             Ok::<_, std::io::Error>((status, out_bytes, out_trunc, err_bytes, err_trunc))
         };
 
@@ -755,17 +756,19 @@ impl WorkerMcpServer {
                 ))
             }
             Ok(Err(e)) => {
-                drop(stdout_guard);
-                drop(stderr_guard);
                 pg_guard.kill_and_drain_before_reap().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let _ = tokio::join!(child.wait(), stdout_guard.join(), stderr_guard.join());
+                })
+                .await;
                 Err(e.into())
             }
             Err(_) => {
-                drop(stdout_guard);
-                drop(stderr_guard);
                 pg_guard.kill_and_drain_before_reap().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let _ = tokio::join!(child.wait(), stdout_guard.join(), stderr_guard.join());
+                })
+                .await;
                 Err(HarnessError::Workspace("command_timed_out".into()))
             }
         }

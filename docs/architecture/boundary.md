@@ -483,7 +483,7 @@ commit records are not alternative canonical accounting stores.
     rejects files exceeding `16 MiB` (`MAX_NDJSON_FRAME_BYTES`) or explicit JSON
     `null` (`invalid_input`, non-zero exit) before dialing; `(2)`
     `symbiotic-harness` `Invoke` encoding before connect (verified by code
-    inspection in [`lib.rs`](../../crates/symbiotic-harness/src/lib.rs#L1437-L1447))
+    inspection in [`lib.rs`](../../crates/symbiotic-harness/src/lib.rs#L1440-L1450))
     rejects any full serialized `ClientFrame::Invoke` NDJSON line exceeding
     `16 MiB` before dialing (`HarnessError::InvalidInput`, non-zero exit); `(3)`
     Gateway `claude-print` admission
@@ -540,7 +540,7 @@ commit records are not alternative canonical accounting stores.
   | <a id="test-gw-acc-6a"></a>`TEST-GW-ACC-6A` | [`GW-ACC-6A`](#req-gw-acc-6a) | [`cli_config_rejects_passthrough_health_path_without_routes`](../../crates/symbiotic-gateway/src/cli/mod.rs#L1909-L1932) |
   | <a id="test-gw-acc-6b"></a>`TEST-GW-ACC-6B` | [`GW-ACC-6B`](#req-gw-acc-6b) | [`gateway_cli_cooldown_persist_failure_surfaces_error_and_halts_admission`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4581-L5077) |
   | <a id="test-gw-acc-7"></a>`TEST-GW-ACC-7` | [`GW-ACC-7`](#req-gw-acc-7) | [`gateway_cli_clean_shutdown_drains_active_invocation_and_rejects_late_dispatch`](../../crates/symbiotic-gateway/src/cli/mod.rs#L2732-L2995); `outbox.flush().await` verified by code inspection ([`cli/mod.rs`](../../crates/symbiotic-gateway/src/cli/mod.rs#L780-L787)) |
-  | <a id="test-gw-acc-8"></a>`TEST-GW-ACC-8` | [`GW-ACC-8`](#req-gw-acc-8) | [`harness_binary_rejects_oversized_files_and_null_schema_before_socket_connect`](../../crates/symbiotic-harness/tests/cli_admission.rs#L4-L100), [`gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4108-L4331); encode-before-connect verified by code inspection ([`lib.rs`](../../crates/symbiotic-harness/src/lib.rs#L1437-L1447)) |
+  | <a id="test-gw-acc-8"></a>`TEST-GW-ACC-8` | [`GW-ACC-8`](#req-gw-acc-8) | [`harness_binary_rejects_oversized_files_and_null_schema_before_socket_connect`](../../crates/symbiotic-harness/tests/cli_admission.rs#L4-L100), [`gateway_cli_claude_delivers_json_schema_arg_and_refuses_oversized_schema`](../../crates/symbiotic-gateway/src/cli/mod.rs#L4108-L4331); encode-before-connect verified by code inspection ([`lib.rs`](../../crates/symbiotic-harness/src/lib.rs#L1440-L1450)) |
 
 On the covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
 before accepting an attempt, Foundation durably reserves its enforceable charge
