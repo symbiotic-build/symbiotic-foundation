@@ -99,12 +99,16 @@ pub struct DriverContext {
 
 impl fmt::Debug for DriverContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_proxy = self
+            .egress_proxy
+            .as_deref()
+            .map(|url| if url.contains('@') { "[REDACTED]" } else { url });
         f.debug_struct("DriverContext")
             .field("binary", &self.binary)
             .field("runtime_dir", &self.runtime_dir)
             .field("home_dir", &self.home_dir)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("egress_proxy", &self.egress_proxy)
+            .field("egress_proxy", &redacted_proxy)
             .field("mcp_endpoint", &self.mcp_endpoint)
             .field("default_model", &self.default_model)
             .finish()
@@ -166,6 +170,9 @@ pub(crate) fn apply_isolated_env(
     for key in extra_clear_vars {
         cmd.env_remove(key);
     }
+    for (k, v) in &ctx.env {
+        cmd.env(k, v);
+    }
     if let Some(home) = &ctx.home_dir {
         cmd.env("HOME", home);
     }
@@ -176,9 +183,6 @@ pub(crate) fn apply_isolated_env(
         cmd.env("http_proxy", proxy);
         cmd.env("NO_PROXY", "127.0.0.1,localhost");
         cmd.env("no_proxy", "127.0.0.1,localhost");
-    }
-    for (k, v) in &ctx.env {
-        cmd.env(k, v);
     }
 }
 
@@ -298,5 +302,52 @@ pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
         if cancel.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_isolated_env_prefers_egress_proxy_over_account_env() {
+        let ctx = DriverContext {
+            binary: PathBuf::from("/bin/true"),
+            runtime_dir: PathBuf::from("/tmp/rt"),
+            home_dir: Some(PathBuf::from("/tmp/home")),
+            api_key: None,
+            env: BTreeMap::from([
+                ("HTTPS_PROXY".to_owned(), "http://stale:3128".to_owned()),
+                ("http_proxy".to_owned(), "http://stale:3128".to_owned()),
+                ("NO_PROXY".to_owned(), "*".to_owned()),
+                ("HOME".to_owned(), "/tmp/stale-home".to_owned()),
+                ("CUSTOM_VAR".to_owned(), "kept".to_owned()),
+            ]),
+            egress_proxy: Some("http://sp:secret@127.0.0.1:4321".to_owned()),
+            mcp_endpoint: None,
+            default_model: None,
+            claude_json_schema: None,
+        };
+        let mut cmd = Command::new("/bin/true");
+        apply_isolated_env(&mut cmd, &ctx, &[]);
+        let envs: BTreeMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert_eq!(
+            envs.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://sp:secret@127.0.0.1:4321")
+        );
+        assert_eq!(
+            envs.get("http_proxy").map(String::as_str),
+            Some("http://sp:secret@127.0.0.1:4321")
+        );
+        assert_eq!(
+            envs.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost")
+        );
+        assert_eq!(envs.get("HOME").map(String::as_str), Some("/tmp/home"));
+        assert_eq!(envs.get("CUSTOM_VAR").map(String::as_str), Some("kept"));
     }
 }
