@@ -80,7 +80,7 @@ fn assert_usage(request: &Upstream) {
     assert!(!request.head.contains("model"));
 }
 
-/// Verifies [`GW-ACC-2C`](../../../docs/architecture/boundary.md#req-gw-acc-2c): a newer `below_limit` usage reading reopens a closed quota gate and releases waiting requests.
+/// A newer `below_limit` usage reading reopens a closed quota gate and releases waiting requests.
 #[tokio::test]
 async fn closed_usage_below_limit_releases_waiting_requests_and_logs_one_transition() {
     let (capture, _subscriber) = LogCapture::install("info");

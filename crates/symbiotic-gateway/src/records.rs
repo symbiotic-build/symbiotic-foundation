@@ -723,7 +723,7 @@ mod tests {
         );
     }
 
-    /// Verifies [`GW-ACC-2B`](../../../docs/architecture/boundary.md#req-gw-acc-2b): empty `CliUsage` maps to `None` (`usage: null`) rather than an empty object.
+    /// Empty `CliUsage` maps to `None` (`usage: null`) rather than an empty object.
     #[test]
     fn request_records_cli_empty_usage_maps_to_none() {
         assert!(Usage::from_cli(&CliUsage::default()).is_none());

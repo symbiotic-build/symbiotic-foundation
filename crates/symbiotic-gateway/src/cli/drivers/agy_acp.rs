@@ -452,6 +452,21 @@ pub fn decode_acp_line(raw_line: &str, expected_id: u64, app_data_dir: &Path) ->
     }
 }
 
+async fn send_or_cancel(
+    tx: &crate::cli::FrameSender,
+    frame: ServerFrame,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    if *cancel.borrow() {
+        return Err("cancelled".into());
+    }
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => Err("cancelled".into()),
+        _ = tx.send(frame) => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_response(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
@@ -485,22 +500,25 @@ async fn wait_for_response(
             AcpLineEvent::Response(res) => return res,
             AcpLineEvent::UpdateText(text) => {
                 full_response.push_str(&text);
-                let _ = tx.send(ServerFrame::TextDelta { text }).await;
+                send_or_cancel(tx, ServerFrame::TextDelta { text }, cancel).await?;
             }
             AcpLineEvent::UpdateTool { name, status } => {
-                let _ = tx
-                    .send(ServerFrame::ToolEvent {
+                send_or_cancel(
+                    tx,
+                    ServerFrame::ToolEvent {
                         name,
                         status,
                         summary: None,
-                    })
-                    .await;
+                    },
+                    cancel,
+                )
+                .await?;
             }
             AcpLineEvent::UpdateUsage(turn_usage, turn_cli) => {
                 accumulate_usage(usage, &turn_usage);
                 accumulate_cli_usage(cli_usage, &turn_cli);
                 record_latest_usage(latest_usage, cli_usage);
-                let _ = tx.send(ServerFrame::Usage(usage.clone())).await;
+                send_or_cancel(tx, ServerFrame::Usage(usage.clone()), cancel).await?;
             }
             AcpLineEvent::PermissionRequest {
                 req_id,
@@ -509,14 +527,17 @@ async fn wait_for_response(
                 summary,
                 option_id,
             } => {
-                let _ = tx
-                    .send(ServerFrame::ToolEvent {
+                send_or_cancel(
+                    tx,
+                    ServerFrame::ToolEvent {
                         name: tool_name,
                         status,
                         summary,
-                    })
-                    .await;
-                send_rpc_response(
+                    },
+                    cancel,
+                )
+                .await?;
+                let rpc_fut = send_rpc_response(
                     stdin,
                     &req_id,
                     json!({
@@ -525,8 +546,12 @@ async fn wait_for_response(
                             "optionId": option_id,
                         }
                     }),
-                )
-                .await?;
+                );
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel) => return Err("cancelled".into()),
+                    res = rpc_fut => res?,
+                }
             }
         }
     }
