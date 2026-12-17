@@ -93,13 +93,8 @@ impl Drop for EgressBridge {
 }
 
 impl EgressBridge {
-    pub(crate) async fn start(
-        socket_path: PathBuf,
-        route_label: Option<String>,
-    ) -> Result<Self, String> {
-        if let Some(ref label) = route_label
-            && !valid_route_label(label)
-        {
+    pub(crate) async fn start(socket_path: PathBuf, route_label: String) -> Result<Self, String> {
+        if !valid_route_label(&route_label) {
             return Err("invalid spaceport-egress-route label".into());
         }
 
@@ -121,7 +116,7 @@ impl EgressBridge {
             listener,
             Arc::new(socket_path),
             expected_auth,
-            route_label.map(Arc::from),
+            Arc::from(route_label),
         ));
 
         Ok(Self {
@@ -139,7 +134,7 @@ async fn run_accept_loop(
     listener: TcpListener,
     socket_path: Arc<PathBuf>,
     expected_auth: Arc<Zeroizing<String>>,
-    route_label: Option<Arc<str>>,
+    route_label: Arc<str>,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_TUNNELS));
     let mut tunnels = JoinSet::new();
@@ -157,7 +152,7 @@ async fn run_accept_loop(
                     stream,
                     Arc::clone(&socket_path),
                     Arc::clone(&expected_auth),
-                    route_label.clone(),
+                    Arc::clone(&route_label),
                     permit,
                 ));
             }
@@ -173,15 +168,9 @@ async fn run_accept_loop(
 pub fn parse_connect_head(
     buf: &[u8],
     expected_auth: &str,
-    route_label: Option<&str>,
+    route_label: &str,
 ) -> Result<(String, usize), (&'static str, &'static [(&'static str, &'static str)])> {
     const BAD_REQUEST: (&str, &[(&str, &str)]) = ("400 Bad Request", &[]);
-    const METHOD_NOT_ALLOWED: (&str, &[(&str, &str)]) = ("405 Method Not Allowed", &[]);
-    const PROXY_AUTH_REQUIRED: (&str, &[(&str, &str)]) = (
-        "407 Proxy Authentication Required",
-        &[("Proxy-Authenticate", "Basic realm=\"symbiotic\"")],
-    );
-
     let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err(BAD_REQUEST);
     };
@@ -189,6 +178,32 @@ pub fn parse_connect_head(
     if header_end > MAX_HEADER_BYTES {
         return Err(BAD_REQUEST);
     }
+    let forwarded_headers = parse_connect_head_at(buf, header_end, expected_auth, route_label)?;
+    Ok((forwarded_headers, header_end))
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_connect_head_at(
+    buf: &[u8],
+    header_end: usize,
+    expected_auth: &str,
+    route_label: &str,
+) -> Result<String, (&'static str, &'static [(&'static str, &'static str)])> {
+    const BAD_REQUEST: (&str, &[(&str, &str)]) = ("400 Bad Request", &[]);
+    const METHOD_NOT_ALLOWED: (&str, &[(&str, &str)]) = ("405 Method Not Allowed", &[]);
+    const PROXY_AUTH_REQUIRED: (&str, &[(&str, &str)]) = (
+        "407 Proxy Authentication Required",
+        &[("Proxy-Authenticate", "Basic realm=\"symbiotic\"")],
+    );
+
+    if header_end < 4
+        || header_end > buf.len()
+        || header_end > MAX_HEADER_BYTES
+        || !valid_route_label(route_label)
+    {
+        return Err(BAD_REQUEST);
+    }
+    let pos = header_end - 4;
     let Ok(header_text) = std::str::from_utf8(&buf[..pos]) else {
         return Err(BAD_REQUEST);
     };
@@ -240,32 +255,27 @@ pub fn parse_connect_head(
         return Err(PROXY_AUTH_REQUIRED);
     }
 
-    if let Some(label) = route_label {
-        forwarded_headers.push_str(EGRESS_ROUTE_HEADER);
-        forwarded_headers.push_str(": ");
-        forwarded_headers.push_str(label);
-        forwarded_headers.push_str("\r\n");
-    }
-    forwarded_headers.push_str("\r\n");
+    forwarded_headers.push_str(EGRESS_ROUTE_HEADER);
+    forwarded_headers.push_str(": ");
+    forwarded_headers.push_str(route_label);
+    forwarded_headers.push_str("\r\n\r\n");
 
-    Ok((forwarded_headers, header_end))
+    Ok(forwarded_headers)
 }
 
 async fn handle_connect(
     mut tcp: TcpStream,
     socket_path: Arc<PathBuf>,
     expected_auth: Arc<Zeroizing<String>>,
-    route_label: Option<Arc<str>>,
+    route_label: Arc<str>,
     _permit: OwnedSemaphorePermit,
 ) {
     let mut buf = Vec::with_capacity(1024);
     let mut scratch = [0u8; 2048];
     let ok_read = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
         loop {
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok::<(), ()>(());
-            }
-            if buf.len() >= MAX_HEADER_BYTES {
+            let prev_len = buf.len();
+            if prev_len >= MAX_HEADER_BYTES {
                 return Err(());
             }
             let Ok(n) = tcp.read(&mut scratch).await else {
@@ -274,26 +284,34 @@ async fn handle_connect(
             if n == 0 {
                 return Err(());
             }
-            if buf.len().saturating_add(n) > MAX_HEADER_BYTES {
+            if prev_len.saturating_add(n) > MAX_HEADER_BYTES {
                 return Err(());
             }
             buf.extend_from_slice(&scratch[..n]);
+            let scan_from = prev_len.saturating_sub(3);
+            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok::<usize, ()>(scan_from + rel + 4);
+            }
         }
     })
     .await;
-    if !matches!(ok_read, Ok(Ok(()))) {
+    let Ok(Ok(header_end)) = ok_read else {
         let _ = write_http_error(&mut tcp, "400 Bad Request", &[]).await;
         return;
-    }
+    };
 
-    let (forwarded_headers, header_end) =
-        match parse_connect_head(&buf, expected_auth.as_str(), route_label.as_deref()) {
-            Ok(parsed) => parsed,
-            Err((status, extra)) => {
-                let _ = write_http_error(&mut tcp, status, extra).await;
-                return;
-            }
-        };
+    let forwarded_headers = match parse_connect_head_at(
+        &buf,
+        header_end,
+        expected_auth.as_str(),
+        route_label.as_ref(),
+    ) {
+        Ok(parsed) => parsed,
+        Err((status, extra)) => {
+            let _ = write_http_error(&mut tcp, status, extra).await;
+            return;
+        }
+    };
 
     let Ok(mut unix) = UnixStream::connect(&*socket_path as &Path).await else {
         let _ = write_http_error(&mut tcp, "502 Bad Gateway", &[]).await;
@@ -365,7 +383,7 @@ mod tests {
         assert_ne!(l64_a, l64_b);
 
         let dir = tempfile::tempdir().unwrap();
-        let bridge = EgressBridge::start(dir.path().join("exit.sock"), Some(l64_a))
+        let bridge = EgressBridge::start(dir.path().join("exit.sock"), l64_a)
             .await
             .unwrap();
         drop(bridge);
@@ -395,12 +413,12 @@ mod tests {
                 parsed_headers.push((name.trim().to_ascii_lowercase(), val.trim().to_owned()));
             }
             let header_names: Vec<&str> = parsed_headers.iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(
-                parsed_headers,
-                vec![
-                    ("host".to_owned(), "api.example.com:443".to_owned()),
-                    ("spaceport-egress-route".to_owned(), "cli-agy".to_owned()),
-                ],
+            let expected = vec![
+                ("host".to_owned(), "api.example.com:443".to_owned()),
+                ("spaceport-egress-route".to_owned(), "cli-agy".to_owned()),
+            ];
+            assert!(
+                parsed_headers == expected,
                 "unexpected forwarded header names: {header_names:?}"
             );
 
@@ -414,7 +432,7 @@ mod tests {
             unix.write_all(b"pong").await.unwrap();
         });
 
-        let bridge = EgressBridge::start(sock_path, Some("cli-agy".into()))
+        let bridge = EgressBridge::start(sock_path, "cli-agy".into())
             .await
             .unwrap();
         let stripped = bridge.proxy_url().strip_prefix("http://").unwrap();
@@ -457,7 +475,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
         listener.set_nonblocking(true).unwrap();
 
-        let bridge = EgressBridge::start(sock_path, Some("cli-claude".into()))
+        let bridge = EgressBridge::start(sock_path, "cli-claude".into())
             .await
             .unwrap();
         let addr = bridge.proxy_url().split_once('@').unwrap().1;

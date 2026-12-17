@@ -32,7 +32,7 @@ thread_local! {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let _ = parse_connect_head(data, "Basic dGVzdDp0b2tlbg==", Some("cli-agy"));
+    let _ = parse_connect_head(data, "Basic dGVzdDp0b2tlbg==", "cli-agy");
     let mcp_val = decode_mcp_body(data).ok().flatten();
 
     let mid = data.len() / 2;

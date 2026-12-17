@@ -1304,7 +1304,7 @@ async fn run_invocation_stream(
             Ok(Some(unix_path)) => {
                 let route_label = egress_bridge::format_cli_route_label(&invoke.family)
                     .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
-                let bridge = egress_bridge::EgressBridge::start(unix_path, Some(route_label))
+                let bridge = egress_bridge::EgressBridge::start(unix_path, route_label)
                     .await
                     .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
                 let url = bridge.proxy_url().to_string();
