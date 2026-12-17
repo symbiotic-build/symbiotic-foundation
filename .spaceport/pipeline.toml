@@ -1,0 +1,60 @@
+version = 1
+triggers = ["pull_request", "push:master"]
+
+[caches.cargo_registry]
+mode = "shared_ro"
+
+[caches.target]
+mode = "cow_overlay"
+
+[steps.fmt]
+profile = "light"
+caches = ["cargo_registry"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/**", "examples/**", "fuzz/**"]
+run = ["cargo fmt --all -- --check"]
+
+[steps.clippy]
+profile = "rust_build"
+needs = ["fmt"]
+caches = ["cargo_registry", "target"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/**", "examples/**", "fuzz/**"]
+run = [
+  "cargo clippy --workspace --all-targets --locked -- -D warnings",
+  "cargo clippy -p symbiotic-model --no-default-features --all-targets --locked -- -D warnings",
+]
+
+[steps.test]
+profile = "rust_build"
+needs = ["clippy"]
+caches = ["cargo_registry", "target"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/**", "examples/**", "fuzz/**"]
+run = [
+  "cargo test --release --locked -p symbiotic-ai-runtime --test runtime production_request_debug_dir_is_refused_at_bind_time -- --exact",
+  "cargo test --workspace --locked",
+  "cargo test --locked -p symbiotic-credential-process --test egress executable_preserves_numeric_provider_cost_after_restart -- --exact",
+  "cargo test -p symbiotic-core --features schema --locked --test schemas",
+  "cargo test -p symbiotic-model --no-default-features --locked",
+]
+
+[review]
+fathom_preload = true
+
+[[review.lenses]]
+name = "correctness-security"
+paths = ["crates/**"]
+effort = "medium"
+
+[[review.lenses]]
+name = "reliability-concurrency"
+paths = [
+  "crates/symbiotic-ai-runtime/**",
+  "crates/symbiotic-core-service/**",
+  "crates/symbiotic-agent/**",
+  "crates/symbiotic-credential-process/**",
+]
+effort = "medium"
+
+[[review.lenses]]
+name = "spec-quality"
+paths = ["crates/**", "docs/**"]
+effort = "medium"
