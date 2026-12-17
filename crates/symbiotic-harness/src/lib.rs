@@ -685,77 +685,68 @@ impl WorkerMcpServer {
         let pid = child.id();
         let mut pg_guard = ProcessGroupGuard::new(pid);
 
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
 
-        #[cfg(unix)]
-        enum WaitMode {
-            NoReap(u32),
-            WaitChild,
+        struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+        impl<T> AbortOnDrop<T> {
+            fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+                self.0.take()
+            }
         }
-        #[cfg(unix)]
-        let wait_mode = match pid {
-            Some(p) => WaitMode::NoReap(p),
-            None => WaitMode::WaitChild,
-        };
-
-        #[cfg(unix)]
-        let wait_fut = async {
-            match wait_mode {
-                WaitMode::NoReap(raw_pid) => {
-                    let (stdout_res, stderr_res, exit_res) = tokio::join!(
-                        read_bounded_stream(&mut stdout_pipe, MAX_CMD_OUTPUT_BYTES),
-                        read_bounded_stream(&mut stderr_pipe, MAX_CMD_OUTPUT_BYTES),
-                        wait_child_exited_no_reap(raw_pid),
-                    );
-                    exit_res?;
-                    let (out_bytes, out_trunc) = stdout_res?;
-                    let (err_bytes, err_trunc) = stderr_res?;
-                    Ok::<_, std::io::Error>((None, out_bytes, out_trunc, err_bytes, err_trunc))
-                }
-                WaitMode::WaitChild => {
-                    let (stdout_res, stderr_res, status_res) = tokio::join!(
-                        read_bounded_stream(&mut stdout_pipe, MAX_CMD_OUTPUT_BYTES),
-                        read_bounded_stream(&mut stderr_pipe, MAX_CMD_OUTPUT_BYTES),
-                        child.wait(),
-                    );
-                    let status = status_res?;
-                    let (out_bytes, out_trunc) = stdout_res?;
-                    let (err_bytes, err_trunc) = stderr_res?;
-                    Ok::<_, std::io::Error>((
-                        Some(status),
-                        out_bytes,
-                        out_trunc,
-                        err_bytes,
-                        err_trunc,
-                    ))
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
                 }
             }
-        };
+        }
 
-        #[cfg(not(unix))]
+        let mut stdout_guard = AbortOnDrop(Some(tokio::spawn(async move {
+            let mut pipe = stdout_pipe;
+            read_bounded_stream(&mut pipe, MAX_CMD_OUTPUT_BYTES).await
+        })));
+        let mut stderr_guard = AbortOnDrop(Some(tokio::spawn(async move {
+            let mut pipe = stderr_pipe;
+            read_bounded_stream(&mut pipe, MAX_CMD_OUTPUT_BYTES).await
+        })));
+
         let wait_fut = async {
-            let (stdout_res, stderr_res, status_res) = tokio::join!(
-                read_bounded_stream(&mut stdout_pipe, MAX_CMD_OUTPUT_BYTES),
-                read_bounded_stream(&mut stderr_pipe, MAX_CMD_OUTPUT_BYTES),
-                child.wait(),
-            );
-            let status = status_res?;
-            let (out_bytes, out_trunc) = stdout_res?;
-            let (err_bytes, err_trunc) = stderr_res?;
-            Ok::<_, std::io::Error>((Some(status), out_bytes, out_trunc, err_bytes, err_trunc))
+            #[cfg(unix)]
+            let maybe_status = if let Some(raw_pid) = pid {
+                wait_child_exited_no_reap(raw_pid).await?;
+                None
+            } else {
+                Some(child.wait().await?)
+            };
+            #[cfg(not(unix))]
+            let maybe_status = Some(child.wait().await?);
+
+            // Kill any remaining processes in `-pgid` immediately on shell exit (closing
+            // any inherited pipe FDs held by background children) BEFORE reaping `child`
+            // so `pgid` cannot be recycled and background children never stall pipe EOF.
+            pg_guard.kill_and_drain_before_reap().await;
+            let status = match maybe_status {
+                Some(status) => status,
+                None => child.wait().await?,
+            };
+            let stdout_handle = stdout_guard
+                .take()
+                .ok_or_else(|| std::io::Error::other("stdout task missing"))?;
+            let stderr_handle = stderr_guard
+                .take()
+                .ok_or_else(|| std::io::Error::other("stderr task missing"))?;
+            let (stdout_join, stderr_join) = tokio::join!(stdout_handle, stderr_handle);
+            let (out_bytes, out_trunc) =
+                stdout_join.map_err(|e| std::io::Error::other(format!("stdout join: {e}")))??;
+            let (err_bytes, err_trunc) =
+                stderr_join.map_err(|e| std::io::Error::other(format!("stderr join: {e}")))??;
+            Ok::<_, std::io::Error>((status, out_bytes, out_trunc, err_bytes, err_trunc))
         };
 
         let result = tokio::time::timeout_at(deadline, wait_fut).await;
         match result {
-            Ok(Ok((maybe_status, out_bytes, out_trunc, err_bytes, err_trunc))) => {
-                // Kill any remaining processes in `-pgid` BEFORE reaping `child`, so `pgid`
-                // cannot be recycled between `wait` and `killpg`.
-                pg_guard.kill_and_drain_before_reap().await;
-                let status = match maybe_status {
-                    Some(status) => status,
-                    None => child.wait().await?,
-                };
+            Ok(Ok((status, out_bytes, out_trunc, err_bytes, err_trunc))) => {
                 let stdout = format_capped_utf8(&out_bytes, out_trunc);
                 let stderr = format_capped_utf8(&err_bytes, err_trunc);
                 let code = status.code().unwrap_or(-1);
@@ -764,20 +755,17 @@ impl WorkerMcpServer {
                 ))
             }
             Ok(Err(e)) => {
+                drop(stdout_guard);
+                drop(stderr_guard);
                 pg_guard.kill_and_drain_before_reap().await;
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 Err(e.into())
             }
             Err(_) => {
+                drop(stdout_guard);
+                drop(stderr_guard);
                 pg_guard.kill_and_drain_before_reap().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    let _ = tokio::join!(
-                        child.wait(),
-                        read_bounded_stream(&mut stdout_pipe, 0),
-                        read_bounded_stream(&mut stderr_pipe, 0),
-                    );
-                })
-                .await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 Err(HarnessError::Workspace("command_timed_out".into()))
             }
         }
@@ -3244,6 +3232,31 @@ mod tests {
         use std::io::Read;
         use std::os::unix::fs::OpenOptionsExt;
 
+        async fn wait_fifo_ready_then_eof(fifo_file: &mut std::fs::File) {
+            let mut saw_ready = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut buf = [0u8; 8];
+            loop {
+                match fifo_file.read(&mut buf) {
+                    Ok(0) => {
+                        assert!(saw_ready, "FIFO closed before readiness byte was read");
+                        break;
+                    }
+                    Ok(n) => {
+                        assert!(buf[..n].iter().all(|&b| b == b'R'));
+                        saw_ready = true;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(err) => panic!("unexpected FIFO read error: {err}"),
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "detached background child holding FIFO FD remained alive after run_command exit"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let fifo_path = dir.path().join("bg_alive.fifo");
         let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
@@ -3274,28 +3287,45 @@ mod tests {
 
         // Wait briefly for kernel process teardown; EOF on the FIFO proves the detached
         // background child holding FD 3 was killed before run_command returned.
-        let mut saw_ready = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut buf = [0u8; 8];
-        loop {
-            match fifo_file.read(&mut buf) {
-                Ok(0) => {
-                    assert!(saw_ready, "FIFO closed before readiness byte was read");
-                    break;
+        wait_fifo_ready_then_eof(&mut fifo_file).await;
+
+        // Also verify a background child that inherits captured stdout/stderr pipes does not
+        // hang run_command until timeout_secs and is killed immediately after shell exit.
+        let inherited_fifo_path = dir.path().join("bg_inherited.fifo");
+        let c_inherited =
+            std::ffi::CString::new(inherited_fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_inherited.as_ptr(), 0o600) }, 0);
+        let mut inherited_fifo = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&inherited_fifo_path)
+            .unwrap();
+
+        let (_, inherited_resp) = srv
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_command",
+                    "arguments": {
+                        "command": "exec 3>bg_inherited.fifo; printf 'R' >&3; printf 'shell-done\\n'; sleep 20 &",
+                        "timeout_secs": 2
+                    }
                 }
-                Ok(n) => {
-                    assert!(buf[..n].iter().all(|&b| b == b'R'));
-                    saw_ready = true;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(err) => panic!("unexpected FIFO read error: {err}"),
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "detached background child holding FIFO FD remained alive after run_command exit"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            }))
+            .await;
+        assert_eq!(
+            inherited_resp["result"]["isError"],
+            json!(false),
+            "{inherited_resp}"
+        );
+        let inherited_text = inherited_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(inherited_text.contains("exit_code=0"), "{inherited_text}");
+        assert!(inherited_text.contains("shell-done"), "{inherited_text}");
+        wait_fifo_ready_then_eof(&mut inherited_fifo).await;
     }
 
     #[tokio::test]
