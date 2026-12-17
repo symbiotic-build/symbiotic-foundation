@@ -7,8 +7,14 @@ Reusable Rust contracts for durable AI work:
 - `symbiotic-credential-process` — credential-owning daemon with owner-only-file
   credentials and keyless routes, single-use permits and typed usage. It reuses the
   model runtime with caching off. See [model egress](docs/architecture/model-egress.md).
-- `symbiotic-gateway` — same-user HTTP passthrough with account admission, streaming,
-  renewable login import, durable request records and a provider quota gate. See [its README](crates/symbiotic-gateway/README.md).
+- `symbiotic-gateway` — same-user HTTP passthrough and native CLI/MCP agent
+  sessions (`cli`) with account admission, streaming, renewable login import,
+  durable request records and a provider quota gate. See [its README](crates/symbiotic-gateway/README.md).
+- `symbiotic-harness` — credential-free worker-side sandbox (`WorkspaceJail`,
+  reverse JSON-RPC MCP tool handler, NDJSON reader, local Hyper HTTP/2 `h2c` client
+  connecting to `symbiotic-gateway`'s CLI Unix socket directly or via Spaceport's
+  `/agent/streams/harness`), while `symbiotic-gateway`'s control-side loopback
+  HTTP `McpRelay` serves native CLI drivers. See [its README](crates/symbiotic-harness/README.md).
 - `symbiotic-ai-runtime` — **the entry point for model calls.** Open one
   `Runtime` (dispatch requires an explicit state directory) and get
   ready chat, embedding, rerank and classifier providers. Queueing, retries,

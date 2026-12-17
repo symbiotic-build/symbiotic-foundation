@@ -80,7 +80,7 @@ pub(super) struct RequestLog {
     pub(super) records: Option<Arc<crate::records::Records>>,
     usage: Option<crate::records::Usage>,
     meter: crate::records::Meter,
-    refused: bool,
+    refused: Option<&'static str>,
     record_pending: bool,
     record_status: Option<u16>,
     record_attempt: u32,
@@ -103,7 +103,7 @@ impl RequestLog {
             records: None,
             usage: None,
             meter: Default::default(),
-            refused: false,
+            refused: None,
             record_pending: true,
             record_status: None,
             record_attempt: 1,
@@ -190,7 +190,7 @@ impl RequestLog {
                     .or_else(|| (self.attempts == 0).then_some(self.status).flatten())
                     .unwrap_or(502),
                 time,
-                refused: self.refused.then_some("quota_exhausted"),
+                refused: self.refused,
                 usage: self.usage.take(),
                 meter,
             };
@@ -208,7 +208,7 @@ impl RequestLog {
         if !self.record_pending {
             self.record_pending = true;
             self.record_status = None;
-            self.refused = false;
+            self.refused = None;
             self.usage = None;
             self.meter = Default::default();
             self.record_attempt = self.attempts.saturating_add(1);
@@ -570,12 +570,18 @@ impl Passthrough {
         let mut authentication: Option<(HeaderMap, Option<LoginRequest>)> = None;
         loop {
             wait.prepare_record(route, &request_model);
+            if route.account.is_cooldown_write_failed() {
+                wait.refused = Some("cooldown_persist_failed");
+                return self
+                    .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
+                    .await;
+            }
             if self
                 .records
                 .closed(&wait.account, self.usage_reader(route))
                 .await?
             {
-                wait.refused = true;
+                wait.refused = Some("quota_exhausted");
                 return self
                     .local_error(write, started, 402, "quota_exhausted", wait, None)
                     .await;
@@ -636,11 +642,23 @@ impl Passthrough {
                         .local_error(write, started, 503, "credential_unavailable", wait, None)
                         .await;
                 }
+                Err(GatewayError::StateUnavailable) if route.account.is_cooldown_write_failed() => {
+                    wait.refused = Some("cooldown_persist_failed");
+                    return self
+                        .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
+                        .await;
+                }
                 Err(error) => return Err(error),
             };
             if route.usable().await.is_err() {
                 return self
                     .local_error(write, started, 503, "credential_unavailable", wait, None)
+                    .await;
+            }
+            if route.account.is_cooldown_write_failed() {
+                wait.refused = Some("cooldown_persist_failed");
+                return self
+                    .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
                     .await;
             }
             if let Some(until) = cooldown {
@@ -710,18 +728,20 @@ impl Passthrough {
             });
             #[cfg(test)]
             let destination = wire_url.as_ref().unwrap_or(destination);
-            let grant = match route
-                .account
-                .request_admission()
-                .await
-                .map_err(|_| GatewayError::StateUnavailable)?
-            {
-                model::ModelRequestAdmission::Cooldown => continue,
-                model::ModelRequestAdmission::Wait(d) => {
+            let grant = match route.account.request_admission().await {
+                Ok(model::ModelRequestAdmission::Cooldown) => continue,
+                Ok(model::ModelRequestAdmission::Wait(d)) => {
                     self.pause(route, id, "slot", d, wait).await?;
                     continue;
                 }
-                model::ModelRequestAdmission::Ready(g) => g,
+                Ok(model::ModelRequestAdmission::Ready(g)) => g,
+                Err(_) if route.account.is_cooldown_write_failed() => {
+                    wait.refused = Some("cooldown_persist_failed");
+                    return self
+                        .local_error(write, started, 503, "cooldown_persist_failed", wait, None)
+                        .await;
+                }
+                Err(_) => return Err(GatewayError::StateUnavailable),
             };
             if route.usable().await.is_err() {
                 drop(grant);
@@ -804,7 +824,7 @@ impl Passthrough {
                         .closed(&wait.account, self.usage_reader(route))
                         .await?
                 {
-                    wait.refused = true;
+                    wait.refused = Some("quota_exhausted");
                     return self
                         .local_error(write, started, 402, "quota_exhausted", wait, None)
                         .await;

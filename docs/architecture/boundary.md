@@ -201,7 +201,34 @@ settlement and recovery. Memory stores Foundation receipt references with its
 derivation effects and provenance. Trace sinks, usage telemetry and Memory's
 commit records are not alternative canonical accounting stores.
 
-Before accepting an attempt, Foundation durably reserves its enforceable charge
+**Transport scope — two spend planes:**
+
+- **Pre-dispatch reservation and authenticated recovery plane:** Queued Foundation
+  runtime execution (`symbiotic-ai-runtime`) and direct credential-process dispatch
+  (`symbiotic-credential-process`) follow the pre-dispatch reservation and
+  authenticated same-attempt recovery rules below.
+- **Direct gateway accounting plane:** Direct gateway transports — legacy HTTP
+  passthrough (`#187` retry policy) and native CLI/MCP sessions
+  (`symbiotic-gateway` `cli`, PR `#232`) — operate outside the queued reservation
+  engine: they enforce `AccountAdmission` capacity/cooldowns, Core quota-window
+  gating (Codex via shared-account meter producers), and durable post-attempt
+  `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord`) accounting, with
+  no automatic same-attempt replay after uncertain outcomes.
+- **Pre-launch vs. dispatched receipt boundary (`cli`):** Pre-launch errors after
+  `request_id` allocation (other than `quota_exhausted`) return before
+  `drivers::run_driver` without writing an `outbox.sqlite` row; `quota_exhausted`
+  refusals and every invocation entering `drivers::run_driver` commit a durable
+  `RequestRecord` (preserving partial usage when captured). Crash-journal hardening
+  for `SIGKILL`/power-loss before driver launch is tracked in
+  [`#233`](https://github.com/symbiotic-build/symbiotic-foundation/issues/233).
+- **Manual reconciliation:** Reconcile uncertain gateway outcomes by inspecting
+  the instance's `outbox.sqlite` and matching Core `events.since` (`kind ==
+  "model.request"`) by `job_id` (`--run-id`, forwarded `x-symbiotic-run`, or
+  passthrough identity) or exact `request_id` (`cli-<uuid>` / `<identity>`). When
+  neither store holds a record, treat the outcome as uncertain before retrying.
+
+On the covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
+before accepting an attempt, Foundation durably reserves its enforceable charge
 bound. It records the attempt identity so replay or a lost reply cannot allocate
 a second dispatch or account for the same attempt twice. A known pre-transport
 zero-charge failure can release the reservation; success settles measured usage.
@@ -221,12 +248,12 @@ Dispatch requires an explicit runtime `state_dir`; `Runtime::in_memory()` and
 `state_dir: None` refuse with the typed `SpendLedgerUnavailable` error. Foundation
 does not invent a default persistence path.
 
-This rule applies to every Foundation execution path, including runtime calls
-outside the credential process. Automatic retry requires evidence that the failed
-attempt was pre-transport or otherwise known zero-charge. An attempt whose transport
-may have started is never blindly resent: an uncertain timeout or other unknown
-outcome enters Foundation's same-attempt recovery and reconciliation path. An error
-class or unused attempt allowance alone does not establish that retry is safe.
+On those covered `symbiotic-ai-runtime` and `symbiotic-credential-process` paths,
+automatic retry requires evidence that the failed attempt was pre-transport or
+otherwise known zero-charge. An attempt whose transport may have started is never
+blindly resent: an uncertain timeout or other unknown outcome enters Foundation's
+same-attempt recovery and reconciliation path. An error class or unused attempt
+allowance alone does not establish that retry is safe.
 The current retry-class inventory is in [AI runtime](ai-runtime.md#policy-knobs).
 The shared queued chat, embedding, rerank and classification paths retain unknown
 charge after uncertain raw-provider failures and stop retries regardless of error class
@@ -277,7 +304,13 @@ recovery deadline is defined by
 
 ## Supported modes and trusted channels
 
-Passthrough routes serve trusted same-UID hosts outside Memory's data authorization.
+Passthrough routes and native CLI sessions (`symbiotic-gateway` `cli`) serve
+trusted same-UID hosts or authenticated Spaceport worker streams outside
+Memory's data authorization. Under the two-plane spend contract above, both share
+`AccountAdmission` capacity/cooldown gates and `outbox.sqlite` ->
+`symbiotic-core-service` (`RequestRecord`) delivery without pre-dispatch spend
+reservations or same-attempt replay recovery; callers must not blindly resubmit
+interrupted or timed-out runs.
 
 Foundation supports embedded and service use, local and remote provider bindings,
 and keyless providers. Model execution does not require end-user login. Provider
@@ -333,4 +366,16 @@ at the new size.
 Existing runtime retention defaults are documented in [AI runtime](ai-runtime.md#persistence).
 They do not establish pending count/byte bounds, hard cache admission or incremental
 idle maintenance. Those remain implementation work under this contract; this
-contract introduces no arbitrary numeric defaults.
+contract introduces no arbitrary numeric defaults for the existing HTTP runtime.
+
+For the native CLI / MCP relay boundary, the following hard admission caps are
+**provisional unmeasured settings** (not proven capacity or operator-chosen
+constants; both total peak memory under concurrent load and the suitability of
+the 32-connection headroom remain unverified, and raising them requires
+measurement at the new size):
+
+| Constant | Value & unit | Scope & enforcement point | Rationale & hard behavior |
+|---|---|---|---|
+| `MAX_RELAY_CONNECTIONS` | `32` TCP connections (count) | Per active gateway `McpRelay` loopback listener (pre-body accept gate) | Tentative unverified headroom for short-lived HTTP/1.1 connection churn above the 16-request limit while failing excess connections fast (`crates/symbiotic-gateway/src/cli/mcp_relay.rs`). |
+| `MAX_PENDING_MCP_CALLS` | `16` admitted requests/notifications (count, `16 MiB` max encoded HTTP body each) | Per active `McpRelay` instance, acquired immediately after method/path/Bearer checks before body read | Caps aggregate incoming encoded HTTP body allowance to `16 * 16 MiB = 256 MiB` per active invocation (excluding per-handler decoded `serde_json::Value` and outgoing frame buffers; total peak memory remains unverified); excess calls fail fast with HTTP `429 mcp_too_many_pending_calls` (`crates/symbiotic-gateway/src/cli/mcp_relay.rs`). |
+| `MAX_CONCURRENT_MCP_TASKS` | `16` concurrent worker tool tasks (count) | Per active `HarnessClient` stream loop via `try_acquire_owned()` before spawning or retaining body | Pairs 1:1 with `MAX_PENDING_MCP_CALLS`; excess requests drop the body immediately (retaining only scalar `rpc_id`) and emit `429 worker_too_many_pending_mcp_calls` without blocking terminal frames (`crates/symbiotic-harness/src/lib.rs`). |

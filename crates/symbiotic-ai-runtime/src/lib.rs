@@ -1045,6 +1045,27 @@ impl AccountAdmission {
             .await
     }
 
+    /// Try to claim an account slot immediately without entering the FIFO wait queue.
+    pub fn try_acquire(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ModelError> {
+        self.runtime
+            .inner
+            .admission
+            .try_acquire(&self.queue_id, self.policy.max_in_flight)
+    }
+
+    /// Current unallocated account slot count.
+    pub fn available(&self) -> Result<usize, ModelError> {
+        self.runtime
+            .inner
+            .admission
+            .available(&self.queue_id, self.policy.max_in_flight)
+    }
+
+    /// Configured maximum concurrent slots for this account gate.
+    pub fn max_in_flight(&self) -> usize {
+        self.policy.max_in_flight.max(1)
+    }
+
     /// Check cooldown and pacing under the runtime's existing account rate gate.
     pub async fn request_admission(&self) -> Result<model::ModelRequestAdmission, ModelError> {
         self.runtime
@@ -1071,10 +1092,41 @@ impl AccountAdmission {
     pub async fn cooldown_until(
         &self,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, ModelError> {
+        if self.is_cooldown_write_failed() {
+            return Err(ModelError::Queue(
+                symbiotic_core::DiagnosticCode::QueueFailure,
+            ));
+        }
         self.runtime
             .inner
             .queue
             .cooldown_until(&self.queue_id)
+            .await
+            .map_err(|_| ModelError::Queue(symbiotic_core::DiagnosticCode::QueueFailure))
+    }
+
+    /// Returns whether durable cooldown persistence failed for this account gate.
+    pub fn is_cooldown_write_failed(&self) -> bool {
+        self.runtime
+            .inner
+            .rate_state
+            .is_cooldown_write_failed(&self.queue_id)
+    }
+
+    /// Returns the failed cooldown state (`Some(until)` / `Some(None)` on overflow) for this account gate.
+    pub fn failed_cooldown_until(&self) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+        self.runtime
+            .inner
+            .rate_state
+            .failed_cooldown_until(&self.queue_id)
+    }
+
+    /// Publish a non-storage cooldown persistence failure under the shared account send lock.
+    pub async fn note_cooldown_write_failed(&self) -> Result<(), ModelError> {
+        self.runtime
+            .inner
+            .rate_state
+            .note_cooldown_write_failed(&self.queue_id, None)
             .await
             .map_err(|_| ModelError::Queue(symbiotic_core::DiagnosticCode::QueueFailure))
     }

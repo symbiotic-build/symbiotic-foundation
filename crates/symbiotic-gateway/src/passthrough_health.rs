@@ -106,6 +106,8 @@ struct RouteHealth<'a> {
     login: String,
     expires_at: Option<u64>,
     cooldown_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission_error: Option<&'static str>,
     retried_events: HashMap<String, u64>,
     waiting: Vec<Waiting>,
     rate_limits: HashMap<String, String>,
@@ -143,13 +145,23 @@ impl Passthrough {
             if !safe_value(route.config.name.as_bytes(), &route.secrets().await, 128) {
                 return Err(GatewayError::CredentialUnavailable);
             }
-            let cooldown = route
-                .account
-                .cooldown_until()
-                .await
-                .map_err(|_| GatewayError::StateUnavailable)?
-                .filter(|at| *at > self.now())
-                .map(|at| at.timestamp());
+            let (cooldown, admission_error) =
+                if let Some(failed_until) = route.account.failed_cooldown_until() {
+                    (
+                        failed_until
+                            .filter(|at| *at > self.now())
+                            .map(|at| at.timestamp()),
+                        Some("cooldown_persist_failed"),
+                    )
+                } else {
+                    match route.account.cooldown_until().await {
+                        Ok(at) => (
+                            at.filter(|at| *at > self.now()).map(|at| at.timestamp()),
+                            None,
+                        ),
+                        Err(_) => (None, Some("state_unavailable")),
+                    }
+                };
             let secrets = route.secrets().await;
             let h = route
                 .health
@@ -178,6 +190,7 @@ impl Passthrough {
                 login,
                 expires_at,
                 cooldown_until: cooldown,
+                admission_error,
                 retried_events: h.retried_events.clone(),
                 waiting: h.waiting.values().cloned().collect(),
                 rate_limits: h

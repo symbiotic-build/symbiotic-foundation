@@ -1,0 +1,1707 @@
+//! Native CLI session server and reverse MCP bridge for `symbiotic-gateway`.
+//!
+//! Accepts duplex HTTP/2 (`h2c`) `/agent/streams/harness` requests from `symbiotic-harness`
+//! (direct or tunneled through Spaceport control), delegates account concurrency and durable
+//! cooldowns to `symbiotic-ai-runtime` (`AccountAdmission`), runs unmodified native CLIs
+//! (`agy acp`, `agy -p`, `claude -p`, `codex exec`), tunnels workspace tool calls via `McpRelay`,
+//! and records token/usage telemetry into `symbiotic-gateway`'s durable `outbox.sqlite` (`RequestRecord`).
+
+pub mod drivers;
+pub mod mcp_relay;
+
+use crate::{
+    Gateway, GatewayConfig, GatewayError,
+    records::{Meter, Records, RequestRecord, Usage},
+    secrets::SecretSource,
+};
+use bytes::Bytes;
+use drivers::{DriverContext, DriverKind, LatestUsage, MAX_ARGV_ELEMENT_BYTES};
+use futures_util::stream::poll_fn;
+use http_body_util::StreamBody;
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Frame, Incoming},
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use mcp_relay::{McpEndpoint, McpRelay, McpRelayHandle};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    future::Future,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use symbiotic_ai_runtime::{AccountAdmission, BindingIdentity, ModelQueueConfig, Runtime};
+use symbiotic_core::QueueItemId;
+use symbiotic_harness::{
+    ndjson::NdjsonReader,
+    protocol::{
+        self, ClientFrame, InvokeRequest, MAX_NDJSON_FRAME_BYTES, Mode, ServerFrame, valid_family,
+        valid_identity,
+    },
+};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    task::JoinSet,
+};
+use zeroize::Zeroizing;
+
+const STREAM_CHANNEL_CAPACITY: usize = 64;
+const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+type NdjsonBoxStream =
+    futures_util::stream::BoxStream<'static, std::result::Result<Frame<Bytes>, std::io::Error>>;
+type NdjsonBody = StreamBody<NdjsonBoxStream>;
+
+/// Configuration for native CLI / MCP-bridged sessions hosted by `symbiotic-gateway`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliConfig {
+    /// Unix socket path served over HTTP/2 (`h2c`) at `/agent/streams/harness`.
+    pub socket_path: PathBuf,
+    /// When `true`, bind `0660` inside a `0750`/`02750` group directory (`server::bind_forwarder_path`);
+    /// otherwise bind `0600` inside an owner-only `0700` directory (`server::bind_path`).
+    #[serde(default)]
+    pub group_readable: bool,
+    /// Maximum concurrent Unix socket connections accepted by the CLI server.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Root directory for ephemeral `0700` per-run CLI working directories and temp files.
+    pub runtime_root: PathBuf,
+    /// Optional outbound HTTP(S) proxy inherited by CLI accounts unless overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy: Option<String>,
+    /// Configured native CLI account pool entries.
+    #[serde(default)]
+    pub accounts: Vec<CliAccountConfig>,
+}
+
+/// Configured native CLI account route.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliAccountConfig {
+    /// Tenant scope shared with `Records` and `symbiotic-ai-runtime` admission (`default`).
+    #[serde(default = "default_tenant")]
+    pub tenant: String,
+    pub id: String,
+    pub family: String,
+    pub driver: DriverKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_max_in_flight")]
+    pub max_in_flight: usize,
+    #[serde(default = "default_cooldown_secs")]
+    pub cooldown_secs: u64,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+impl CliAccountConfig {
+    /// Canonical `tenant/account` scope matching `passthrough` routes in `Records` and Core.
+    pub fn record_account(&self) -> String {
+        format!("{}/{}", self.tenant, self.id)
+    }
+
+    /// Runtime admission identity (`cli:<family>`) for this configured account.
+    pub(crate) fn identity(&self) -> BindingIdentity {
+        BindingIdentity::new(
+            &self.tenant,
+            format!("cli:{}", self.family),
+            "cli-v1",
+            &self.id,
+        )
+    }
+}
+
+fn default_max_connections() -> usize {
+    64
+}
+
+fn default_tenant() -> String {
+    "default".into()
+}
+
+fn default_max_in_flight() -> usize {
+    1
+}
+
+fn default_cooldown_secs() -> u64 {
+    60
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+pub(crate) fn validate(
+    config: &GatewayConfig,
+    cli: &CliConfig,
+    passthrough_policies: &crate::passthrough::ScopePolicyMap,
+) -> Result<(), GatewayError> {
+    if !cli.socket_path.is_absolute()
+        || !cli.runtime_root.is_absolute()
+        || cli.max_connections == 0
+        || cli.max_connections > Semaphore::MAX_PERMITS
+        || cli.socket_path == config.core_socket_path
+        || cli.socket_path == config.passthrough.socket_path
+        || config
+            .passthrough
+            .forwarder
+            .as_ref()
+            .is_some_and(|f| f.socket_path == cli.socket_path)
+        || cli.accounts.is_empty()
+    {
+        return Err(GatewayError::InvalidRequest);
+    }
+
+    let mut seen_ids = HashSet::new();
+    for acc in &cli.accounts {
+        if !valid_identity(&acc.tenant)
+            || !valid_identity(&acc.id)
+            || !seen_ids.insert(acc.id.as_str())
+            || !valid_family(&acc.family)
+            || acc.max_in_flight == 0
+            || acc.max_in_flight > Semaphore::MAX_PERMITS
+            || chrono::Duration::from_std(Duration::from_secs(acc.cooldown_secs)).is_err()
+        {
+            return Err(GatewayError::InvalidRequest);
+        }
+        if acc.api_key_file.is_some()
+            && matches!(acc.driver, DriverKind::AgyAcp | DriverKind::AgyPrint)
+        {
+            return Err(GatewayError::InvalidRequest);
+        }
+        if let Some(ref key_file) = acc.api_key_file
+            && !key_file.is_absolute()
+        {
+            return Err(GatewayError::InvalidRequest);
+        }
+        // Co-hosting a native CLI account with a passthrough route sharing the same
+        // unshared `(tenant, account)` is supported only when both use matching unpaced policies.
+        let cli_identity = acc.identity();
+        let scope = symbiotic_ai_runtime::account_scope(&cli_identity, None)
+            .map_err(|_| GatewayError::InvalidRequest)?;
+        if let Some(&(max_in_flight, rpm, burst)) = passthrough_policies.get(&scope)
+            && (rpm.is_some() || burst != 0 || max_in_flight != acc.max_in_flight)
+        {
+            return Err(GatewayError::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+struct CooldownGuard {
+    local_until: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+}
+
+impl CooldownGuard {
+    fn new() -> Self {
+        Self {
+            local_until: Mutex::new(None),
+        }
+    }
+
+    fn note_local_until(&self, target: chrono::DateTime<chrono::Utc>) {
+        let mut guard = self.local_until.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(match *guard {
+            Some(existing) if existing > target => existing,
+            _ => target,
+        });
+    }
+
+    fn is_active(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.local_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| until > now)
+    }
+}
+
+struct AccountSlot {
+    config: CliAccountConfig,
+    admission: AccountAdmission,
+    cooldown_guard: Arc<CooldownGuard>,
+}
+
+/// Runtime-backed CLI account pool delegating concurrency slots and durable cooldowns to
+/// `symbiotic-ai-runtime`'s shared `AccountAdmission` and respecting `Records` quota gates.
+#[derive(Clone)]
+pub(crate) struct CliPool {
+    slots: Arc<Vec<AccountSlot>>,
+    cursor: Arc<AtomicUsize>,
+}
+
+/// Active lease holding a runtime semaphore permit for a selected CLI account.
+pub(crate) struct CliLease {
+    pub account: CliAccountConfig,
+    admission: AccountAdmission,
+    cooldown_guard: Arc<CooldownGuard>,
+    permit: Option<OwnedSemaphorePermit>,
+    pub claude_json_schema: Option<String>,
+}
+
+impl CliLease {
+    /// Hold the account slot across durable cooldown persistence on failure and surface
+    /// storage errors so Gateway refuses further admission for the affected account until recovery.
+    pub async fn finish(
+        mut self,
+        success: bool,
+        cooldown_override: Option<Duration>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        let mut persist_result = Ok(());
+        if !success {
+            let dur = cooldown_override
+                .unwrap_or_else(|| Duration::from_secs(self.account.cooldown_secs));
+            if !dur.is_zero() {
+                match chrono::Duration::from_std(dur)
+                    .ok()
+                    .and_then(|delta| now.checked_add_signed(delta))
+                {
+                    None => {
+                        let _ = self.admission.note_cooldown_write_failed().await;
+                        tracing::error!(
+                            account = %self.account.id,
+                            cooldown_secs = dur.as_secs(),
+                            "cli account cooldown duration overflow; halting admission for account"
+                        );
+                        persist_result = Err("cooldown_duration_overflow".to_string());
+                    }
+                    Some(target) => {
+                        self.cooldown_guard.note_local_until(target);
+                        if let Err(err) = self.admission.note_cooldown(target).await {
+                            tracing::error!(
+                                account = %self.account.id,
+                                error = %err,
+                                "failed to persist cli account cooldown; halting admission for account"
+                            );
+                            persist_result = Err(err.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        self.permit.take();
+        persist_result
+    }
+}
+
+/// Exhausted account attribution carried out of `CliPool::acquire` on pool-level quota refusals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotaRefusalScope {
+    /// Configured Core budget account scope (`<tenant>/<id>`).
+    pub account: String,
+    /// Configured default model of the attributed exhausted account.
+    pub default_model: Option<String>,
+}
+
+fn note_exhausted_scope(
+    dst: &mut Option<QuotaRefusalScope>,
+    scope: String,
+    default_model: &Option<String>,
+) {
+    if dst.is_none() {
+        *dst = Some(QuotaRefusalScope {
+            account: scope,
+            default_model: default_model.clone(),
+        });
+    }
+}
+
+impl CliPool {
+    /// Register every CLI account with the gateway's shared `Runtime`.
+    pub fn open(accounts: &[CliAccountConfig], runtime: &Runtime) -> Result<Self, GatewayError> {
+        let mut slots = Vec::with_capacity(accounts.len());
+        for acc in accounts {
+            let identity = acc.identity();
+            let policy = ModelQueueConfig {
+                max_in_flight: acc.max_in_flight,
+                ..Default::default()
+            };
+            let admission = runtime
+                .account_admission(&identity, None, policy)
+                .map_err(|_| GatewayError::InvalidRequest)?;
+            slots.push(AccountSlot {
+                config: acc.clone(),
+                admission,
+                cooldown_guard: Arc::new(CooldownGuard::new()),
+            });
+        }
+        Ok(Self {
+            slots: Arc::new(slots),
+            cursor: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// Select an eligible account slot, checking mode, schema, argv bounds, quota gate, and cooldown.
+    pub async fn acquire(
+        &self,
+        req: &InvokeRequest,
+        records: &Records,
+    ) -> Result<CliLease, (&'static str, String, Option<QuotaRefusalScope>)> {
+        let len = self.slots.len();
+        if len == 0 {
+            return Err((
+                "family_not_configured",
+                format!("no accounts configured for family {}", req.family),
+                None,
+            ));
+        }
+
+        let start = self.cursor.load(Ordering::Relaxed) % len;
+        let now = (records.clock)();
+        let mut saw_family = false;
+        let mut saw_mode_compat = false;
+        let mut saw_schema_compat = false;
+        let mut saw_argv_ok = false;
+        let mut saw_quota_open = false;
+        let mut saw_non_quota_rejection = false;
+        let mut saw_cooldown_persist_failed = false;
+        let mut exhausted_account: Option<QuotaRefusalScope> = None;
+        let mut candidates: Vec<(u8, usize, usize, bool)> = Vec::new();
+        let mut claude_schema_cache: Option<Option<String>> = None;
+
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let slot = &self.slots[idx];
+            let acc = &slot.config;
+            if !acc.enabled || acc.family != req.family {
+                continue;
+            }
+            saw_family = true;
+            if req.mode == Mode::McpBridge && !driver_supports_mcp(acc.driver) {
+                continue;
+            }
+            saw_mode_compat = true;
+            if req.json_schema.is_some() && !driver_supports_json_schema(acc.driver) {
+                continue;
+            }
+            saw_schema_compat = true;
+            if !argv_within_bounds(acc.driver, req, &mut claude_schema_cache) {
+                continue;
+            }
+            saw_argv_ok = true;
+
+            if slot.admission.is_cooldown_write_failed() {
+                saw_cooldown_persist_failed = true;
+                continue;
+            }
+
+            let mut refreshed_in_rank = false;
+            if requires_quota_gate(acc) {
+                let scope = acc.record_account();
+                if records.is_closed(&scope).unwrap_or(true) {
+                    refreshed_in_rank = true;
+                    if records.closed_native(&scope).await.unwrap_or(true) {
+                        note_exhausted_scope(&mut exhausted_account, scope, &acc.default_model);
+                        continue;
+                    }
+                }
+            }
+            saw_quota_open = true;
+
+            if slot.cooldown_guard.is_active(now) {
+                saw_non_quota_rejection = true;
+                continue;
+            }
+            let on_cooldown = match slot.admission.cooldown_until().await {
+                Ok(Some(until)) => until > now,
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if on_cooldown {
+                saw_non_quota_rejection = true;
+                continue;
+            }
+            let available = slot.admission.available().unwrap_or(0);
+            if available == 0 {
+                saw_non_quota_rejection = true;
+                continue;
+            }
+            let max = slot.admission.max_in_flight();
+            let in_flight = max.saturating_sub(available);
+            let tier = match (req.mode, acc.driver) {
+                (Mode::Stateless, DriverKind::AgyAcp) => 1,
+                _ => 0,
+            };
+            candidates.push((tier, in_flight, idx, refreshed_in_rank));
+        }
+
+        candidates.sort_by_key(|c| (c.0, c.1));
+
+        for (_, _, idx, refreshed_in_rank) in candidates {
+            let slot = &self.slots[idx];
+            let Ok(Some(permit)) = slot.admission.try_acquire() else {
+                saw_non_quota_rejection = true;
+                continue;
+            };
+            if requires_quota_gate(&slot.config) && !refreshed_in_rank {
+                let scope = slot.config.record_account();
+                if records.closed_native(&scope).await.unwrap_or(true) {
+                    note_exhausted_scope(&mut exhausted_account, scope, &slot.config.default_model);
+                    drop(permit);
+                    continue;
+                }
+            }
+            if let Ok(_gate) = slot.admission.send_gate().await {
+                if slot.admission.is_cooldown_write_failed() {
+                    saw_cooldown_persist_failed = true;
+                    drop(_gate);
+                    drop(permit);
+                    continue;
+                }
+                let check_now = (records.clock)();
+                let on_cooldown = slot.cooldown_guard.is_active(check_now)
+                    || match slot.admission.cooldown_until().await {
+                        Ok(Some(until)) => until > check_now,
+                        Ok(None) => false,
+                        Err(_) => true,
+                    };
+                if on_cooldown {
+                    saw_non_quota_rejection = true;
+                    drop(_gate);
+                    drop(permit);
+                    continue;
+                }
+                if requires_quota_gate(&slot.config) {
+                    let scope = slot.config.record_account();
+                    if records.is_closed(&scope).unwrap_or(true) {
+                        note_exhausted_scope(
+                            &mut exhausted_account,
+                            scope,
+                            &slot.config.default_model,
+                        );
+                        drop(_gate);
+                        drop(permit);
+                        continue;
+                    }
+                }
+            } else {
+                saw_non_quota_rejection = true;
+                drop(permit);
+                continue;
+            }
+            self.cursor.store((idx + 1) % len, Ordering::Relaxed);
+            let claude_json_schema = if slot.config.driver == DriverKind::Claude {
+                claude_schema_cache.flatten()
+            } else {
+                None
+            };
+            return Ok(CliLease {
+                account: slot.config.clone(),
+                admission: slot.admission.clone(),
+                cooldown_guard: slot.cooldown_guard.clone(),
+                permit: Some(permit),
+                claude_json_schema,
+            });
+        }
+
+        if !saw_family {
+            return Err((
+                "family_not_configured",
+                format!("no enabled account for family {}", req.family),
+                None,
+            ));
+        }
+        if !saw_mode_compat {
+            return Err((
+                "unsupported_mode",
+                format!(
+                    "no enabled account for family {} supports requested mode",
+                    req.family
+                ),
+                None,
+            ));
+        }
+        if !saw_schema_compat {
+            return Err((
+                "unsupported_json_schema",
+                format!(
+                    "no enabled account for family {} enforces json_schema",
+                    req.family
+                ),
+                None,
+            ));
+        }
+        if !saw_argv_ok {
+            return Err((
+                "invalid_input",
+                format!(
+                    "request exceeds command-line argument limit for family {}",
+                    req.family
+                ),
+                None,
+            ));
+        }
+        if saw_cooldown_persist_failed && !saw_non_quota_rejection && exhausted_account.is_none() {
+            return Err((
+                "cooldown_persist_failed",
+                format!(
+                    "dispatch refused: durable cooldown persistence previously failed for eligible accounts in family {}; admission halted for affected accounts until gateway storage recovery",
+                    req.family
+                ),
+                None,
+            ));
+        }
+        if !saw_non_quota_rejection && (!saw_quota_open || exhausted_account.is_some()) {
+            return Err((
+                "quota_exhausted",
+                format!("quota exhausted for family {}", req.family),
+                exhausted_account,
+            ));
+        }
+        Err((
+            "account_unavailable",
+            format!("all accounts busy or on cooldown for family {}", req.family),
+            None,
+        ))
+    }
+}
+
+fn driver_supports_mcp(driver: DriverKind) -> bool {
+    matches!(
+        driver,
+        DriverKind::AgyAcp | DriverKind::Claude | DriverKind::Codex
+    )
+}
+
+fn driver_supports_json_schema(driver: DriverKind) -> bool {
+    matches!(
+        driver,
+        DriverKind::AgyPrint | DriverKind::Claude | DriverKind::Codex
+    )
+}
+
+fn argv_within_bounds(
+    driver: DriverKind,
+    req: &InvokeRequest,
+    claude_schema_cache: &mut Option<Option<String>>,
+) -> bool {
+    match driver {
+        DriverKind::AgyPrint => drivers::agy_print::prompt_bytes_for(req) <= MAX_ARGV_ELEMENT_BYTES,
+        DriverKind::Claude => match &req.json_schema {
+            None => true,
+            Some(schema) => claude_schema_cache
+                .get_or_insert_with(|| {
+                    drivers::encode_bounded_json_string(schema, MAX_ARGV_ELEMENT_BYTES)
+                })
+                .is_some(),
+        },
+        DriverKind::AgyAcp | DriverKind::Codex => true,
+    }
+}
+
+pub(crate) fn requires_quota_gate(acc: &CliAccountConfig) -> bool {
+    acc.family == "codex" || acc.driver == DriverKind::Codex
+}
+
+pub(crate) struct CliState {
+    config: CliConfig,
+    pool: CliPool,
+    api_keys: Arc<HashMap<String, Zeroizing<String>>>,
+    records: Arc<Records>,
+    io_timeout: Duration,
+    shutdown_tx: watch::Sender<bool>,
+    invocations: Mutex<Option<JoinSet<bool>>>,
+    persist_failed: AtomicBool,
+}
+
+impl CliState {
+    pub(crate) fn open(
+        gateway_cfg: &GatewayConfig,
+        cli: &CliConfig,
+        runtime: &Runtime,
+        records: Arc<Records>,
+    ) -> Result<Arc<Self>, GatewayError> {
+        symbiotic_ai_runtime::model::private_fs::ensure_private_dir(&cli.runtime_root)
+            .map_err(|_| GatewayError::StateUnavailable)?;
+
+        let mut api_keys = HashMap::new();
+        for acc in &cli.accounts {
+            if let Some(ref path) = acc.api_key_file {
+                let raw = SecretSource::OwnerOnlyFile { path: path.clone() }
+                    .load(gateway_cfg.max_secret_bytes)?;
+                let text = String::from_utf8(raw.to_vec())
+                    .map_err(|_| GatewayError::CredentialUnavailable)?;
+                api_keys.insert(acc.id.clone(), Zeroizing::new(text.trim().to_string()));
+            }
+        }
+
+        let pool = CliPool::open(&cli.accounts, runtime)?;
+        let (shutdown_tx, _) = watch::channel(false);
+
+        Ok(Arc::new(Self {
+            config: cli.clone(),
+            pool,
+            api_keys: Arc::new(api_keys),
+            records,
+            io_timeout: Duration::from_secs(gateway_cfg.io_timeout_seconds),
+            shutdown_tx,
+            invocations: Mutex::new(Some(JoinSet::new())),
+            persist_failed: AtomicBool::new(false),
+        }))
+    }
+
+    fn note_invocation_result(&self, res: Result<bool, tokio::task::JoinError>) {
+        match res {
+            Ok(true) => self.persist_failed.store(true, Ordering::Release),
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "cli invocation task panicked");
+                self.persist_failed.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+}
+
+/// Bind the configured CLI harness socket using `symbiotic-gateway`'s bind-lock rules.
+pub fn bind(process: &Gateway) -> Result<Option<UnixListener>, GatewayError> {
+    let Some(ref cli) = process.config().cli else {
+        return Ok(None);
+    };
+    let listener = if cli.group_readable {
+        crate::server::bind_forwarder_path(&cli.socket_path)?
+    } else {
+        crate::server::bind_path(&cli.socket_path)?
+    };
+    Ok(Some(listener))
+}
+
+/// Serve `/agent/streams/harness` until SIGTERM/SIGINT and flush `outbox.sqlite` on exit.
+pub async fn serve(process: Gateway, listener: UnixListener) -> Result<(), GatewayError> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).map_err(|_| GatewayError::StateUnavailable)?;
+    let mut interrupt =
+        signal(SignalKind::interrupt()).map_err(|_| GatewayError::StateUnavailable)?;
+    let drain_outbox = process.config().passthrough.routes.is_empty();
+    serve_until(
+        process,
+        listener,
+        async move {
+            let received = tokio::select! {
+                received = term.recv() => received,
+                received = interrupt.recv() => received,
+            };
+            received.ok_or(GatewayError::StateUnavailable)
+        },
+        drain_outbox,
+    )
+    .await
+}
+
+pub(crate) async fn serve_until(
+    process: Gateway,
+    listener: UnixListener,
+    shutdown: impl Future<Output = Result<(), GatewayError>>,
+    drain_outbox: bool,
+) -> Result<(), GatewayError> {
+    serve_until_with_flush_hook(process, listener, shutdown, drain_outbox, None).await
+}
+
+pub(crate) async fn serve_until_with_flush_hook(
+    process: Gateway,
+    listener: UnixListener,
+    shutdown: impl Future<Output = Result<(), GatewayError>>,
+    drain_outbox: bool,
+    mut before_flush: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<(), GatewayError> {
+    let Some(state) = process.cli_state() else {
+        return Err(GatewayError::InvalidRequest);
+    };
+    let mut drainer = JoinSet::new();
+    if drain_outbox {
+        let records = state.records.clone();
+        drainer.spawn(async move { records.run().await });
+    }
+    let conn_limit = Arc::new(Semaphore::new(state.config.max_connections));
+    let mut connections = JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            shutdown_result = &mut shutdown => {
+                let mut active_invocations = {
+                    let mut guard = state
+                        .invocations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    state.shutdown_tx.send_replace(true);
+                    guard.take().unwrap_or_default()
+                };
+                let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_GRACE, async {
+                    while let Some(res) = active_invocations.join_next().await {
+                        state.note_invocation_result(res);
+                    }
+                })
+                .await;
+                let timed_out = drain_result.is_err();
+                if timed_out {
+                    tracing::error!(
+                        remaining_tasks = active_invocations.len(),
+                        "cli invocation drain exceeded grace timeout"
+                    );
+                    active_invocations.abort_all();
+                    while active_invocations.join_next().await.is_some() {}
+                }
+                let grace_flush = tokio::time::timeout(Duration::from_secs(1), async {
+                    while let Some(res) = connections.join_next().await {
+                        if let Err(join_err) = res {
+                            tracing::warn!(error = %join_err, "cli connection task panicked");
+                        }
+                    }
+                })
+                .await;
+                if grace_flush.is_err() {
+                    connections.abort_all();
+                    while connections.join_next().await.is_some() {}
+                }
+                if let Some(tx) = before_flush.take() {
+                    let _ = tx.send(());
+                }
+                state.records.outbox.flush().await?;
+                if timed_out || state.persist_failed.load(Ordering::Acquire) {
+                    return Err(GatewayError::StateUnavailable);
+                }
+                return shutdown_result;
+            }
+            Some(result) = drainer.join_next(), if !drainer.is_empty() => {
+                result.map_err(|_| GatewayError::StateUnavailable)??;
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(join_err) = result {
+                    tracing::warn!(error = %join_err, "cli connection task panicked");
+                }
+            }
+            accepted = async {
+                let permit = conn_limit
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| GatewayError::StateUnavailable)?;
+                let (stream, _) = listener
+                    .accept()
+                    .await
+                    .map_err(|_| GatewayError::Transport)?;
+                Ok::<_, GatewayError>((stream, permit))
+            } => {
+                let (stream, permit) = accepted?;
+                let conn_state = state.clone();
+                let conn_shutdown = state.shutdown_tx.subscribe();
+                connections.spawn(serve_connection(stream, conn_state, permit, conn_shutdown));
+            }
+        }
+    }
+}
+
+struct ActiveStreamGuard(watch::Sender<usize>);
+
+impl ActiveStreamGuard {
+    fn acquire(tx: watch::Sender<usize>) -> Self {
+        tx.send_modify(|count| *count += 1);
+        Self(tx)
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+async fn serve_connection(
+    stream: UnixStream,
+    state: Arc<CliState>,
+    _permit: OwnedSemaphorePermit,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let io_timeout = state.io_timeout;
+    let (active_tx, mut active_rx) = watch::channel(0usize);
+    let (drain_close_tx, mut drain_close_rx) = watch::channel(false);
+    let svc_drain_close = drain_close_tx.clone();
+    let io = TokioIo::new(stream);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        handle_request(
+            req,
+            state.clone(),
+            active_tx.clone(),
+            svc_drain_close.clone(),
+        )
+    });
+    let h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    let conn = h2.serve_connection(io, svc);
+    tokio::pin!(conn);
+    let mut draining_after_timeout = false;
+    loop {
+        if !draining_after_timeout && *drain_close_rx.borrow_and_update() {
+            draining_after_timeout = true;
+            conn.as_mut().graceful_shutdown();
+        }
+        let active = *active_rx.borrow_and_update();
+        if draining_after_timeout && active == 0 {
+            let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
+            break;
+        }
+        let is_idle = active == 0;
+        tokio::select! {
+            biased;
+            _ = &mut conn => break,
+            _ = drivers::wait_cancelled(&mut shutdown_rx) => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut conn).await;
+                break;
+            }
+            changed = drain_close_rx.changed(), if !draining_after_timeout => {
+                if changed.is_ok() && *drain_close_rx.borrow_and_update() {
+                    draining_after_timeout = true;
+                    conn.as_mut().graceful_shutdown();
+                }
+            }
+            _ = tokio::time::sleep(io_timeout), if is_idle && !draining_after_timeout => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_millis(250), &mut conn).await;
+                break;
+            }
+            changed = active_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    state: Arc<CliState>,
+    active_tx: watch::Sender<usize>,
+    drain_close_tx: watch::Sender<bool>,
+) -> std::result::Result<Response<NdjsonBody>, std::convert::Infallible> {
+    if state.is_stopping() {
+        return Ok(simple_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_stopping",
+        ));
+    }
+    if req.uri().path() != protocol::ROUTE {
+        return Ok(simple_json_error(StatusCode::NOT_FOUND, "route_not_found"));
+    }
+    if req.method() != Method::POST {
+        return Ok(simple_json_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "harness_method_unsupported",
+        ));
+    }
+
+    let machine = match req.headers().get(protocol::MACHINE) {
+        Some(v) => {
+            let Ok(text) = v.to_str() else {
+                return Ok(simple_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "machine_identity_invalid",
+                ));
+            };
+            if !valid_identity(text) {
+                return Ok(simple_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "machine_identity_invalid",
+                ));
+            }
+            text.to_string()
+        }
+        None => "local-worker".to_string(),
+    };
+
+    let run_header = match req.headers().get(protocol::RUN) {
+        Some(v) => {
+            let Ok(text) = v.to_str() else {
+                return Ok(simple_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "run_identity_invalid",
+                ));
+            };
+            if !valid_identity(text) {
+                return Ok(simple_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "run_identity_invalid",
+                ));
+            }
+            Some(text.to_string())
+        }
+        None => None,
+    };
+
+    let (tx, rx) = frame_channel(STREAM_CHANNEL_CAPACITY);
+    let incoming = req.into_body();
+    let shutdown_rx = state.shutdown_tx.subscribe();
+    {
+        let mut guard = state.invocations.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(set) = guard.as_mut() else {
+            return Ok(simple_json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway_stopping",
+            ));
+        };
+        while let Some(res) = set.try_join_next() {
+            state.note_invocation_result(res);
+        }
+        let inv_state = state.clone();
+        let stream_guard = Arc::new(Mutex::new(Some(ActiveStreamGuard::acquire(active_tx))));
+        let task_stream_guard = Arc::clone(&stream_guard);
+        set.spawn(async move {
+            match run_invocation_stream(
+                incoming,
+                inv_state,
+                machine,
+                run_header,
+                tx.clone(),
+                shutdown_rx,
+            )
+            .await
+            {
+                Ok(()) => {
+                    drop(tx);
+                    drop(task_stream_guard);
+                    false
+                }
+                Err((code, message)) => {
+                    let persist_failed = matches!(
+                        code.as_str(),
+                        "receipt_persist_failed" | "cooldown_persist_failed"
+                    );
+                    let timed_out_io = code == "io_timeout";
+                    let _ = tx.send(ServerFrame::Error { code, message }).await;
+                    drop(tx);
+                    if timed_out_io {
+                        let _ = task_stream_guard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        let _ = drain_close_tx.send_replace(true);
+                    }
+                    drop(task_stream_guard);
+                    persist_failed
+                }
+            }
+        });
+        let body_stream: NdjsonBoxStream = Box::pin(GuardedBodyStream {
+            inner: Box::pin(encode_server_frames(rx)),
+            guard: stream_guard,
+        });
+        let mut response = Response::new(StreamBody::new(body_stream));
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/x-ndjson"),
+        );
+        Ok(response)
+    }
+}
+
+struct GuardedBodyStream {
+    inner: NdjsonBoxStream,
+    guard: Arc<Mutex<Option<ActiveStreamGuard>>>,
+}
+
+impl futures_util::Stream for GuardedBodyStream {
+    type Item = std::result::Result<Frame<Bytes>, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        if matches!(poll, std::task::Poll::Ready(None)) {
+            let _ = self.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        poll
+    }
+}
+
+impl Drop for GuardedBodyStream {
+    fn drop(&mut self) {
+        let _ = self.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+fn simple_json_error(status: StatusCode, reason: &str) -> Response<NdjsonBody> {
+    let payload = serde_json::json!({ "error": { "code": reason } }).to_string();
+    let s: NdjsonBoxStream = Box::pin(futures_util::stream::once(async move {
+        Ok(Frame::data(Bytes::from(payload)))
+    }));
+    let mut response = Response::new(StreamBody::new(s));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    if let Ok(hdr) = hyper::header::HeaderValue::from_str(reason) {
+        response.headers_mut().insert(protocol::ERROR, hdr);
+    }
+    response
+}
+
+pub(crate) enum OutboundFrame {
+    Frame(ServerFrame),
+    Encoded(Bytes),
+}
+
+#[derive(Clone)]
+pub(crate) struct FrameSender(mpsc::Sender<OutboundFrame>);
+
+impl FrameSender {
+    pub(crate) async fn send(&self, frame: ServerFrame) -> Result<(), ()> {
+        self.0
+            .send(OutboundFrame::Frame(frame))
+            .await
+            .map_err(|_| ())
+    }
+
+    pub(crate) async fn send_encoded(&self, bytes: Bytes) -> Result<(), ()> {
+        self.0
+            .send(OutboundFrame::Encoded(bytes))
+            .await
+            .map_err(|_| ())
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.0.closed().await
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+pub(crate) fn frame_channel(cap: usize) -> (FrameSender, mpsc::Receiver<OutboundFrame>) {
+    let (tx, rx) = mpsc::channel(cap);
+    (FrameSender(tx), rx)
+}
+
+fn encode_server_frames(
+    mut rx: mpsc::Receiver<OutboundFrame>,
+) -> impl futures_util::Stream<Item = std::result::Result<Frame<Bytes>, std::io::Error>> + Send + 'static
+{
+    poll_fn(move |cx| match rx.poll_recv(cx) {
+        std::task::Poll::Ready(Some(OutboundFrame::Encoded(bytes))) => {
+            std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
+        }
+        std::task::Poll::Ready(Some(OutboundFrame::Frame(frame))) => {
+            let bytes = symbiotic_harness::encode_ndjson_line(&frame).unwrap_or_else(|e| {
+                symbiotic_harness::encode_ndjson_line(&ServerFrame::Error {
+                    code: "encode_failed".into(),
+                    message: e.to_string(),
+                })
+                .unwrap_or_else(|_| {
+                    Bytes::from_static(
+                        b"{\"type\":\"error\",\"code\":\"encode_failed\",\"message\":\"frame_exceeds_limit\"}\n",
+                    )
+                })
+            });
+            std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
+        }
+        std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+        std::task::Poll::Pending => std::task::Poll::Pending,
+    })
+}
+
+async fn persist_quota_refusal(
+    state: &CliState,
+    record: RequestRecord,
+    refusal_msg: String,
+) -> (String, String) {
+    let request_id = record.request_id.clone();
+    let persisted = match serde_json::to_string(&record) {
+        Ok(body) => state
+            .records
+            .outbox
+            .insert_durable(request_id.clone(), body)
+            .await
+            .is_ok(),
+        Err(_) => false,
+    };
+    if persisted {
+        ("quota_exhausted".to_string(), refusal_msg)
+    } else {
+        (
+            "receipt_persist_failed".to_string(),
+            format!(
+                "dispatch refused ({refusal_msg}), but durable outbox persistence of refusal request_id={request_id} failed"
+            ),
+        )
+    }
+}
+
+async fn run_invocation_stream(
+    incoming: Incoming,
+    state: Arc<CliState>,
+    machine: String,
+    run_header: Option<String>,
+    tx: FrameSender,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), (String, String)> {
+    if *shutdown_rx.borrow() || state.is_stopping() {
+        return Err((
+            "gateway_stopping".to_string(),
+            "gateway is shutting down".to_string(),
+        ));
+    }
+    let mut reader = NdjsonReader::new(incoming, MAX_NDJSON_FRAME_BYTES);
+    let first_line = tokio::select! {
+        biased;
+        _ = drivers::wait_cancelled(&mut shutdown_rx) => {
+            return Err((
+                "gateway_stopping".to_string(),
+                "gateway is shutting down".to_string(),
+            ));
+        }
+        line_res = tokio::time::timeout(state.io_timeout, reader.next_line()) => {
+            match line_res {
+                Ok(inner) => inner
+                    .map_err(|e| ("protocol_error".to_string(), e.to_string()))?
+                    .ok_or_else(|| {
+                        (
+                            "protocol_error".to_string(),
+                            "empty_invocation_stream".to_string(),
+                        )
+                    })?,
+                Err(_) => {
+                    return Err((
+                        "io_timeout".to_string(),
+                        "timed out waiting for initial invoke frame".to_string(),
+                    ));
+                }
+            }
+        }
+    };
+    if *shutdown_rx.borrow() || state.is_stopping() {
+        return Err((
+            "gateway_stopping".to_string(),
+            "gateway is shutting down".to_string(),
+        ));
+    }
+    let first: ClientFrame = serde_json::from_str(&first_line)
+        .map_err(|e| ("protocol_error".to_string(), e.to_string()))?;
+    let ClientFrame::Invoke(invoke) = first else {
+        return Err((
+            "protocol_error".to_string(),
+            "first_frame_must_be_invoke".to_string(),
+        ));
+    };
+    invoke
+        .validate()
+        .map_err(|e| ("invalid_input".to_string(), e.to_string()))?;
+
+    let request_id = format!("cli-{}", QueueItemId::new().0);
+    let run_id = run_header.clone().unwrap_or_else(|| request_id.clone());
+    let job_id = run_header.clone().unwrap_or_else(|| machine.clone());
+
+    let lease = match state.pool.acquire(&invoke, &state.records).await {
+        Ok(lease) => lease,
+        Err((code, msg, scope)) => {
+            if code == "quota_exhausted" {
+                let (account, default_model) = match scope {
+                    Some(s) => (s.account, s.default_model),
+                    None => (format!("default/{}", invoke.family), None),
+                };
+                let record = RequestRecord {
+                    request_id,
+                    job_id,
+                    account,
+                    route: format!("cli:{}", invoke.family),
+                    model: invoke
+                        .model
+                        .clone()
+                        .or(default_model)
+                        .unwrap_or_else(|| invoke.family.clone()),
+                    status: 402,
+                    time: (state.records.clock)(),
+                    refused: Some("quota_exhausted"),
+                    usage: None,
+                    meter: Meter::default(),
+                };
+                return Err(persist_quota_refusal(&state, record, msg).await);
+            }
+            return Err((code.to_string(), msg));
+        }
+    };
+
+    if *shutdown_rx.borrow() || state.is_stopping() {
+        drop(lease);
+        return Err((
+            "gateway_stopping".to_string(),
+            "gateway is shutting down".to_string(),
+        ));
+    }
+    if tx.is_closed() {
+        drop(lease);
+        return Err((
+            "cancelled".to_string(),
+            "caller disconnected before dispatch".to_string(),
+        ));
+    }
+
+    let runtime_temp = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&state.config.runtime_root)
+        .map_err(|e| ("io_error".to_string(), e.to_string()))?;
+    fs::set_permissions(runtime_temp.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| ("io_error".to_string(), e.to_string()))?;
+
+    let api_key = state.api_keys.get(&lease.account.id).cloned();
+
+    let (relay, relay_handle): (Option<McpRelay>, Option<McpRelayHandle>) =
+        if invoke.mode == Mode::McpBridge {
+            let (r, h) = McpRelay::start(tx.clone())
+                .await
+                .map_err(|e| ("mcp_relay_failed".to_string(), e.to_string()))?;
+            (Some(r), Some(h))
+        } else {
+            (None, None)
+        };
+    let mcp_endpoint: Option<McpEndpoint> = relay.as_ref().map(|r| r.endpoint().clone());
+
+    let ctx = DriverContext {
+        binary: lease.account.binary.clone().unwrap_or_default(),
+        runtime_dir: runtime_temp.path().to_path_buf(),
+        home_dir: lease.account.home_dir.clone(),
+        api_key,
+        env: lease.account.env.clone(),
+        egress_proxy: lease
+            .account
+            .egress_proxy
+            .clone()
+            .or_else(|| state.config.egress_proxy.clone()),
+        mcp_endpoint,
+        default_model: lease.account.default_model.clone(),
+        claude_json_schema: lease.claude_json_schema.clone(),
+    };
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let protocol_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mode = invoke.mode;
+    let cancel_reader_tx = cancel_tx.clone();
+    let reader_protocol_err = Arc::clone(&protocol_err);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let line = match reader.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(err) => {
+                    *reader_protocol_err
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("malformed client frame: {err}"));
+                    let _ = cancel_reader_tx.send(true);
+                    return;
+                }
+            };
+            let frame = match serde_json::from_str::<ClientFrame>(&line) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    *reader_protocol_err
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("malformed client frame: {err}"));
+                    let _ = cancel_reader_tx.send(true);
+                    return;
+                }
+            };
+            match frame {
+                ClientFrame::McpResponse { id, status, body } => {
+                    if let Some(ref handle) = relay_handle {
+                        handle.deliver_response(&id, status, body);
+                    }
+                }
+                ClientFrame::Cancel {} => {
+                    let _ = cancel_reader_tx.send(true);
+                    return;
+                }
+                ClientFrame::Invoke(_) => {}
+            }
+        }
+        // In McpBridge mode, request-body EOF means no future McpResponse can arrive;
+        // abort cleanly rather than holding the account slot waiting until timeout.
+        if mode == Mode::McpBridge {
+            let _ = cancel_reader_tx.send(true);
+        }
+    });
+
+    let watch_tx = cancel_tx.clone();
+    let tx_closed_probe = tx.clone();
+    let cancel_monitor = tokio::spawn(async move {
+        tokio::select! {
+            _ = tx_closed_probe.closed() => {
+                let _ = watch_tx.send(true);
+            }
+            _ = drivers::wait_cancelled(&mut shutdown_rx) => {
+                let _ = watch_tx.send(true);
+            }
+        }
+    });
+
+    let pre_launch_cancel_err = |proto_opt: Option<String>| -> (String, String) {
+        if state.is_stopping() {
+            (
+                "gateway_stopping".to_string(),
+                "gateway is shutting down".to_string(),
+            )
+        } else if let Some(msg) = proto_opt {
+            ("protocol_error".to_string(), msg)
+        } else {
+            (
+                "cancelled".to_string(),
+                "caller disconnected before dispatch".to_string(),
+            )
+        }
+    };
+
+    if *cancel_tx.borrow() || tx.is_closed() || state.is_stopping() {
+        reader_task.abort();
+        cancel_monitor.abort();
+        drop(relay);
+        drop(lease);
+        let proto_opt = protocol_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        return Err(pre_launch_cancel_err(proto_opt));
+    }
+
+    if requires_quota_gate(&lease.account)
+        && state
+            .records
+            .is_closed(&lease.account.record_account())
+            .unwrap_or(true)
+    {
+        let account = lease.account.record_account();
+        let model = invoke
+            .model
+            .clone()
+            .or_else(|| lease.account.default_model.clone())
+            .unwrap_or_else(|| invoke.family.clone());
+        reader_task.abort();
+        cancel_monitor.abort();
+        drop(relay);
+        drop(lease);
+        let record = RequestRecord {
+            request_id,
+            job_id,
+            account,
+            route: format!("cli:{}", invoke.family),
+            model,
+            status: 402,
+            time: (state.records.clock)(),
+            refused: Some("quota_exhausted"),
+            usage: None,
+            meter: Meter::default(),
+        };
+        return Err(persist_quota_refusal(
+            &state,
+            record,
+            format!("quota exhausted for family {}", invoke.family),
+        )
+        .await);
+    }
+
+    if let Ok(_gate) = lease.admission.send_gate().await {
+        if lease.admission.is_cooldown_write_failed() {
+            let account_id = lease.account.id.clone();
+            reader_task.abort();
+            cancel_monitor.abort();
+            drop(_gate);
+            drop(relay);
+            drop(lease);
+            return Err((
+                "cooldown_persist_failed".to_string(),
+                format!(
+                    "dispatch refused: durable cooldown persistence previously failed for account {account_id}; admission halted for this account until gateway storage recovery"
+                ),
+            ));
+        }
+        let check_now = (state.records.clock)();
+        let on_cooldown = lease.cooldown_guard.is_active(check_now)
+            || match lease.admission.cooldown_until().await {
+                Ok(Some(until)) => until > check_now,
+                Ok(None) => false,
+                Err(_) => true,
+            };
+        if on_cooldown {
+            let account_id = lease.account.id.clone();
+            reader_task.abort();
+            cancel_monitor.abort();
+            drop(_gate);
+            drop(relay);
+            drop(lease);
+            return Err((
+                "account_unavailable".to_string(),
+                format!("account {account_id} entered cooldown before dispatch"),
+            ));
+        }
+    } else {
+        reader_task.abort();
+        cancel_monitor.abort();
+        drop(relay);
+        drop(lease);
+        return Err((
+            "account_unavailable".to_string(),
+            "failed to acquire account send gate before dispatch".to_string(),
+        ));
+    }
+
+    let started_send_failed = tx
+        .send(ServerFrame::Started {
+            run_id: run_id.clone(),
+            family: invoke.family.clone(),
+            account_id: lease.account.id.clone(),
+            driver: lease.account.driver.as_str().to_string(),
+        })
+        .await
+        .is_err();
+    if *cancel_tx.borrow() || started_send_failed || state.is_stopping() {
+        reader_task.abort();
+        cancel_monitor.abort();
+        drop(relay);
+        drop(lease);
+        let proto_opt = protocol_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        return Err(pre_launch_cancel_err(proto_opt));
+    }
+
+    struct DriverFailure {
+        code: &'static str,
+        status: u16,
+        message: String,
+    }
+
+    let latest_usage: LatestUsage = Arc::new(Mutex::new(None));
+    let driver_fut = drivers::run_driver(
+        lease.account.driver,
+        &ctx,
+        &invoke,
+        tx.clone(),
+        cancel_rx,
+        latest_usage.clone(),
+    );
+    let classify_driver_err = |msg: String| -> DriverFailure {
+        let cancelled = msg == "cancelled";
+        DriverFailure {
+            code: "driver_failed",
+            status: if cancelled { 499 } else { 502 },
+            message: if cancelled && state.is_stopping() {
+                "cancelled_during_gateway_shutdown".to_string()
+            } else {
+                msg
+            },
+        }
+    };
+    let result: Result<drivers::DriverOutcome, DriverFailure> =
+        if let Some(secs) = invoke.timeout_secs {
+            match tokio::time::timeout(Duration::from_secs(secs), driver_fut).await {
+                Ok(Ok(outcome)) => Ok(outcome),
+                Ok(Err(msg)) => Err(classify_driver_err(msg)),
+                Err(_) => {
+                    let _ = cancel_tx.send(true);
+                    Err(DriverFailure {
+                        code: "invocation_timed_out",
+                        status: 504,
+                        message: "invocation_timed_out".to_string(),
+                    })
+                }
+            }
+        } else {
+            driver_fut.await.map_err(classify_driver_err)
+        };
+
+    reader_task.abort();
+    cancel_monitor.abort();
+    drop(relay);
+    let post_dispatch_protocol_err = protocol_err
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+
+    let model_name = invoke
+        .model
+        .clone()
+        .or_else(|| lease.account.default_model.clone())
+        .unwrap_or_else(|| invoke.family.clone());
+    let record_account = lease.account.record_account();
+    let account_id = lease.account.id.clone();
+    let now = (state.records.clock)();
+
+    match result {
+        Ok(outcome) => {
+            let succeeded = matches!(outcome.status.as_str(), "success" | "end_turn")
+                && post_dispatch_protocol_err.is_none();
+            let status_code = if post_dispatch_protocol_err.is_some() {
+                400
+            } else if succeeded {
+                200
+            } else if outcome.status == "cancelled" {
+                499
+            } else {
+                502
+            };
+            let record = RequestRecord {
+                request_id: request_id.clone(),
+                job_id,
+                account: record_account,
+                route: format!("cli:{}", invoke.family),
+                model: model_name,
+                status: status_code,
+                time: now,
+                refused: None,
+                usage: Usage::from_cli(&outcome.cli_usage),
+                meter: Meter::default(),
+            };
+            let persisted = match serde_json::to_string(&record) {
+                Ok(body) => state
+                    .records
+                    .outbox
+                    .insert_durable(request_id.clone(), body)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            if !persisted {
+                let cooldown_detail = match lease.finish(false, None, now).await {
+                    Ok(()) => String::new(),
+                    Err(err) => {
+                        format!(
+                            "; durable cooldown persistence also failed for account {account_id} ({err})"
+                        )
+                    }
+                };
+                return Err((
+                    "receipt_persist_failed".to_string(),
+                    format!(
+                        "provider completed request_id={request_id} but durable outbox persistence failed{cooldown_detail}; outcome uncertain — inspect workspace and provider logs before retrying"
+                    ),
+                ));
+            }
+            if let Err(err) = lease.finish(succeeded, None, now).await {
+                return Err((
+                    "cooldown_persist_failed".to_string(),
+                    format!(
+                        "provider finished with status={} (request_id={request_id}), but durable cooldown persistence failed for account {account_id} ({err}); admission halted for account {account_id} until gateway recovery",
+                        outcome.status
+                    ),
+                ));
+            }
+            if let Some(proto_msg) = post_dispatch_protocol_err {
+                return Err(("protocol_error".to_string(), proto_msg));
+            }
+            let _ = tx
+                .send(ServerFrame::Completed {
+                    status: outcome.status,
+                    response: outcome.response,
+                    structured_output: outcome.structured_output,
+                    usage: outcome.usage,
+                })
+                .await;
+            Ok(())
+        }
+        Err(mut failure) => {
+            if let Some(proto_msg) = post_dispatch_protocol_err
+                && failure.code != "invocation_timed_out"
+            {
+                failure.code = "protocol_error";
+                failure.status = 400;
+                failure.message = proto_msg;
+            }
+            let captured = latest_usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let partial_usage = captured.and_then(|cu| Usage::from_cli(&cu));
+            let record = RequestRecord {
+                request_id: request_id.clone(),
+                job_id,
+                account: record_account,
+                route: format!("cli:{}", invoke.family),
+                model: model_name,
+                status: failure.status,
+                time: now,
+                refused: None,
+                usage: partial_usage,
+                meter: Meter::default(),
+            };
+            let persisted = match serde_json::to_string(&record) {
+                Ok(body) => state
+                    .records
+                    .outbox
+                    .insert_durable(request_id.clone(), body)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            let cooldown_err = lease.finish(false, None, now).await.err();
+            match (persisted, cooldown_err) {
+                (true, None) => Err((failure.code.to_string(), failure.message)),
+                (true, Some(err)) => Err((
+                    "cooldown_persist_failed".to_string(),
+                    format!(
+                        "{}; durable cooldown persistence failed for account {account_id} (request_id={request_id}, {err}); admission halted for account {account_id} until gateway recovery",
+                        failure.message
+                    ),
+                )),
+                (false, None) => Err((
+                    "receipt_persist_failed".to_string(),
+                    format!(
+                        "{}; durable outbox persistence failed for request_id={request_id}; outcome uncertain — inspect workspace and provider logs before retrying",
+                        failure.message
+                    ),
+                )),
+                (false, Some(err)) => Err((
+                    "receipt_persist_failed".to_string(),
+                    format!(
+                        "{}; durable outbox persistence failed for request_id={request_id} and durable cooldown persistence failed for account {account_id} ({err}); outcome uncertain — inspect workspace and provider logs before retrying",
+                        failure.message
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+/// Query native `agy usage --json` quota buckets.
+pub async fn query_agy_quota(binary: Option<&Path>) -> Result<serde_json::Value, GatewayError> {
+    let bin = binary.unwrap_or_else(|| Path::new("agy"));
+    let out = tokio::process::Command::new(bin)
+        .arg("usage")
+        .arg("--json")
+        .output()
+        .await
+        .map_err(|_| GatewayError::Transport)?;
+    if !out.status.success() {
+        return Err(GatewayError::Transport);
+    }
+    serde_json::from_slice(&out.stdout).map_err(|_| GatewayError::InvalidProviderJson)
+}
+
+#[cfg(test)]
+mod tests;
