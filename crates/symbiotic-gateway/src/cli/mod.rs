@@ -7,6 +7,7 @@
 //! and records token/usage telemetry into `symbiotic-gateway`'s durable `outbox.sqlite` (`RequestRecord`).
 
 pub mod drivers;
+mod egress_bridge;
 pub mod mcp_relay;
 
 use crate::{
@@ -171,6 +172,11 @@ pub(crate) fn validate(
     {
         return Err(GatewayError::InvalidRequest);
     }
+    if let Some(ref proxy) = cli.egress_proxy
+        && egress_bridge::parse_unix_proxy_url(proxy).is_err()
+    {
+        return Err(GatewayError::InvalidRequest);
+    }
 
     let mut seen_ids = HashSet::new();
     for acc in &cli.accounts {
@@ -191,6 +197,11 @@ pub(crate) fn validate(
         }
         if let Some(ref key_file) = acc.api_key_file
             && !key_file.is_absolute()
+        {
+            return Err(GatewayError::InvalidRequest);
+        }
+        if let Some(ref proxy) = acc.egress_proxy
+            && egress_bridge::parse_unix_proxy_url(proxy).is_err()
         {
             return Err(GatewayError::InvalidRequest);
         }
@@ -1282,17 +1293,36 @@ async fn run_invocation_stream(
         };
     let mcp_endpoint: Option<McpEndpoint> = relay.as_ref().map(|r| r.endpoint().clone());
 
+    let raw_egress_proxy = lease
+        .account
+        .egress_proxy
+        .clone()
+        .or_else(|| state.config.egress_proxy.clone());
+    let (egress_proxy, _egress_bridge) = match raw_egress_proxy {
+        Some(ref raw) => match egress_bridge::parse_unix_proxy_url(raw) {
+            Ok(Some(unix_path)) => {
+                let bridge = egress_bridge::EgressBridge::start(
+                    unix_path,
+                    Some(format!("cli-{}", invoke.family)),
+                )
+                .await
+                .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
+                let url = bridge.proxy_url().to_string();
+                (Some(url), Some(bridge))
+            }
+            Ok(None) => (Some(raw.clone()), None),
+            Err(e) => return Err(("egress_bridge_failed".to_string(), e)),
+        },
+        None => (None, None),
+    };
+
     let ctx = DriverContext {
         binary: lease.account.binary.clone().unwrap_or_default(),
         runtime_dir: runtime_temp.path().to_path_buf(),
         home_dir: lease.account.home_dir.clone(),
         api_key,
         env: lease.account.env.clone(),
-        egress_proxy: lease
-            .account
-            .egress_proxy
-            .clone()
-            .or_else(|| state.config.egress_proxy.clone()),
+        egress_proxy,
         mcp_endpoint,
         default_model: lease.account.default_model.clone(),
         claude_json_schema: lease.claude_json_schema.clone(),
@@ -1539,6 +1569,7 @@ async fn run_invocation_stream(
     reader_task.abort();
     cancel_monitor.abort();
     drop(relay);
+    drop(_egress_bridge);
     let post_dispatch_protocol_err = protocol_err
         .lock()
         .unwrap_or_else(|e| e.into_inner())

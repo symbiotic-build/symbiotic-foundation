@@ -99,12 +99,16 @@ pub struct DriverContext {
 
 impl fmt::Debug for DriverContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_proxy = self
+            .egress_proxy
+            .as_deref()
+            .map(|url| if url.contains('@') { "[REDACTED]" } else { url });
         f.debug_struct("DriverContext")
             .field("binary", &self.binary)
             .field("runtime_dir", &self.runtime_dir)
             .field("home_dir", &self.home_dir)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("egress_proxy", &self.egress_proxy)
+            .field("egress_proxy", &redacted_proxy)
             .field("mcp_endpoint", &self.mcp_endpoint)
             .field("default_model", &self.default_model)
             .finish()
