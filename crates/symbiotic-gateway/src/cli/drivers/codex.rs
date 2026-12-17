@@ -32,6 +32,8 @@ pub(crate) fn build_command(
         .arg("shell_tool")
         .arg("--disable")
         .arg("unified_exec")
+        .arg("--disable")
+        .arg("apps")
         .arg("--json")
         .arg("--ephemeral")
         .arg("--skip-git-repo-check")
@@ -52,7 +54,9 @@ pub(crate) fn build_command(
         cmd.arg("-c")
             .arg(format!("mcp_servers.worker.url={:?}", ep.url))
             .arg("-c")
-            .arg("mcp_servers.worker.bearer_token_env_var=\"SYMBIOTIC_MCP_TOKEN\"");
+            .arg("mcp_servers.worker.bearer_token_env_var=\"SYMBIOTIC_MCP_TOKEN\"")
+            .arg("-c")
+            .arg("mcp_servers.worker.default_tools_approval_mode=\"approve\"");
         cmd.env("SYMBIOTIC_MCP_TOKEN", &ep.bearer_token);
     }
 
@@ -323,6 +327,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tok
                 .windows(2)
                 .any(|w| w == ["--disable", "unified_exec"])
         );
+        assert!(arg_lines.windows(2).any(|w| w == ["--disable", "apps"]));
+        assert!(!recorded_args.contains("mcp_servers.worker.default_tools_approval_mode"));
         assert!(arg_lines.windows(2).any(|w| w == ["-s", "read-only"]));
         assert!(arg_lines.windows(2).any(|w| w == ["--", "-"]));
         assert!(!recorded_args.contains("-flag-like"));
@@ -350,5 +356,67 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tok
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_bridge_passes_worker_approval_mode_and_disables_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DriverContext {
+            binary: std::path::PathBuf::from("codex"),
+            runtime_dir: dir.path().to_path_buf(),
+            home_dir: None,
+            api_key: None,
+            env: BTreeMap::new(),
+            egress_proxy: None,
+            mcp_endpoint: Some(crate::cli::McpEndpoint {
+                url: "http://127.0.0.1:4321/mcp".into(),
+                bearer_token: "secret-token".into(),
+            }),
+            default_model: None,
+            claude_json_schema: None,
+        };
+        let bridge_req = InvokeRequest {
+            family: "codex".into(),
+            model: None,
+            mode: Mode::McpBridge,
+            prompt: "hi".into(),
+            system_prompt_append: None,
+            json_schema: None,
+            timeout_secs: None,
+            mcp_tools: vec![],
+        };
+        let bridge_cmd = build_command(&ctx, &bridge_req, dir.path(), None);
+        let bridge_args: Vec<String> = bridge_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(bridge_args.windows(2).any(|w| w == ["--disable", "apps"]));
+        assert!(bridge_args.windows(2).any(|w| w
+            == [
+                "-c",
+                "mcp_servers.worker.default_tools_approval_mode=\"approve\""
+            ]));
+
+        let stateless_req = InvokeRequest {
+            mode: Mode::Stateless,
+            ..bridge_req
+        };
+        let stateless_cmd = build_command(&ctx, &stateless_req, dir.path(), None);
+        let stateless_args: Vec<String> = stateless_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            stateless_args
+                .windows(2)
+                .any(|w| w == ["--disable", "apps"])
+        );
+        assert!(
+            !stateless_args
+                .iter()
+                .any(|a| a.contains("mcp_servers.worker"))
+        );
     }
 }
