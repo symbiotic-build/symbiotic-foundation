@@ -18,12 +18,22 @@ The JSON configuration refuses unknown fields and has no `version` field:
 - `state_dir`: owner-only runtime directory containing the account database and `outbox.sqlite`.
 - `core_socket_path`: required absolute Unix socket path for the core service.
 - `max_secret_bytes`: maximum credential bytes; at least 32.
-- `max_header_bytes`: maximum HTTP request header bytes; at least 4 124, preserving the previous top-level minimum.
+- `max_header_bytes`: maximum HTTP/1.1 request header bytes on the `passthrough` listener; at least 4 124, preserving the previous top-level minimum. (The `cli` HTTP/2 `h2c` listener uses pinned `hyper 1.10.1`'s default `max_header_list_size` of **16 KiB** (`16 384` bytes).)
 - `io_timeout_seconds`: positive caller socket I/O and core record-delivery timeout.
-- `passthrough`: required server configuration with `socket_path`, optional `health_path`,
-  positive `max_connections`, `routes`, optional `retry_policies` and optional `forwarder`.
+- `passthrough`: required server configuration with `socket_path`, optional `health_path`
+  (requires at least one configured passthrough route; rejected at startup when
+  `passthrough.routes` is empty), positive `max_connections`, `routes`,
+  optional `retry_policies` and optional `forwarder`.
+- `cli`: optional native CLI/MCP listener configuration (`socket_path`,
+  `group_readable`, positive `max_connections`, `runtime_root`, optional
+  `egress_proxy`, and `accounts`; rejected if `cli.accounts` contains duplicate
+  account `id` values across the listener even across different `tenant`s — see
+  [`validate`](src/cli/mod.rs#L154-L209) and
+  [Native CLI and MCP Bridge Sessions (`cli`)](#native-cli-and-mcp-bridge-sessions-cli)).
 
-The `passthrough` object retains its existing JSON shape. Routes retain their
+The `passthrough` object retains its existing JSON shape (`passthrough.routes`
+may be empty only when `passthrough.health_path` is unset, e.g. when `cli` is the
+active listener). Routes retain their
 method/path bindings, destinations, secret sources, stream dialects, header
 allowlists, byte limits, account policies, retry settings, balance polling and new-session settings. Secret backends are
 `owner_only_file` and `login_file`. See the
@@ -32,8 +42,15 @@ for the route fields and validation rules.
 
 The gateway protects the process before reading configuration or secrets. It
 retains `credential-process.lock` so a gateway and typed credential process cannot
-open the same state directory concurrently. Provision the socket's parent as an
-owner-only directory. The gateway does not open a typed socket or model registry.
+open the same state directory concurrently. Provision owner-only socket parent
+directories (`0700`) for `passthrough.socket_path` and direct single-user
+`cli.socket_path` (`group_readable: false`); for cross-user listeners
+(`passthrough.forwarder.socket_path` and Spaceport-forwarded `cli.socket_path`
+with `group_readable: true`), provision a `0750` (or Linux setgid `02750` when
+directory and process groups differ) group-accessible directory as documented in
+[Forwarder socket](#forwarder-socket) and
+[Native CLI and MCP Bridge Sessions (`cli`)](#native-cli-and-mcp-bridge-sessions-cli).
+The gateway does not open a typed socket or model registry.
 
 ## Forwarder socket
 
@@ -141,6 +158,7 @@ The health file keeps its existing fields.
 symbiotic-gateway <config>
 symbiotic-gateway --child <config>
 symbiotic-gateway login import --family <chatgpt_codex|xai_grok|kimi_code> --native <path> --store <path> [--replace]
+symbiotic-gateway quota [--binary <path>]
 ```
 
 `<config>` names a regular file owned by the gateway's user, with no group or other
@@ -150,17 +168,30 @@ path component. Any other file fails with `credential unavailable` before startu
 `--child` watches its parent through `symbiotic-supervise`. The server runs until
 SIGTERM or SIGINT. Import refuses an existing store unless `--replace` is given.
 
+`quota [--binary <path>]` invokes `agy usage --json` (from `PATH` unless overridden
+with `--binary <path>`) and prints the parsed JSON usage report on stdout; invalid or
+extra CLI arguments fail with `invalid egress request` (exit `1`), and a missing or
+failing binary or invalid JSON report exits non-zero.
+
 ## Request records and the quota gate
 
 Every upstream attempt produces one record when that attempt ends, including
 failures and continuations. On the owner socket, attempt 1 uses the caller's `x-symbiotic-request-id`;
-attempt n ≥ 2 uses `<request_id>.<n>`. Requests without a caller id receive a local
-UUID. Every attempt's `job_id` removes the caller id's final hyphen and suffix,
-or keeps the whole caller id when it has no hyphen. A matched request that ends
+attempt n ≥ 2 uses `<request_id>.<n>`. Requests without a caller id receive a generated
+`local-<uuid>` id (for example, `local-550e8400-e29b-41d4-a716-446655440000` for attempt 1
+and `local-550e8400-e29b-41d4-a716-446655440000.2` for retry 2; Gateway emits
+this `request_id` on the `model_request` span of its `info`-level `"request completed"`
+log event when `info` logging is enabled). Every attempt's `job_id` removes the base id's final hyphen and suffix
+(giving `local-550e8400-e29b-41d4-a716` in that example, or `""` when a caller id has a single leading hyphen such as `-retry`),
+or keeps the whole caller id when it has no hyphen. Callers needing a deterministic pre-dispatch lookup key should send and retain `x-symbiotic-request-id` rather than omitting it. Because a caller-supplied `.<n>` ID (such as `ticket.2` or `-retry.2`) collides syntactically with retry numbering (`ticket` retry 2 or `-retry` retry 2; tracked in [#234](https://github.com/symbiotic-build/symbiotic-foundation/issues/234)), corroborate recovered rows with caller or provider records when `.<n>` suffixes are present. A matched request that ends
 before dispatch produces one local record. A quota refusal before a later attempt
 uses that attempt's numbered id. Unmatched requests produce none. A job's cost in
 the core is the sum of its attempts' records, so a retried or continued answer is
-counted once per upstream call.
+counted once per upstream call. For manual HTTP passthrough receipt lookup and
+deduplication by `job_id` (using the recorded passthrough `job_id` as `RUN_ID`)
+or exact attempt `request_id` (caller `x-symbiotic-request-id`, generated `local-<uuid>`,
+forwarder `<identity>-<32-hex-uuid>`, or retry `.<n>`), see **Procedure A** and
+**Procedure B** under [Receipt Lookup and Reconciliation](#receipt-lookup-and-reconciliation).
 
 Records contain the attempt's account and route, served model (falling back to
 the requested model), upstream HTTP status and end time in UTC. An attempt cut off
@@ -247,3 +278,14 @@ waiting request after observation: a reading below the limit opens it with
 time. This lets the gateway learn when the provider resets a window before its
 stored reset time. Stored observations survive reopening the records store.
 The core owns budgets and credit decisions. The health file adds no record or quota fields and omits the retired `cost` field.
+
+## Native CLI and MCP Bridge Sessions (`cli`)
+
+An optional `cli` section on `GatewayConfig` serves `/agent/streams/harness` (`POST`, HTTP/2 `h2c` NDJSON) from `symbiotic-harness` over `cli.socket_path`, alongside or instead of HTTP passthrough.
+
+- **Drivers (`cli.accounts[].driver`):** `agy-acp` (`agy acp`), `agy-print` (`agy -p`), `claude-print` (`claude -p --output-format stream-json`), and `codex-exec` (`codex exec --json`). Only `agy-acp`, `claude-print`, and `codex-exec` support `mcp_bridge`; only `agy-print`, `claude-print`, and `codex-exec` support `json_schema`. Antigravity drivers reject `api_key_file` and require signed-in `home_dir` state.
+- **Configuration & shared accounts:** Validate `[cli]` via `cli.socket_path`, `cli.group_readable` (Unix `0660` socket permission under setgid `02750` run dir), `cli.max_connections` (default `64`), `cli.runtime_root`, optional `cli.egress_proxy`, and `cli.accounts[]` (`tenant`, `id`, `family`, `driver`, `max_concurrent`, cooldown/limit policy, `default_model`). Accounts sharing `(tenant, id)` with `passthrough.routes` must keep unpaced policies (`requests_per_minute == null`, `tokens_per_minute == null`) and consistent `max_concurrent`.
+- **Reverse MCP relay (`cli::mcp_relay`):** Multiplexes loopback HTTP JSON-RPC (`tools/list`, `tools/call`) over the active `/agent/streams/harness` NDJSON stream with per-invocation Bearer auth, `16 MiB` request/frame bounds, `120 s` per-call reply timeout (`504 worker_mcp_timeout`), and provisional `32` TCP connection / `16` admitted call caps (`429 mcp_too_many_pending_calls`).
+- **Headers & admission:** Optional `x-symbiotic-machine` (fallback `local-worker`) and `x-symbiotic-run` are validated as bounded ASCII tokens (`400` on invalid headers). Before launching a child, Gateway checks `AccountAdmission::send_gate` (quota + cooldown TOCTOU recheck) and caller channel liveness; pre-launch errors (except `quota_exhausted`) return without writing a `RequestRecord`.
+- **Quota, cooldowns & receipts:** Native `codex-exec` accounts participate in Core weekly quota gating driven by shared-account `codex.*` meter producers (`passthrough`). Every dispatched invocation and `quota_exhausted` refusal commits a durable `RequestRecord` (`route: "cli:<family>"`) to `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord.usage: null` when provider usage is empty); cooldown persistence failures halt admission for the affected account and mark `health_path` (`admission_error`) while keeping listeners live.
+- **Reconciliation & shutdown:** Native CLI sessions never perform automatic same-attempt replay. For interrupted or timed-out runs, inspect pending rows in `<gateway_state_dir>/outbox.sqlite` and delivered `model.request` events in Core (`symbiotic-core --state <core_state_dir> events.since`) by `job_id` (caller `--run-id` or forwarded `x-symbiotic-run`) or `request_id` (`cli-<uuid>`). Clean shutdown waits up to the drain grace window for active invocations and flushes `outbox.sqlite` before exiting.

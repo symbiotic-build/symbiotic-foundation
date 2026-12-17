@@ -343,6 +343,7 @@ async fn request_records_weekly_exhaustion_refuses_without_upstream_until_core_a
     assert_eq!(core.next().await["request_id"], "job-3");
 }
 
+/// A passed Codex weekly reset time reopens the quota gate without calling Core.
 #[tokio::test]
 async fn request_records_passed_weekly_reset_opens_the_gate_without_core() {
     let mut provider = Fixture::start().await;
@@ -1269,6 +1270,340 @@ async fn request_records_failed_json_keeps_reported_usage_for_both_dialects() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn identical_budget_observation_skips_sqlite_upsert_and_persists_allowance_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let outbox_path = cfg.state_dir.join("outbox.sqlite");
+    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    let conn = rusqlite::Connection::open(&outbox_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE gate_writes (n INTEGER PRIMARY KEY AUTOINCREMENT);
+         CREATE TRIGGER count_gate_insert AFTER INSERT ON gate BEGIN INSERT INTO gate_writes VALUES (NULL); END;
+         CREATE TRIGGER count_gate_update AFTER UPDATE ON gate BEGIN INSERT INTO gate_writes VALUES (NULL); END;",
+    )
+    .unwrap();
+    let write_count = || -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM gate_writes", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    let at = chrono::Utc::now();
+    let reset = at + chrono::Duration::hours(2);
+    let open = json!([{
+        "id": "tenant/account/codex.secondary",
+        "account": "tenant/account",
+        "name": "codex.secondary",
+        "unit": "percent",
+        "limit": 100.0,
+        "spent": 10.0,
+        "warn_at": 0.9,
+        "state": "open",
+        "over_limit_allowed": false,
+        "open_decision_ids": [],
+        "reading": {
+            "name": "codex.secondary",
+            "unit": "percent",
+            "used": 10.0,
+            "limit": 100.0,
+            "window_minutes": 10080,
+            "read_at": at,
+            "resets_at": reset
+        },
+        "updated": at
+    }]);
+
+    records.budgets(&open).unwrap();
+    records.outbox.flush().await.unwrap();
+    assert_eq!(write_count(), 1);
+
+    records.budgets(&open).unwrap();
+    records.outbox.flush().await.unwrap();
+    assert_eq!(
+        write_count(),
+        1,
+        "identical budget observation must not re-upsert outbox gate table"
+    );
+
+    let allowed = json!([{
+        "id": "tenant/account/codex.secondary",
+        "account": "tenant/account",
+        "name": "codex.secondary",
+        "unit": "percent",
+        "limit": 100.0,
+        "spent": 10.0,
+        "warn_at": 0.9,
+        "state": "open",
+        "over_limit_allowed": true,
+        "open_decision_ids": [],
+        "reading": {
+            "name": "codex.secondary",
+            "unit": "percent",
+            "used": 10.0,
+            "limit": 100.0,
+            "window_minutes": 10080,
+            "read_at": at,
+            "resets_at": reset
+        },
+        "updated": at
+    }]);
+    records.budgets(&allowed).unwrap();
+    records.outbox.flush().await.unwrap();
+    assert_eq!(write_count(), 2);
+}
+
+#[tokio::test]
+async fn open_http_gate_returns_without_waiting_on_native_refresh_lock() {
+    use tokio::io::AsyncBufReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = UnixListener::bind(&cfg.core_socket_path).unwrap();
+    let (second_entered_tx, second_entered_rx) = oneshot::channel::<()>();
+    let (second_release_tx, second_release_rx) = oneshot::channel::<()>();
+    let entered_slot = Arc::new(Mutex::new(Some(second_entered_tx)));
+    let release_slot = Arc::new(Mutex::new(Some(second_release_rx)));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_task = Arc::clone(&calls);
+
+    let core_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls = Arc::clone(&calls_task);
+            let entered = Arc::clone(&entered_slot);
+            let release = Arc::clone(&release_slot);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    let entered_tx = entered.lock().unwrap().take();
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    let release_rx = release.lock().unwrap().take();
+                    if let Some(rx) = release_rx {
+                        let _ = rx.await;
+                    }
+                }
+                let reply = json!({ "ok": { "budgets": [] } });
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await;
+            });
+        }
+    });
+
+    let records = Arc::new(crate::records::Records::open(&cfg, test_clock::clock()).unwrap());
+    // Startup HTTP check initializes `last_refresh` with an open gate.
+    assert!(!records.closed("tenant/account", None).await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Native path holds `account.refresh` while Core lookup stalls.
+    let native_task = tokio::spawn({
+        let records = Arc::clone(&records);
+        async move { records.closed_native("tenant/account").await }
+    });
+    second_entered_rx.await.unwrap();
+
+    let http_res = tokio::time::timeout(
+        Duration::from_millis(200),
+        records.closed("tenant/account", None),
+    )
+    .await
+    .expect("open HTTP route must not block behind native refresh lock")
+    .unwrap();
+    assert!(!http_res);
+
+    let _ = second_release_tx.send(());
+    assert!(!native_task.await.unwrap().unwrap());
+    core_task.abort();
+}
+
+#[tokio::test]
+async fn http_gate_waits_for_in_flight_initial_core_lookup_before_admitting() {
+    use tokio::io::AsyncBufReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = UnixListener::bind(&cfg.core_socket_path).unwrap();
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+    let now = (test_clock::clock())();
+    let reset = now + chrono::Duration::hours(2);
+
+    let core_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let entered = Arc::clone(&entered_slot);
+            let release = Arc::clone(&release_slot);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let entered_tx = entered.lock().unwrap().take();
+                if let Some(tx) = entered_tx {
+                    let _ = tx.send(());
+                }
+                let release_rx = release.lock().unwrap().take();
+                if let Some(rx) = release_rx {
+                    let _ = rx.await;
+                }
+                let reply = json!({ "ok": { "budgets": [budget(false, now, reset)] } });
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await;
+            });
+        }
+    });
+
+    let records = Arc::new(crate::records::Records::open(&cfg, test_clock::clock()).unwrap());
+    let startup_task = tokio::spawn({
+        let records = Arc::clone(&records);
+        async move { records.closed("tenant/account", None).await }
+    });
+    entered_rx.await.unwrap();
+
+    let mut concurrent_http = tokio::spawn({
+        let records = Arc::clone(&records);
+        async move { records.closed("tenant/account", None).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut concurrent_http)
+            .await
+            .is_err(),
+        "concurrent HTTP call must wait for in-flight initial Core lookup before admitting"
+    );
+
+    let _ = release_tx.send(());
+    assert!(startup_task.await.unwrap().unwrap());
+    assert!(concurrent_http.await.unwrap().unwrap());
+    core_task.abort();
+}
+
+#[tokio::test]
+async fn failed_gate_write_recovers_on_identical_core_reading_and_survives_offline_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let outbox_path = cfg.state_dir.join("outbox.sqlite");
+    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+
+    let at = chrono::Utc::now();
+    let reset = at + chrono::Duration::hours(2);
+    let open = json!([{
+        "id": "tenant/account/codex.secondary",
+        "account": "tenant/account",
+        "name": "codex.secondary",
+        "unit": "percent",
+        "limit": 100.0,
+        "spent": 10.0,
+        "warn_at": 0.9,
+        "state": "open",
+        "over_limit_allowed": false,
+        "open_decision_ids": [],
+        "reading": {
+            "name": "codex.secondary",
+            "unit": "percent",
+            "used": 10.0,
+            "limit": 100.0,
+            "window_minutes": 10080,
+            "read_at": at,
+            "resets_at": reset
+        },
+        "updated": at
+    }]);
+    records.budgets(&open).unwrap();
+    records.outbox.flush().await.unwrap();
+
+    let conn = rusqlite::Connection::open(&outbox_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_gate_insert BEFORE INSERT ON gate BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;
+         CREATE TRIGGER fail_gate_update BEFORE UPDATE ON gate BEGIN SELECT RAISE(ABORT, 'synthetic disk full'); END;",
+    )
+    .unwrap();
+
+    let exhausted_at = at + chrono::Duration::seconds(5);
+    let exhausted = json!([{
+        "id": "tenant/account/codex.secondary",
+        "account": "tenant/account",
+        "name": "codex.secondary",
+        "unit": "percent",
+        "limit": 100.0,
+        "spent": 100.0,
+        "warn_at": 0.9,
+        "state": "exhausted",
+        "over_limit_allowed": false,
+        "open_decision_ids": [],
+        "reading": {
+            "name": "codex.secondary",
+            "unit": "percent",
+            "used": 100.0,
+            "limit": 100.0,
+            "window_minutes": 10080,
+            "read_at": exhausted_at,
+            "resets_at": reset
+        },
+        "updated": exhausted_at
+    }]);
+
+    records.budgets(&exhausted).unwrap();
+    records.outbox.flush().await.unwrap();
+    assert!(records.is_closed("tenant/account").unwrap());
+
+    // Recover storage and send the exact same exhausted Core reading again.
+    conn.execute_batch("DROP TRIGGER fail_gate_insert; DROP TRIGGER fail_gate_update;")
+        .unwrap();
+    drop(conn);
+
+    records.budgets(&exhausted).unwrap();
+    records.outbox.flush().await.unwrap();
+    drop(records);
+
+    let reopened = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    assert!(
+        reopened.is_closed("tenant/account").unwrap(),
+        "identical Core reading after storage recovery must persist exhaustion across offline restart"
+    );
+    assert!(reopened.closed_native("tenant/account").await.unwrap());
 }
 
 #[path = "quota_usage_tests.rs"]

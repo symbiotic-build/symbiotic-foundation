@@ -264,7 +264,9 @@ fn header_list_valid(headers: &[String], response: bool) -> bool {
     })
 }
 
-pub(crate) fn validate(config: &GatewayConfig) -> Result<()> {
+pub(crate) type ScopePolicyMap = HashMap<String, (usize, Option<u32>, u64)>;
+
+pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
     let pass = &config.passthrough;
     let forwarded = |route: &PassthroughRoute| {
         pass.forwarder
@@ -294,7 +296,8 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<()> {
         || !pass.socket_path.is_absolute()
         || pass.max_connections == 0
         || pass.max_connections > Semaphore::MAX_PERMITS
-        || pass.routes.is_empty()
+        || (pass.routes.is_empty() && config.cli.is_none())
+        || (pass.routes.is_empty() && pass.health_path.is_some())
         || pass
             .retry_policies
             .iter()
@@ -410,7 +413,7 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<()> {
             return Err(GatewayError::InvalidRequest);
         }
     }
-    Ok(())
+    Ok(policies)
 }
 
 enum Credential {
@@ -547,6 +550,26 @@ impl Passthrough {
         })
     }
 
+    pub(crate) fn records_handle(&self) -> Arc<crate::records::Records> {
+        self.records.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_wire_base(&mut self, base: String) {
+        self.wire_base = Some(base);
+        for route in &mut self.routes {
+            route.client = reqwest::Client::builder()
+                .no_proxy()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+                .expect("test client");
+        }
+    }
+
     fn now(&self) -> DateTime<Utc> {
         (self.clock)()
     }
@@ -610,7 +633,7 @@ pub async fn serve(process: Gateway, listener: UnixListener) -> Result<()> {
     .await
 }
 
-async fn serve_until(
+pub(crate) async fn serve_until(
     process: Gateway,
     listener: UnixListener,
     shutdown: impl std::future::Future<Output = Result<()>>,
@@ -652,17 +675,40 @@ async fn serve_until(
             biased;
             shutdown_result = &mut shutdown => {
                 // This awaited durable publication precedes listener drop.
-                pass.publish_health(config, "stopping").await?;
+                let stopping_health = pass.publish_health(config, "stopping").await;
+                if let Err(ref error) = stopping_health {
+                    tracing::warn!(%error, "passthrough stopping health snapshot publication failed");
+                }
                 handlers.abort_all();
                 while handlers.join_next().await.is_some() {}
                 pass.records.outbox.flush().await?;
+                stopping_health?;
                 return shutdown_result;
             }
-            _ = heartbeat.tick() => { pass.publish_health(config, "running").await?; }
-            () = pass.changed.notified() => { pass.publish_health(config, "running").await?; }
+            _ = heartbeat.tick() => {
+                if let Err(error) = pass.publish_health(config, "running").await {
+                    tracing::warn!(
+                        %error,
+                        "passthrough health snapshot publication failed on heartbeat; previous snapshot will age out until storage recovers"
+                    );
+                }
+            }
+            () = pass.changed.notified() => {
+                if let Err(error) = pass.publish_health(config, "running").await {
+                    tracing::warn!(
+                        %error,
+                        "passthrough health snapshot publication failed on state change; previous snapshot will age out until storage recovers"
+                    );
+                }
+            }
             result = cooldown_changes.changed() => {
                 result.map_err(|_| GatewayError::StateUnavailable)?;
-                pass.publish_health(config, "running").await?;
+                if let Err(error) = pass.publish_health(config, "running").await {
+                    tracing::warn!(
+                        %error,
+                        "passthrough health snapshot publication failed on cooldown change; previous snapshot will age out until storage recovers"
+                    );
+                }
             }
             Some(result) = balances.join_next(), if !balances.is_empty() => {
                 result.map_err(|_| GatewayError::StateUnavailable)??;
@@ -696,7 +742,7 @@ async fn serve_until(
         }
     }
 }
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and retains no memory.
     unsafe { libc::geteuid() }
 }

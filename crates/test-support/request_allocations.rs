@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 struct CountingAllocator;
 thread_local! {
-    static ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };
+    static ALLOCATED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
 #[global_allocator]
@@ -12,8 +12,8 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn record(bytes: usize) {
     ALLOCATED.with(|count| {
-        if let Some(total) = count.get() {
-            count.set(Some(total + bytes));
+        if let Some((total, max_single)) = count.get() {
+            count.set(Some((total + bytes, max_single.max(bytes))));
         }
     });
 }
@@ -39,8 +39,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
-/// Measure allocation requests on this thread while `operation` runs.
-pub fn allocated<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+/// Measure allocation requests on this thread while `operation` runs, returning `(result, total_bytes, max_single_bytes)`.
+#[allow(dead_code)]
+pub fn allocated_with_max<T>(operation: impl FnOnce() -> T) -> (T, usize, usize) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -52,11 +53,18 @@ pub fn allocated<T>(operation: impl FnOnce() -> T) -> (T, usize) {
             count.get().is_none(),
             "allocation measurements must not nest"
         );
-        count.set(Some(0));
+        count.set(Some((0, 0)));
     });
     let reset = Reset;
     let result = operation();
-    let bytes = ALLOCATED.with(|count| count.get().unwrap());
+    let (total, max_single) = ALLOCATED.with(|count| count.get().unwrap());
     drop(reset);
-    (result, bytes)
+    (result, total, max_single)
+}
+
+/// Measure total allocation bytes on this thread while `operation` runs.
+#[allow(dead_code)]
+pub fn allocated<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+    let (result, total, _max_single) = allocated_with_max(operation);
+    (result, total)
 }

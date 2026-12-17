@@ -9,7 +9,13 @@ description = "Same-user HTTP passthrough gateway with account admission"
 
 [dependencies]
 base64 = "0.22"
+bytes = "1"
 chrono.workspace = true
+futures-util = "0.3"
+hex.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -18,14 +24,18 @@ serde_json.workspace = true
 socket2 = "0.6"
 symbiotic-ai-runtime = { path = "../symbiotic-ai-runtime" }
 symbiotic-core = { path = "../symbiotic-core", features = ["logging"] }
+symbiotic-harness = { path = "../symbiotic-harness" }
 symbiotic-queue = { path = "../symbiotic-queue" }
 symbiotic-supervise = { path = "../symbiotic-supervise" }
 symbiotic-trace = { path = "../symbiotic-trace" }
+tempfile = "3"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["net", "io-util", "process", "rt-multi-thread", "signal"] }
 tracing.workspace = true
 uuid.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
+symbiotic-core-service = { path = "../symbiotic-core-service" }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

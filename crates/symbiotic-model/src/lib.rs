@@ -1897,7 +1897,7 @@ where
             None => None,
         };
         let throttle_started = tokio::time::Instant::now();
-        wait_for_model_cooldown(queue.as_ref(), queue_id).await?;
+        wait_for_model_cooldown(&runtime.rate_state, queue.as_ref(), queue_id).await?;
         let rate = match check_model_budget(
             &runtime.rate_state,
             queue_id,
@@ -2482,7 +2482,8 @@ where
                 let slot = permit
                     .acquire(&this.queue_id, this.config.max_in_flight)
                     .await?;
-                wait_for_model_cooldown(this.queue.as_ref(), &this.queue_id).await?;
+                wait_for_model_cooldown(&runtime.rate_state, this.queue.as_ref(), &this.queue_id)
+                    .await?;
                 match check_model_budget(
                     &runtime.rate_state,
                     &this.queue_id,
@@ -3621,6 +3622,7 @@ pub struct ModelRateState {
     buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
     gates: Arc<Mutex<RateGates>>,
     cooldown_changes: tokio::sync::watch::Sender<()>,
+    cooldown_write_failed: Arc<Mutex<HashMap<String, Option<chrono::DateTime<Utc>>>>>,
 }
 
 #[cfg(feature = "queue")]
@@ -3630,6 +3632,7 @@ impl Default for ModelRateState {
             buckets: Default::default(),
             gates: Default::default(),
             cooldown_changes: tokio::sync::watch::channel(()).0,
+            cooldown_write_failed: Default::default(),
         }
     }
 }
@@ -3651,6 +3654,48 @@ impl ModelRateState {
     /// Notifications contain no account data; consumers re-read the queue backend.
     pub fn subscribe_cooldowns(&self) -> tokio::sync::watch::Receiver<()> {
         self.cooldown_changes.subscribe()
+    }
+
+    fn record_failed_cooldown(&self, queue_id: &QueueId, until: Option<chrono::DateTime<Utc>>) {
+        let mut failed = self
+            .cooldown_write_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let merged = match (failed.get(&queue_id.0).copied(), until) {
+            (Some(Some(existing)), Some(new_until)) => Some(existing.max(new_until)),
+            (Some(None), _) | (_, None) => None,
+            (None, Some(new_until)) => Some(new_until),
+        };
+        failed.insert(queue_id.0.clone(), merged);
+    }
+
+    /// Returns whether durable cooldown persistence previously failed for `queue_id`.
+    pub fn is_cooldown_write_failed(&self, queue_id: &QueueId) -> bool {
+        self.cooldown_write_failed
+            .lock()
+            .map_or(true, |failed| failed.contains_key(&queue_id.0))
+    }
+
+    /// Returns the recorded failed cooldown state (`Some(until)` / `Some(None)` on overflow) for `queue_id`.
+    pub fn failed_cooldown_until(
+        &self,
+        queue_id: &QueueId,
+    ) -> Option<Option<chrono::DateTime<Utc>>> {
+        self.cooldown_write_failed
+            .lock()
+            .map_or(Some(None), |failed| failed.get(&queue_id.0).copied())
+    }
+
+    /// Publish a non-storage cooldown write failure under the account send gate.
+    pub async fn note_cooldown_write_failed(
+        &self,
+        queue_id: &QueueId,
+        until: Option<chrono::DateTime<Utc>>,
+    ) -> Result<(), ModelError> {
+        let _gate = self.gate(queue_id).await?;
+        self.record_failed_cooldown(queue_id, until);
+        self.cooldown_changes.send_replace(());
+        Ok(())
     }
 
     async fn gate(
@@ -3703,10 +3748,11 @@ impl ModelRateState {
         until: chrono::DateTime<Utc>,
     ) -> Result<(), ModelError> {
         let _gate = self.gate(queue_id).await?;
-        queue
-            .note_cooldown(queue_id, until)
-            .await
-            .map_err(queue_error)?;
+        if let Err(err) = queue.note_cooldown(queue_id, until).await {
+            self.record_failed_cooldown(queue_id, Some(until));
+            self.cooldown_changes.send_replace(());
+            return Err(queue_error(err));
+        }
         self.cooldown_changes.send_replace(());
         Ok(())
     }
@@ -3974,6 +4020,11 @@ where
         });
     }
     let held = state.gate(queue_id).await?;
+    if state.is_cooldown_write_failed(queue_id) {
+        return Err(ModelError::Queue(
+            symbiotic_core::DiagnosticCode::QueueFailure,
+        ));
+    }
     if let Some(queue) = queue
         && let Some(until) = queue.cooldown_until(queue_id).await.map_err(queue_error)?
         && let Ok(wait) = (until - queue.now()).to_std()
@@ -4015,10 +4066,16 @@ const RATE_WAIT_SLICE: Duration = Duration::from_millis(250);
 
 #[cfg(feature = "queue")]
 async fn wait_for_model_cooldown(
+    rate_state: &ModelRateState,
     queue: &dyn QueueBackend,
     queue_id: &QueueId,
 ) -> Result<(), ModelError> {
     loop {
+        if rate_state.is_cooldown_write_failed(queue_id) {
+            return Err(ModelError::Queue(
+                symbiotic_core::DiagnosticCode::QueueFailure,
+            ));
+        }
         let durable_until = queue.cooldown_until(queue_id).await.map_err(queue_error)?;
         let sleep_for = durable_until.and_then(|until| (until - queue.now()).to_std().ok());
         match sleep_for {

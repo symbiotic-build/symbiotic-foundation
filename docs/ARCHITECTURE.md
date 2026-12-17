@@ -120,8 +120,9 @@ Gemini and OpenAI/Ollama compatible embeddings, Cohere-compatible rerank,
 TypeSafe System One classification (`JevClassifierProvider`),
 chat-backed classification (`ChatClassifierProvider`), a static test
 classifier, exact response cache, queue-bound chat/embedding/rerank/classifier
-wrappers, and retry classification. Codex CLI/session and optional `genai` adapters are still
-migration targets. The public contract remains ours.
+wrappers, and retry classification. Native interactive/session CLIs run in
+`symbiotic-gateway` (`cli`), while `symbiotic-model`'s queued `genai` adapter
+remains a migration target; the public contract remains ours.
 
 `ModelRegistry` validates one JSON configuration of model entries, tenant/provider
 bindings and account policies. Provider classes confer no data authority;
@@ -176,7 +177,9 @@ Owns the same-user Unix-socket HTTP passthrough, renewable login stores and logi
 import. It opens `symbiotic-ai-runtime` without a model registry for account
 admission. It records each passthrough attempt in a SQLite outbox for the core
 and persists quota observations for its Codex gate. The core owns budgets and
-credit decisions. The gateway publishes the configured health file.
+credit decisions. The gateway publishes the configured health file, and also hosts
+the native CLI/MCP harness transport (`cli`, paired with `symbiotic-harness` over
+Spaceport `/agent/streams/harness`).
 The typed credential process keeps the signed egress protocol.
 Until that typed path retires, both binaries hold their own copies of process protection,
 the state lock, the socket bind and the owner-only file reader; issue #207 tracks removing them.
@@ -221,7 +224,9 @@ Auth is modeled as provider modes, not as one global OAuth abstraction:
 
 These describe provider authentication, distinct from gateway authentication of
 callers. Current owner-only-file and keyless support is described in
-[model egress](architecture/model-egress.md).
+[model egress](architecture/model-egress.md). Native CLI agent/headless execution
+lives in `symbiotic-gateway` (`cli`), paired with the credential-free worker
+sandbox in `symbiotic-harness` over `/agent/streams/harness`.
 The full mode and ownership contract is in
 [boundary.md](architecture/boundary.md#supported-modes-and-trusted-channels).
 

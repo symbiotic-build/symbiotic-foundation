@@ -8,7 +8,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -27,7 +30,7 @@ pub(crate) type UsageRead<'a> = Pin<
     Box<dyn Future<Output = std::result::Result<Vec<(Reading, u64)>, &'static str>> + Send + 'a>,
 >;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Reading {
     pub name: String,
     pub unit: String,
@@ -114,8 +117,8 @@ fn numeric(value: &str) -> Option<f64> {
 
 #[derive(Serialize)]
 pub(crate) struct Usage {
-    normalized: HashMap<&'static str, u64>,
-    provider: Value,
+    pub(crate) normalized: HashMap<&'static str, u64>,
+    pub(crate) provider: Value,
 }
 impl Usage {
     pub fn new(provider: &Value, trace: &symbiotic_trace::UsageTrace) -> Option<Self> {
@@ -147,6 +150,63 @@ impl Usage {
             provider: provider.clone(),
         })
     }
+
+    pub fn from_cli(cli: &CliUsage) -> Option<Self> {
+        if cli.is_empty() {
+            return None;
+        }
+        let mut normalized = HashMap::new();
+        if let Some(v) = cli.input_tokens {
+            normalized.insert("input_tokens", v);
+        }
+        if let Some(v) = cli.cached_input_tokens {
+            normalized.insert("cached_input_tokens", v);
+        }
+        if let Some(v) = cli.cache_write_tokens {
+            normalized.insert("cache_write_tokens", v);
+        }
+        if let Some(v) = cli.output_tokens {
+            normalized.insert("output_tokens", v);
+        }
+        if let Some(v) = cli.reasoning_tokens {
+            normalized.insert("reasoning_tokens", v);
+        }
+        Some(Self {
+            normalized,
+            provider: if cli.raw_provider.is_object() {
+                cli.raw_provider.clone()
+            } else {
+                json!({})
+            },
+        })
+    }
+}
+
+/// Optional field-preserving provider usage captured by CLI drivers for `RequestRecord`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CliUsage {
+    pub raw_provider: Value,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl CliUsage {
+    /// Returns `true` when neither normalized counters nor raw provider fields were captured.
+    pub fn is_empty(&self) -> bool {
+        let has_raw = self
+            .raw_provider
+            .as_object()
+            .is_some_and(|map| !map.is_empty());
+        !has_raw
+            && self.input_tokens.is_none()
+            && self.cached_input_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+    }
 }
 #[derive(Serialize)]
 pub(crate) struct RequestRecord {
@@ -174,7 +234,7 @@ struct Budget {
     reading: Reading,
     updated: DateTime<Utc>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Observation {
     reading: Reading,
     time: DateTime<Utc>,
@@ -234,8 +294,11 @@ impl Sources {
 #[derive(Default)]
 struct AccountGate {
     readings: HashMap<String, Sources>,
+    initial_refresh_done: bool,
     last_refresh: Option<Instant>,
     last_usage_read: Option<Instant>,
+    gate_version: u64,
+    persisted_version: Arc<AtomicU64>,
 }
 impl AccountGate {
     fn closed(&mut self, account: &str, now: DateTime<Utc>) -> bool {
@@ -267,29 +330,42 @@ impl Records {
     ) -> Result<Arc<Self>> {
         let outbox = Outbox::open(&config.state_dir)?;
         let saved: HashMap<String, String> = outbox.load_gates()?.into_iter().collect();
-        let accounts = config
-            .passthrough
-            .routes
-            .iter()
-            .map(|route| {
-                Ok((
-                    route.record_account(),
-                    Account {
-                        gate: Mutex::new(AccountGate {
-                            readings: saved
-                                .get(&route.record_account())
-                                .map(|body| serde_json::from_str(body))
-                                .transpose()
-                                .map_err(|_| GatewayError::StateUnavailable)?
-                                .unwrap_or_default(),
-                            last_refresh: None,
-                            last_usage_read: None,
-                        }),
-                        refresh: tokio::sync::Mutex::new(()),
-                    },
-                ))
+        let make_account = |scope: &str| -> Result<Account> {
+            Ok(Account {
+                gate: Mutex::new(AccountGate {
+                    readings: saved
+                        .get(scope)
+                        .map(|body| serde_json::from_str(body))
+                        .transpose()
+                        .map_err(|_| GatewayError::StateUnavailable)?
+                        .unwrap_or_default(),
+                    initial_refresh_done: false,
+                    last_refresh: None,
+                    last_usage_read: None,
+                    gate_version: 0,
+                    persisted_version: Arc::new(AtomicU64::new(0)),
+                }),
+                refresh: tokio::sync::Mutex::new(()),
             })
-            .collect::<Result<_>>()?;
+        };
+        let mut accounts: HashMap<String, Account> = HashMap::new();
+        for route in &config.passthrough.routes {
+            let scope = route.record_account();
+            accounts
+                .entry(scope.clone())
+                .or_insert(make_account(&scope)?);
+        }
+        if let Some(ref cli) = config.cli {
+            for acc in &cli.accounts {
+                if !crate::cli::requires_quota_gate(acc) {
+                    continue;
+                }
+                let scope = acc.record_account();
+                accounts
+                    .entry(scope.clone())
+                    .or_insert(make_account(&scope)?);
+            }
+        }
         Ok(Arc::new(Self {
             outbox,
             core_path: config.core_socket_path.clone(),
@@ -321,23 +397,31 @@ impl Records {
                     .is_some_and(|(used, limit)| used >= limit),
                 allowed: false,
             };
-            if sources
+            let accept = sources
                 .local
                 .as_ref()
-                .is_none_or(|old| observation.at() >= old.at())
-            {
+                .is_none_or(|old| observation.at() >= old.at());
+            if accept && sources.local.as_ref() != Some(&observation) {
                 sources.local = Some(observation);
                 updated = true;
             }
         }
         if updated {
+            gate.gate_version = gate.gate_version.saturating_add(1);
+        }
+        if updated || gate.persisted_version.load(Ordering::Acquire) < gate.gate_version {
             self.save_gate(account, &gate);
         }
         gate.closed(account, (self.clock)());
     }
     fn save_gate(&self, account: &str, gate: &AccountGate) {
         match serde_json::to_string(&gate.readings) {
-            Ok(body) => self.outbox.save_gate(account, body),
+            Ok(body) => self.outbox.save_gate(
+                account,
+                body,
+                gate.gate_version,
+                gate.persisted_version.clone(),
+            ),
             Err(_) => tracing::error!(
                 code = "gate_write_failed",
                 account,
@@ -368,7 +452,7 @@ impl Records {
             .map_err(|_| GatewayError::StateUnavailable)?;
         Ok(gate.closed(name, (self.clock)()))
     }
-    fn budgets(&self, value: &Value) -> Result<()> {
+    pub(crate) fn budgets(&self, value: &Value) -> Result<()> {
         let budgets: Vec<Budget> =
             serde_json::from_value(value.clone()).map_err(|_| GatewayError::InvalidProviderJson)?;
         for budget in budgets {
@@ -389,23 +473,50 @@ impl Records {
                 allowed: budget.over_limit_allowed,
             };
             // The reading time selects usage; updated breaks ties for answered decisions.
-            if sources
+            let accept = sources
                 .core
                 .as_ref()
-                .is_none_or(|old| (observation.at(), observation.time) >= (old.at(), old.time))
-            {
+                .is_none_or(|old| (observation.at(), observation.time) >= (old.at(), old.time));
+            let changed = accept && sources.core.as_ref() != Some(&observation);
+            if changed {
                 sources.core = Some(observation);
+                gate.gate_version = gate.gate_version.saturating_add(1);
+            }
+            if changed || gate.persisted_version.load(Ordering::Acquire) < gate.gate_version {
                 self.save_gate(&budget.account, &gate);
             }
             gate.closed(&budget.account, (self.clock)());
         }
         Ok(())
     }
+
     pub async fn closed(&self, name: &str, usage_reader: Option<UsageRead<'_>>) -> Result<bool> {
+        self.closed_with_policy(name, usage_reader, false).await
+    }
+
+    pub(crate) async fn closed_native(&self, name: &str) -> Result<bool> {
+        self.closed_with_policy(name, None, true).await
+    }
+
+    async fn closed_with_policy(
+        &self,
+        name: &str,
+        usage_reader: Option<UsageRead<'_>>,
+        refresh_open: bool,
+    ) -> Result<bool> {
         let account = self
             .accounts
             .get(name)
             .ok_or(GatewayError::StateUnavailable)?;
+        if !refresh_open {
+            let mut gate = account
+                .gate
+                .lock()
+                .map_err(|_| GatewayError::StateUnavailable)?;
+            if gate.initial_refresh_done && !gate.closed(name, (self.clock)()) {
+                return Ok(false);
+            }
+        }
         let _refresh = account.refresh.lock().await;
         let refresh = {
             let mut gate = account
@@ -413,18 +524,18 @@ impl Records {
                 .lock()
                 .map_err(|_| GatewayError::StateUnavailable)?;
             let closed = gate.closed(name, (self.clock)());
-            gate.last_refresh.is_none()
-                || (closed
-                    && gate
-                        .last_refresh
-                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(10)))
+            let should_refresh = if closed {
+                gate.last_refresh
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+            } else {
+                refresh_open || !gate.initial_refresh_done
+            };
+            if should_refresh {
+                gate.last_refresh = Some(Instant::now());
+            }
+            should_refresh
         };
         if refresh {
-            account
-                .gate
-                .lock()
-                .map_err(|_| GatewayError::StateUnavailable)?
-                .last_refresh = Some(Instant::now());
             let result = async {
                 let mut core = Core::connect(&self.core_path).await?;
                 let reply = core.call("budget.get", json!({"account": name})).await?;
@@ -437,6 +548,9 @@ impl Records {
                     account = name,
                     "quota refresh failed"
                 ),
+            }
+            if let Ok(mut gate) = account.gate.lock() {
+                gate.initial_refresh_done = true;
             }
         }
         if let Some(reader) = usage_reader {
@@ -607,6 +721,26 @@ mod tests {
             serialized,
             json!({"normalized":{"input_tokens":7},"provider":{"prompt_tokens":7,"prompt_cache_miss_tokens":5,"future_tokens":7}})
         );
+    }
+
+    /// Empty `CliUsage` maps to `None` (`usage: null`) rather than an empty object.
+    #[test]
+    fn request_records_cli_empty_usage_maps_to_none() {
+        assert!(Usage::from_cli(&CliUsage::default()).is_none());
+        assert!(
+            Usage::from_cli(&CliUsage {
+                raw_provider: json!({}),
+                ..Default::default()
+            })
+            .is_none()
+        );
+        let populated = Usage::from_cli(&CliUsage {
+            raw_provider: json!({}),
+            input_tokens: Some(0),
+            ..Default::default()
+        })
+        .expect("explicit zero counter still produces Some(Usage)");
+        assert_eq!(populated.normalized.get("input_tokens"), Some(&0));
     }
 
     #[tokio::test]

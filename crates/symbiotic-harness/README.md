@@ -1,0 +1,45 @@
+# Symbiotic Harness
+
+`symbiotic-harness` is the thin, credential-free worker CLI and library executed inside isolated Spaceport sandboxes (`POST /agent/streams/harness` over Unix socket HTTP/2 `h2c`). It carries zero outbound provider HTTP clients, TLS stacks, credentials, or SQLite state.
+
+## Security & Workspace Boundary
+
+- **`--allow-shell` isolation:** OS-level containment depends on the outer Spaceport VM/container sandbox. Enable `--allow-shell` only inside isolated sandboxes; when omitted, `run_command` is disabled.
+- **`WorkspaceJail` (`--workspace`):** Canonicalizes the workspace root, blocks `..` traversal, NUL bytes, outside absolute paths, and symlink/dangling-symlink escapes.
+- **Worker MCP tools:**
+  - `read_file` (2 MiB cap, optional 1-based `start_line`/`end_line`).
+  - `write_file` / `edit_file` (2 MiB cap, serialized under a worker file lock, atomic temp-file + `sync_all` + rename, rejects non-regular targets and ambiguous `edit_file` matches).
+  - `list_dir` / `search_files` (incremental frame budgeting, JSON-encoded entries/matches, skips non-UTF-8 / `.git` / `target` in recursive search while reporting counts in metadata).
+  - `run_command` (`--allow-shell` only; `timeout_secs` in `1..=120`, default `30s`; scrubs provider/vault environment variables, caps stdout/stderr at 64 KiB each, runs in an isolated process group killed on timeout or `SIGINT`/`SIGTERM`).
+- **Frame & flag limits:** NDJSON frames are capped at `16 MiB` (`MAX_NDJSON_FRAME_BYTES`, covering 2 MiB JSON-escaped writes). CLI admission caps `--prompt-file` at `4 MiB` and `--json-schema` at `16 MiB` (rejecting JSON `null` schemas locally with `invalid_input` before dialing). Up to `16` concurrent worker MCP tool tasks run per stream (`MAX_CONCURRENT_MCP_TASKS`); excess requests fail fast with `429 worker_too_many_pending_mcp_calls`.
+
+## Usage
+
+Direct against `symbiotic-gateway`:
+
+```sh
+symbiotic-harness run \
+  --socket /var/lib/symbiotic-gateway/run/harness.sock \
+  --workspace /path/to/workspace \
+  --family agy \
+  --mode mcp-bridge \
+  --run-id "run-$(uuidgen)" \
+  --timeout-secs 300 \
+  --prompt "Read hello.txt and summarize"
+```
+
+Inside a Spaceport sandbox (where `spaceport-control` overrides `x-symbiotic-run`):
+
+```sh
+symbiotic-harness run \
+  --socket /run/spaceport/harness/harness.sock \
+  --workspace /workspace \
+  --family agy \
+  --mode mcp-bridge \
+  --allow-shell \
+  --timeout-secs 300 \
+  --json \
+  --prompt "Run tests and fix failures"
+```
+
+Exits `0` only on remote `success` / `end_turn` status, and non-zero on driver failures, timeouts (`invocation_timed_out`), quota/capacity refusals, or local validation errors.
