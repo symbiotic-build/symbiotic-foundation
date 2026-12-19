@@ -1625,7 +1625,11 @@ async fn retry_policy_header_selects_named_table_and_unknown_name_is_local_400()
 
 #[tokio::test]
 async fn throttle_503_and_429_resend_before_first_byte_and_health_counts_codes() {
-    for (status, code) in [(429, "rate_limit_exceeded"), (503, "server_is_overloaded")] {
+    for (status, code) in [
+        (429, "rate_limit_exceeded"),
+        (429, "egress_proxy_unavailable"),
+        (503, "server_is_overloaded"),
+    ] {
         let mut fixture = Fixture::start().await;
         let harness = Harness::start(&fixture, |_| {}).await;
         let caller = harness
