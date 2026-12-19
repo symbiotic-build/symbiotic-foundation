@@ -300,6 +300,14 @@ impl Login {
         })
     }
 
+    /// Install the route's outbound transport before starting renewal.
+    pub(crate) fn set_egress_proxy(&mut self, proxy: Option<&str>) -> Result<()> {
+        let bridge = crate::unix_egress::bridge(proxy).map_err(|_| UNAVAILABLE)?;
+        self.http.client = Http::client(bridge.as_ref())?;
+        self.http._egress_bridge = bridge;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn test_transport(&mut self, base: &str, timeout: Duration) {
         self.http.client = Client::builder()
@@ -793,23 +801,30 @@ enum ExchangeError {
 }
 struct Http {
     client: Client,
+    _egress_bridge: Option<crate::cli::egress_bridge::EgressBridge>,
     #[cfg(test)]
     wire_base: Option<String>,
 }
 impl Http {
     fn new() -> Result<Self> {
         Ok(Self {
-            client: Client::builder()
+            client: Self::client(None)?,
+            _egress_bridge: None,
+            #[cfg(test)]
+            wire_base: None,
+        })
+    }
+    fn client(bridge: Option<&crate::cli::egress_bridge::EgressBridge>) -> Result<Client> {
+        crate::unix_egress::client(
+            Client::builder()
                 .https_only(true)
                 .retry(reqwest::retry::never())
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|_| UNAVAILABLE)?,
-            #[cfg(test)]
-            wire_base: None,
-        })
+                .timeout(Duration::from_secs(30)),
+            bridge,
+        )
+        .map_err(|_| UNAVAILABLE)
     }
     fn allowed(url: &str, family: LoginFamily) -> Result<Url> {
         let url = Url::parse(url).map_err(|_| UNAVAILABLE)?;
@@ -964,6 +979,43 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const LIMIT: usize = 1024 * 1024;
+    #[tokio::test]
+    async fn expired_login_uses_unix_connect_and_rejects_proxy_failure() {
+        crate::protect_process().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("login");
+        let socket = dir.path().join("egress.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        install(
+            &path,
+            &stored(LoginFamily::XaiGrok, now().unwrap() - 1),
+            false,
+            LIMIT,
+        )
+        .unwrap();
+        let mut login = Login::open(&path, LoginFamily::XaiGrok, LIMIT).unwrap();
+        login
+            .set_egress_proxy(Some(&format!("unix://{}", socket.display())))
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let (mut unix, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(unix.read_u8().await.unwrap());
+            }
+            assert!(
+                String::from_utf8_lossy(&head).starts_with("CONNECT auth.x.ai:443 HTTP/1.1\r\n")
+            );
+            unix.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(login.request().await.is_err());
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     struct Fixture {
         base: String,
         requests: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
@@ -1084,6 +1136,7 @@ mod tests {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap(),
+            _egress_bridge: None,
             wire_base: Some(fixture.base.clone()),
         };
         login

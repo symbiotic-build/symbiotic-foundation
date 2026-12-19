@@ -69,6 +69,9 @@ type Result<T> = std::result::Result<T, GatewayError>;
 pub struct PassthroughConfig {
     /// Socket in a provisioned owner-only directory.
     pub socket_path: PathBuf,
+    /// Optional Spaceport Unix HTTP CONNECT socket for all routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy: Option<String>,
     /// Optional separate socket for a forwarder with trusted run identities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarder: Option<ForwarderConfig>,
@@ -142,6 +145,9 @@ pub struct PassthroughRoute {
     pub path: String,
     /// Exact HTTPS destination; never caller supplied.
     pub destination: String,
+    /// Optional override of `passthrough.egress_proxy` for this route and login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy: Option<String>,
     /// Renewable login or exact static key file.
     pub secret: SecretSource,
     /// Supported response event dialect.
@@ -268,6 +274,13 @@ pub(crate) type ScopePolicyMap = HashMap<String, (usize, Option<u32>, u64)>;
 
 pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
     let pass = &config.passthrough;
+    if pass
+        .egress_proxy
+        .as_deref()
+        .is_some_and(|raw| !crate::unix_egress::valid(raw))
+    {
+        return Err(GatewayError::InvalidRequest);
+    }
     let forwarded = |route: &PassthroughRoute| {
         pass.forwarder
             .as_ref()
@@ -331,7 +344,17 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
     let mut names = HashSet::new();
     let mut paths = HashSet::new();
     let mut policies = HashMap::new();
+    let mut login_proxies = HashMap::new();
     for route in &pass.routes {
+        if let SecretSource::LoginFile { path, family } = &route.secret {
+            let proxy = route.egress_proxy.as_ref().or(pass.egress_proxy.as_ref());
+            if login_proxies
+                .insert(path, (*family, proxy))
+                .is_some_and(|previous| previous != (*family, proxy))
+            {
+                return Err(GatewayError::InvalidRequest);
+            }
+        }
         if route.name.is_empty()
             || route.name.len() > 128
             || !route
@@ -343,6 +366,10 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
             || route.tenant.trim().is_empty()
             || route.account.trim().is_empty()
             || !path_valid(&route.path)
+            || route
+                .egress_proxy
+                .as_deref()
+                .is_some_and(|raw| !crate::unix_egress::valid(raw))
             || route.max_request_bytes == 0
             || route.max_response_bytes == 0
             || route.max_held_event_bytes == 0
@@ -427,6 +454,7 @@ struct Route {
     account: AccountAdmission,
     credential: Credential,
     client: reqwest::Client,
+    _egress_bridge: Option<crate::cli::egress_bridge::EgressBridge>,
     retries: AccountRetries,
     seen: Mutex<SeenSessions>,
     health: Arc<Mutex<RouteActivity>>,
@@ -450,13 +478,18 @@ impl Passthrough {
     ) -> Result<Self> {
         let pass = &config.passthrough;
         let changed = Arc::new(Notify::new());
-        let mut logins: HashMap<PathBuf, (LoginFamily, Arc<Login>)> = HashMap::new();
+        let mut logins: HashMap<PathBuf, (LoginFamily, Option<String>, Arc<Login>)> =
+            HashMap::new();
         let mut routes = Vec::new();
         let mut retry_accounts: HashMap<String, Arc<std::sync::atomic::AtomicU32>> = HashMap::new();
         let mut session_accounts: HashMap<String, Arc<session::SessionAdmission>> = HashMap::new();
         let mut concurrency_accounts: HashMap<String, Arc<session::AccountConcurrency>> =
             HashMap::new();
         for config_route in &pass.routes {
+            let proxy = config_route
+                .egress_proxy
+                .as_ref()
+                .or(pass.egress_proxy.as_ref());
             let account = runtime
                 .account_admission(
                     &config_route.identity(),
@@ -468,20 +501,21 @@ impl Passthrough {
                 SecretSource::LoginFile { path, family } => {
                     let entry = match logins.entry(path.clone()) {
                         std::collections::hash_map::Entry::Occupied(entry) => {
-                            if entry.get().0 != *family {
+                            if entry.get().0 != *family || entry.get().1.as_ref() != proxy {
                                 return Err(GatewayError::InvalidRequest);
                             }
                             entry.into_mut()
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             let mut login = Login::open(path, *family, config.max_secret_bytes)?;
+                            login.set_egress_proxy(proxy.map(String::as_str))?;
                             login.notifications = changed.clone();
                             let login = Arc::new(login);
                             login.start_proactive_renewal()?;
-                            entry.insert((*family, login))
+                            entry.insert((*family, proxy.cloned(), login))
                         }
                     };
-                    Credential::Login(entry.1.clone())
+                    Credential::Login(entry.2.clone())
                 }
                 SecretSource::OwnerOnlyFile { .. } => {
                     let bytes = config_route.secret.load(config.max_secret_bytes)?;
@@ -496,20 +530,24 @@ impl Passthrough {
                     Credential::Static(key)
                 }
             };
-            let client = reqwest::Client::builder()
-                .https_only(true)
-                .read_timeout(Duration::from_secs(config_route.idle_timeout_seconds))
-                .connect_timeout(Duration::from_secs(config_route.idle_timeout_seconds))
-                .no_gzip()
-                .no_brotli()
-                .no_deflate()
-                .no_zstd()
-                .http1_only()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
+            let egress_bridge = crate::unix_egress::bridge(proxy.map(String::as_str))
                 .map_err(|_| GatewayError::StateUnavailable)?;
+            let client = crate::unix_egress::client(
+                reqwest::Client::builder()
+                    .https_only(true)
+                    .read_timeout(Duration::from_secs(config_route.idle_timeout_seconds))
+                    .connect_timeout(Duration::from_secs(config_route.idle_timeout_seconds))
+                    .no_gzip()
+                    .no_brotli()
+                    .no_deflate()
+                    .no_zstd()
+                    .http1_only()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never()),
+                egress_bridge.as_ref(),
+            )
+            .map_err(|_| GatewayError::StateUnavailable)?;
             let scope = symbiotic_ai_runtime::account_scope(
                 &config_route.identity(),
                 config_route.account_sharing_key.as_ref(),
@@ -534,6 +572,7 @@ impl Passthrough {
                 account,
                 credential,
                 client,
+                _egress_bridge: egress_bridge,
                 retries,
                 seen: Default::default(),
                 health: Default::default(),
