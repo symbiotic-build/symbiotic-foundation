@@ -175,8 +175,8 @@ failing binary or invalid JSON report exits non-zero.
 
 ## Request records and the quota gate
 
-Every upstream attempt produces one record when that attempt ends, including
-failures and continuations. On the owner socket, attempt 1 uses the caller's `x-symbiotic-request-id`;
+When `core_socket_path` is configured, every upstream attempt produces one record when that attempt ends, including
+failures and continuations. (Standalone HTTP passthrough without `core_socket_path` skips writing request, listing, and quota-refusal records.) On the owner socket, attempt 1 uses the caller's `x-symbiotic-request-id`;
 attempt n ≥ 2 uses `<request_id>.<n>`. Requests without a caller id receive a generated
 `local-<uuid>` id (for example, `local-550e8400-e29b-41d4-a716-446655440000` for attempt 1
 and `local-550e8400-e29b-41d4-a716-446655440000.2` for retry 2; Gateway emits
@@ -187,7 +187,7 @@ or keeps the whole caller id when it has no hyphen. Callers needing a determinis
 before dispatch produces one local record. A quota refusal before a later attempt
 uses that attempt's numbered id. Unmatched requests produce none. A job's cost in
 the core is the sum of its attempts' records, so a retried or continued answer is
-counted once per upstream call. For manual HTTP passthrough receipt lookup and
+counted once per upstream call. For manual HTTP passthrough receipt lookup (which requires `core_socket_path` to be configured; standalone HTTP passthrough saves no request records) and
 deduplication by `job_id` (using the recorded passthrough `job_id` as `RUN_ID`)
 or exact attempt `request_id` (caller `x-symbiotic-request-id`, generated `local-<uuid>`,
 forwarder `<identity>-<32-hex-uuid>`, or retry `.<n>`), see **Procedure A** and
@@ -244,7 +244,7 @@ marked `exhausted`, closes the gate unless the core's latest budget permits
 not refuse. A passed reset time opens the gate, and an `over_limit_allowed`
 answer lapses with the reset of the window it answered, so a later window at
 100 % refuses again even while the core is unreachable. Closed gates return local
-HTTP 402 with `quota_exhausted`; every quota refusal also records
+HTTP 402 with `quota_exhausted`; when `core_socket_path` is configured, every quota refusal also records
 `refused: "quota_exhausted"` and null usage. Every gate transition logs the
 account, reading name and reason.
 
