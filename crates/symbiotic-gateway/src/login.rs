@@ -261,6 +261,15 @@ impl Login {
     /// Open a protected, bounded store and take its nonblocking lifetime lock.
     /// A set renewal fence opens in `login_required` and never exchanges a token.
     pub fn open(path: &Path, family: LoginFamily, max_secret_bytes: usize) -> Result<Self> {
+        Self::open_with_proxy(path, family, max_secret_bytes, None)
+    }
+
+    pub(crate) fn open_with_proxy(
+        path: &Path,
+        family: LoginFamily,
+        max_secret_bytes: usize,
+        proxy: Option<&str>,
+    ) -> Result<Self> {
         crate::process_security::require_protection().map_err(|_| UNAVAILABLE)?;
         if max_secret_bytes == 0 {
             return Err(UNAVAILABLE);
@@ -294,7 +303,7 @@ impl Login {
                 generation: 0,
                 retry_renewal: false,
             }),
-            http: Http::new()?,
+            http: Http::new(proxy)?,
             #[cfg(test)]
             fail_install: std::sync::atomic::AtomicBool::new(false),
         })
@@ -793,23 +802,31 @@ enum ExchangeError {
 }
 struct Http {
     client: Client,
+    _egress_bridge: Option<crate::cli::egress_bridge::EgressBridge>,
     #[cfg(test)]
     wire_base: Option<String>,
 }
 impl Http {
-    fn new() -> Result<Self> {
+    fn new(proxy: Option<&str>) -> Result<Self> {
+        let bridge = crate::unix_egress::bridge(proxy).map_err(|_| UNAVAILABLE)?;
         Ok(Self {
-            client: Client::builder()
+            client: Self::client(bridge.as_ref())?,
+            _egress_bridge: bridge,
+            #[cfg(test)]
+            wire_base: None,
+        })
+    }
+    fn client(bridge: Option<&crate::cli::egress_bridge::EgressBridge>) -> Result<Client> {
+        crate::unix_egress::client(
+            Client::builder()
                 .https_only(true)
                 .retry(reqwest::retry::never())
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|_| UNAVAILABLE)?,
-            #[cfg(test)]
-            wire_base: None,
-        })
+                .timeout(Duration::from_secs(30)),
+            bridge,
+        )
+        .map_err(|_| UNAVAILABLE)
     }
     fn allowed(url: &str, family: LoginFamily) -> Result<Url> {
         let url = Url::parse(url).map_err(|_| UNAVAILABLE)?;
@@ -964,6 +981,46 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const LIMIT: usize = 1024 * 1024;
+    #[tokio::test]
+    async fn expired_login_uses_unix_connect_and_rejects_proxy_failure() {
+        crate::protect_process().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("login");
+        let socket = dir.path().join("egress.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        install(
+            &path,
+            &stored(LoginFamily::XaiGrok, now().unwrap() - 1),
+            false,
+            LIMIT,
+        )
+        .unwrap();
+        let login = Login::open_with_proxy(
+            &path,
+            LoginFamily::XaiGrok,
+            LIMIT,
+            Some(&format!("unix://{}", socket.display())),
+        )
+        .unwrap();
+        let task = tokio::spawn(async move {
+            let (mut unix, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(unix.read_u8().await.unwrap());
+            }
+            assert!(
+                String::from_utf8_lossy(&head).starts_with("CONNECT auth.x.ai:443 HTTP/1.1\r\n")
+            );
+            unix.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(login.request().await.is_err());
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     struct Fixture {
         base: String,
         requests: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
@@ -1084,6 +1141,7 @@ mod tests {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap(),
+            _egress_bridge: None,
             wire_base: Some(fixture.base.clone()),
         };
         login
