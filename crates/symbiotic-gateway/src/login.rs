@@ -261,6 +261,15 @@ impl Login {
     /// Open a protected, bounded store and take its nonblocking lifetime lock.
     /// A set renewal fence opens in `login_required` and never exchanges a token.
     pub fn open(path: &Path, family: LoginFamily, max_secret_bytes: usize) -> Result<Self> {
+        Self::open_with_proxy(path, family, max_secret_bytes, None)
+    }
+
+    pub(crate) fn open_with_proxy(
+        path: &Path,
+        family: LoginFamily,
+        max_secret_bytes: usize,
+        proxy: Option<&str>,
+    ) -> Result<Self> {
         crate::process_security::require_protection().map_err(|_| UNAVAILABLE)?;
         if max_secret_bytes == 0 {
             return Err(UNAVAILABLE);
@@ -294,18 +303,10 @@ impl Login {
                 generation: 0,
                 retry_renewal: false,
             }),
-            http: Http::new()?,
+            http: Http::new(proxy)?,
             #[cfg(test)]
             fail_install: std::sync::atomic::AtomicBool::new(false),
         })
-    }
-
-    /// Install the route's outbound transport before starting renewal.
-    pub(crate) fn set_egress_proxy(&mut self, proxy: Option<&str>) -> Result<()> {
-        let bridge = crate::unix_egress::bridge(proxy).map_err(|_| UNAVAILABLE)?;
-        self.http.client = Http::client(bridge.as_ref())?;
-        self.http._egress_bridge = bridge;
-        Ok(())
     }
 
     #[cfg(test)]
@@ -806,10 +807,11 @@ struct Http {
     wire_base: Option<String>,
 }
 impl Http {
-    fn new() -> Result<Self> {
+    fn new(proxy: Option<&str>) -> Result<Self> {
+        let bridge = crate::unix_egress::bridge(proxy).map_err(|_| UNAVAILABLE)?;
         Ok(Self {
-            client: Self::client(None)?,
-            _egress_bridge: None,
+            client: Self::client(bridge.as_ref())?,
+            _egress_bridge: bridge,
             #[cfg(test)]
             wire_base: None,
         })
@@ -993,10 +995,13 @@ mod tests {
             LIMIT,
         )
         .unwrap();
-        let mut login = Login::open(&path, LoginFamily::XaiGrok, LIMIT).unwrap();
-        login
-            .set_egress_proxy(Some(&format!("unix://{}", socket.display())))
-            .unwrap();
+        let login = Login::open_with_proxy(
+            &path,
+            LoginFamily::XaiGrok,
+            LIMIT,
+            Some(&format!("unix://{}", socket.display())),
+        )
+        .unwrap();
         let task = tokio::spawn(async move {
             let (mut unix, _) = listener.accept().await.unwrap();
             let mut head = Vec::new();

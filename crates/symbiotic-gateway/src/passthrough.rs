@@ -346,14 +346,13 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
     let mut policies = HashMap::new();
     let mut login_proxies = HashMap::new();
     for route in &pass.routes {
-        if let SecretSource::LoginFile { path, family } = &route.secret {
-            let proxy = route.egress_proxy.as_ref().or(pass.egress_proxy.as_ref());
-            if login_proxies
+        let proxy = route.egress_proxy.as_ref().or(pass.egress_proxy.as_ref());
+        if let SecretSource::LoginFile { path, family } = &route.secret
+            && login_proxies
                 .insert(path, (*family, proxy))
                 .is_some_and(|previous| previous != (*family, proxy))
-            {
-                return Err(GatewayError::InvalidRequest);
-            }
+        {
+            return Err(GatewayError::InvalidRequest);
         }
         if route.name.is_empty()
             || route.name.len() > 128
@@ -389,6 +388,11 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
                         && r.stream == route.stream
                         && r.method == route.method
                         && forwarded(r) == forwarded(route)
+                        && (proxy.is_none()
+                            || r.egress_proxy
+                                .as_ref()
+                                .or(pass.egress_proxy.as_ref())
+                                .is_some())
                 })
             })
             || route.new_session.as_ref().is_some_and(|c| {
@@ -507,8 +511,12 @@ impl Passthrough {
                             entry.into_mut()
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            let mut login = Login::open(path, *family, config.max_secret_bytes)?;
-                            login.set_egress_proxy(proxy.map(String::as_str))?;
+                            let mut login = Login::open_with_proxy(
+                                path,
+                                *family,
+                                config.max_secret_bytes,
+                                proxy.map(String::as_str),
+                            )?;
                             login.notifications = changed.clone();
                             let login = Arc::new(login);
                             login.start_proactive_renewal()?;

@@ -27,6 +27,7 @@ The JSON configuration refuses unknown fields and has no `version` field:
   `egress_proxy` is `unix:///absolute/socket/path` only; each route may override it.
   The same effective proxy carries the route's provider requests and login token
   refreshes through HTTP CONNECT. An absent proxy preserves direct egress.
+  Routes sharing a login file must use the same effective `egress_proxy`.
   Invalid paths fail configuration validation. A missing socket or rejected CONNECT
   fails the request without falling back to direct egress. TLS certificate and SNI
   checks still use the original upstream hostname.

@@ -46,6 +46,17 @@ struct Failure {
     new_session: bool,
 }
 impl Failure {
+    fn proxy() -> Self {
+        Self {
+            status: 502,
+            code: "egress_proxy_unavailable".into(),
+            class: ErrorClass::Final,
+            headers: HeaderMap::new(),
+            event: None,
+            message: None,
+            new_session: false,
+        }
+    }
     fn network(code: &str, headers: Option<&HeaderMap>) -> Self {
         Self {
             status: 502,
@@ -849,6 +860,7 @@ impl Passthrough {
                 observed: sent.as_ref().ok().map(|r| r.status().as_u16()),
             };
             let failure = match sent {
+                Err(error) if crate::unix_egress::proxy_connect_failed(&error) => Failure::proxy(),
                 Err(_) => Failure::network("network", None),
                 Ok(mut response) => {
                     wait.record_status = Some(response.status().as_u16());
@@ -1028,6 +1040,7 @@ impl Passthrough {
                 policy.extend(named.clone());
             }
             let decision = if failure.code == model::DiagnosticCode::ProviderBalanceExhausted.code()
+                || failure.code == "egress_proxy_unavailable"
             {
                 log.warn(
                     &failure.code,
@@ -1093,8 +1106,9 @@ impl Passthrough {
                         ));
                         let code = if failure.code
                             == model::DiagnosticCode::ProviderBalanceExhausted.code()
+                            || failure.code == "egress_proxy_unavailable"
                         {
-                            model::DiagnosticCode::ProviderBalanceExhausted.code()
+                            failure.code.as_str()
                         } else {
                             "upstream_status"
                         };
