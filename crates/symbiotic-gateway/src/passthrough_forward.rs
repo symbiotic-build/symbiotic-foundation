@@ -194,13 +194,15 @@ impl RequestLog {
                 usage: self.usage.take(),
                 meter,
             };
-            match serde_json::to_string(&record) {
-                Ok(body) => records.outbox.insert(request_id, body),
-                Err(_) => tracing::error!(
-                    code = "outbox_write_failed",
-                    request_id = self.request_id,
-                    "request record encoding failed"
-                ),
+            if records.has_core() {
+                match serde_json::to_string(&record) {
+                    Ok(body) => records.outbox.insert(request_id, body),
+                    Err(_) => tracing::error!(
+                        code = "outbox_write_failed",
+                        request_id = self.request_id,
+                        "request record encoding failed"
+                    ),
+                }
             }
         }
     }

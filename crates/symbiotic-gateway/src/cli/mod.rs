@@ -162,7 +162,8 @@ pub(crate) fn validate(
         || !cli.runtime_root.is_absolute()
         || cli.max_connections == 0
         || cli.max_connections > Semaphore::MAX_PERMITS
-        || cli.socket_path == config.core_socket_path
+        || config.core_socket_path.is_none()
+        || config.core_socket_path.as_deref() == Some(cli.socket_path.as_path())
         || cli.socket_path == config.passthrough.socket_path
         || config
             .passthrough
