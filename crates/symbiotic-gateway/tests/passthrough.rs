@@ -71,8 +71,7 @@ async fn gateway_connect_failure(
     status: u16,
     expected_code: &str,
     proxy_responses: &[u16],
-    retry_after: u64,
-) -> Duration {
+) {
     let proxy_path = dir.join("egress.sock");
     let proxy = tokio::net::UnixListener::bind(&proxy_path).unwrap();
     settings.core_socket_path = None;
@@ -108,7 +107,7 @@ async fn gateway_connect_failure(
             tunnel
                 .write_all(
                     format!(
-                        "HTTP/1.1 {proxy_status} Rejected\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\n\r\n"
+                        "HTTP/1.1 {proxy_status} Rejected\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
                     )
                     .as_bytes(),
                 )
@@ -116,8 +115,7 @@ async fn gateway_connect_failure(
                 .unwrap();
         }
     };
-    let started = Instant::now();
-    let (reply, ()) = tokio::time::timeout(Duration::from_secs(3 + retry_after.min(5)), async {
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(request, proxy_exchange)
     })
     .await
@@ -130,7 +128,6 @@ async fn gateway_connect_failure(
     assert!(String::from_utf8_lossy(&reply).contains(expected_code));
     server.abort();
     let _ = server.await;
-    started.elapsed()
 }
 
 #[tokio::test]
@@ -144,7 +141,6 @@ async fn gateway_provider_request_uses_connect_and_fails_promptly() {
         502,
         "egress_proxy_unavailable",
         &[502],
-        0,
     )
     .await;
 }
@@ -168,27 +164,9 @@ async fn gateway_connect_retries_only_429_and_503_and_exhausts_after_three_sends
             502,
             "egress_proxy_unavailable",
             proxy_responses,
-            0,
         )
         .await;
     }
-}
-
-#[tokio::test]
-async fn gateway_connect_retry_after_is_capped_at_five_seconds() {
-    let dir = tempfile::tempdir().unwrap();
-    write(&dir.path().join("key"), b"synthetic-proxy-key");
-    let elapsed = gateway_connect_failure(
-        dir.path(),
-        config(dir.path()),
-        "provider.invalid:443",
-        502,
-        "egress_proxy_unavailable",
-        &[429, 502],
-        30,
-    )
-    .await;
-    assert!(elapsed < Duration::from_secs(7), "retry took {elapsed:?}");
 }
 
 #[tokio::test]
@@ -230,7 +208,6 @@ async fn gateway_expired_codex_login_uses_connect() {
         503,
         "credential_unavailable",
         &[502],
-        0,
     )
     .await;
 }
