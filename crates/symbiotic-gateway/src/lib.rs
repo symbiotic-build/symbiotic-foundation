@@ -31,8 +31,10 @@ pub struct GatewayConfig {
     pub log: Option<String>,
     /// Owner-only runtime directory with the existing account admission database.
     pub state_dir: PathBuf,
-    /// Absolute Unix socket path of the core service; it may be offline.
-    pub core_socket_path: PathBuf,
+    /// Optional absolute Unix socket path of the core service; omit or set `null` to run
+    /// without core record shipping or budget refreshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_socket_path: Option<PathBuf>,
     /// Finite upper bound on each secret.
     pub max_secret_bytes: usize,
     /// Maximum HTTP request header bytes.
