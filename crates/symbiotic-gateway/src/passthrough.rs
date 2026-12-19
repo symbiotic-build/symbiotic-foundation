@@ -276,23 +276,25 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
     if pass.forwarder.as_ref().is_some_and(|f| {
         !f.socket_path.is_absolute()
             || f.socket_path.parent() == pass.socket_path.parent()
-            || [
-                &config.state_dir,
-                &config.core_socket_path,
-                &pass.socket_path,
-            ]
-            .into_iter()
-            .chain(pass.health_path.iter())
-            .chain(pass.routes.iter().map(|r| match &r.secret {
-                SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } => path,
-            }))
-            .any(|p| p == &f.socket_path)
+            || [&config.state_dir, &pass.socket_path]
+                .into_iter()
+                .chain(config.core_socket_path.iter())
+                .chain(pass.health_path.iter())
+                .chain(pass.routes.iter().map(|r| match &r.secret {
+                    SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } => {
+                        path
+                    }
+                }))
+                .any(|p| p == &f.socket_path)
             || f.tenant.trim().is_empty()
             || !pass.routes.iter().any(forwarded)
     }) {
         return Err(GatewayError::InvalidRequest);
     }
-    if !config.core_socket_path.is_absolute()
+    if config
+        .core_socket_path
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
         || !pass.socket_path.is_absolute()
         || pass.max_connections == 0
         || pass.max_connections > Semaphore::MAX_PERMITS

@@ -105,7 +105,7 @@ async fn request_records_responses_stream_keeps_both_usage_parts_and_weekly_mete
     let mut core = FakeCore::start(&dir.path().join("core.sock"), false).await;
     let mut provider = Fixture::start().await;
     let harness = Harness::start(&provider, |c| {
-        c.core_socket_path = dir.path().join("core.sock")
+        c.core_socket_path = Some(dir.path().join("core.sock"))
     })
     .await;
     let caller = harness
@@ -179,7 +179,7 @@ async fn request_records_chat_stream_and_json_keep_unknown_usage_and_absent_fiel
         let mut provider = Fixture::start().await;
         let harness = Harness::start(&provider, |c| {
             chat_config(c);
-            c.core_socket_path = dir.path().join("core.sock");
+            c.core_socket_path = Some(dir.path().join("core.sock"));
         })
         .await;
         let caller = harness
@@ -291,7 +291,7 @@ async fn request_records_weekly_exhaustion_refuses_without_upstream_until_core_a
     let mut core = FakeCore::start(&dir.path().join("core.sock"), false).await;
     let mut provider = Fixture::start().await;
     let harness = Harness::start(&provider, |c| {
-        c.core_socket_path = dir.path().join("core.sock")
+        c.core_socket_path = Some(dir.path().join("core.sock"))
     })
     .await;
     let caller = harness
@@ -379,7 +379,7 @@ async fn request_records_conflict_is_deleted_without_blocking_the_next_row() {
     let mut core = FakeCore::start(&dir.path().join("core.sock"), true).await;
     let mut provider = Fixture::start().await;
     let harness = Harness::start(&provider, |c| {
-        c.core_socket_path = dir.path().join("core.sock")
+        c.core_socket_path = Some(dir.path().join("core.sock"))
     })
     .await;
     for id in ["job-1", "job-2"] {
@@ -487,7 +487,7 @@ async fn request_records_core_outage_survives_restart_and_drains_in_order() {
         },
         current_uid(),
     ));
-    let mut core = FakeCore::start(&settings.core_socket_path, false).await;
+    let mut core = FakeCore::start(settings.core_socket_path.as_deref().unwrap(), false).await;
     assert_eq!(core.next().await["request_id"], "job-1");
     assert_eq!(core.next().await["request_id"], "job-2");
     empty_outbox(&restarted).await;
@@ -507,14 +507,21 @@ async fn request_records_core_outage_survives_restart_and_drains_in_order() {
 }
 
 #[test]
-fn request_records_state_configuration_requires_core_path_and_exact_decimal_allowance() {
+fn request_records_state_configuration_accepts_missing_core_path_and_checks_absolute() {
     let directory = tempfile::tempdir().unwrap();
     let settings = config(directory.path());
     let mut missing = serde_json::to_value(&settings).unwrap();
     missing.as_object_mut().unwrap().remove("core_socket_path");
-    assert!(serde_json::from_value::<GatewayConfig>(missing).is_err());
+    let parsed: GatewayConfig = serde_json::from_value(missing).unwrap();
+    assert!(parsed.core_socket_path.is_none());
+    parsed.validate_routes().unwrap();
+    let mut null_core = serde_json::to_value(&settings).unwrap();
+    null_core["core_socket_path"] = json!(null);
+    let parsed_null: GatewayConfig = serde_json::from_value(null_core).unwrap();
+    assert!(parsed_null.core_socket_path.is_none());
+    parsed_null.validate_routes().unwrap();
     let mut relative = settings.clone();
-    relative.core_socket_path = "relative.sock".into();
+    relative.core_socket_path = Some("relative.sock".into());
     assert_eq!(
         relative.validate_routes(),
         Err(GatewayError::InvalidRequest)
@@ -938,7 +945,7 @@ async fn request_records_exhausted_deepseek_budget_still_dispatches() {
     let mut provider = Fixture::start().await;
     let harness = Harness::start(&provider, |c| {
         chat_config(c);
-        c.core_socket_path = dir.path().join("core.sock");
+        c.core_socket_path = Some(dir.path().join("core.sock"));
     })
     .await;
     let caller = harness.connect("/v1/chat/completions", b"{}", "").await;
@@ -961,7 +968,7 @@ async fn request_records_allowance_lapses_and_new_window_exhaustion_refuses() {
     *core.budgets.lock().unwrap() = vec![budget(true, now, reset)];
     let mut provider = Fixture::start().await;
     let harness = Harness::start(&provider, |c| {
-        c.core_socket_path = dir.path().join("core.sock");
+        c.core_socket_path = Some(dir.path().join("core.sock"));
     })
     .await;
     let caller = harness.connect("/v1/responses", b"{}", "").await;
@@ -1001,7 +1008,7 @@ async fn request_records_newest_core_reading_then_permission_and_reset_control_d
     let mut core = FakeCore::start(&dir.path().join("core.sock"), false).await;
     let mut provider = Fixture::start().await;
     let harness = Harness::start(&provider, |c| {
-        c.core_socket_path = dir.path().join("core.sock");
+        c.core_socket_path = Some(dir.path().join("core.sock"));
     })
     .await;
     let now = harness.process.inner.passthrough.now();
@@ -1098,7 +1105,7 @@ async fn request_records_restart_offline_restores_exhaustion_and_core_permission
         let mut core = FakeCore::start(&dir.path().join("core.sock"), false).await;
         let mut provider = Fixture::start().await;
         let mut harness = Harness::start(&provider, |c| {
-            c.core_socket_path = dir.path().join("core.sock");
+            c.core_socket_path = Some(dir.path().join("core.sock"));
         })
         .await;
         let now = harness.process.inner.passthrough.now();
@@ -1372,7 +1379,7 @@ async fn open_http_gate_returns_without_waiting_on_native_refresh_lock() {
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
     )
     .unwrap();
-    let listener = UnixListener::bind(&cfg.core_socket_path).unwrap();
+    let listener = UnixListener::bind(cfg.core_socket_path.as_deref().unwrap()).unwrap();
     let (second_entered_tx, second_entered_rx) = oneshot::channel::<()>();
     let (second_release_tx, second_release_rx) = oneshot::channel::<()>();
     let entered_slot = Arc::new(Mutex::new(Some(second_entered_tx)));
@@ -1452,7 +1459,7 @@ async fn http_gate_waits_for_in_flight_initial_core_lookup_before_admitting() {
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
     )
     .unwrap();
-    let listener = UnixListener::bind(&cfg.core_socket_path).unwrap();
+    let listener = UnixListener::bind(cfg.core_socket_path.as_deref().unwrap()).unwrap();
     let (entered_tx, entered_rx) = oneshot::channel::<()>();
     let (release_tx, release_rx) = oneshot::channel::<()>();
     let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
@@ -1604,6 +1611,42 @@ async fn failed_gate_write_recovers_on_identical_core_reading_and_survives_offli
         "identical Core reading after storage recovery must persist exhaustion across offline restart"
     );
     assert!(reopened.closed_native("tenant/account").await.unwrap());
+}
+
+#[tokio::test]
+async fn request_records_run_without_core_socket_persists_local_gate_and_skips_drain() {
+    let mut provider = Fixture::start().await;
+    let mut harness = Harness::start(&provider, |c| c.core_socket_path = None).await;
+    let cfg = harness.process.config().clone();
+    assert!(cfg.core_socket_path.is_none());
+
+    let caller = harness
+        .connect(
+            "/v1/responses",
+            br#"{"model":"requested-model"}"#,
+            "x-symbiotic-request-id: standalone-1\r\n",
+        )
+        .await;
+    let reset = Utc::now() + chrono::Duration::days(1);
+    provider
+        .next()
+        .await
+        .reply
+        .send(responses_reply(100, reset.timestamp()))
+        .ok()
+        .unwrap();
+    assert_eq!(decoded(&read(caller).await).0, 200);
+    harness.stop.take().unwrap().send(()).unwrap();
+    (&mut harness.task).await.unwrap().unwrap();
+
+    let outbox = crate::outbox::Outbox::open(&cfg.state_dir).unwrap();
+    assert!(outbox.first().await.unwrap().is_none());
+    drop(outbox);
+
+    let reopened = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    assert!(!reopened.has_core());
+    reopened.run().await.unwrap();
+    assert!(reopened.is_closed("tenant/account").unwrap());
 }
 
 #[path = "quota_usage_tests.rs"]
