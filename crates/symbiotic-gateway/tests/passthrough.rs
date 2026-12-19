@@ -14,6 +14,38 @@ fn config(dir: &std::path::Path) -> GatewayConfig {
     serde_json::from_value(json!({"state_dir":dir.join("state"),"core_socket_path":dir.join("core.sock"),"max_secret_bytes":4096,"max_header_bytes":8388608,"io_timeout_seconds":2,"passthrough":{"socket_path":dir.join("pass.sock"),"health_path":dir.join("health.json"),"max_connections":8,"routes":[{"name":"responses","tenant":"tenant","account":"account","account_sharing_key":null,"method":"post","path":"/v1/responses","destination":"https://provider.invalid/answer","secret":{"backend":"owner_only_file","path":dir.join("key")},"stream":"openai_responses","forward_headers":["content-type"],"return_headers":["x-codex-turn-state"],"max_request_bytes":4096,"max_response_bytes":4096,"max_in_flight":2,"requests_per_minute":null,"idle_timeout_seconds":1}]}})).unwrap()
 }
 #[test]
+fn passthrough_unix_egress_proxy_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    for value in [
+        "unix:///run/spaceport/egress/mom-router.sock",
+        "unix:///tmp/proxy.sock",
+    ] {
+        config.passthrough.routes[0].egress_proxy = None;
+        config.passthrough.egress_proxy = Some(value.into());
+        assert_eq!(config.validate_routes(), Ok(()));
+        config.passthrough.routes[0].egress_proxy = Some(value.into());
+        assert_eq!(config.validate_routes(), Ok(()));
+    }
+    for value in [
+        "unix://relative.sock",
+        "unix:///",
+        "unix:////tmp/proxy.sock",
+        "unix:///tmp/../proxy.sock",
+        "unix:///tmp/proxy.sock?x=1",
+        "http://127.0.0.1:8080",
+        "https://proxy.example",
+        "socks5://proxy.example",
+    ] {
+        config.passthrough.routes[0].egress_proxy = None;
+        config.passthrough.egress_proxy = Some(value.into());
+        assert!(config.validate_routes().is_err(), "accepted {value}");
+        config.passthrough.egress_proxy = None;
+        config.passthrough.routes[0].egress_proxy = Some(value.into());
+        assert!(config.validate_routes().is_err(), "accepted route {value}");
+    }
+}
+#[test]
 fn passthrough_contract_validation_refuses_ambiguous_routes_destinations_and_limits_without_io() {
     let dir = tempfile::tempdir().unwrap();
     let good = config(dir.path());

@@ -93,26 +93,32 @@ impl Drop for EgressBridge {
 }
 
 impl EgressBridge {
-    pub(crate) async fn start(socket_path: PathBuf, route_label: String) -> Result<Self, String> {
+    pub(crate) fn start(socket_path: PathBuf, route_label: String) -> Result<Self, String> {
         if !valid_route_label(&route_label) {
             return Err("invalid spaceport-egress-route label".into());
         }
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|e| format!("egress bridge requires a Tokio runtime: {e}"))?;
 
         let token = Zeroizing::new(Uuid::new_v4().simple().to_string());
         let raw_creds = Zeroizing::new(format!("sp:{}", token.as_str()));
         let encoded = base64::engine::general_purpose::STANDARD.encode(raw_creds.as_bytes());
         let expected_auth = Arc::new(Zeroizing::new(format!("Basic {encoded}")));
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("bind egress bridge: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("configure egress bridge: {e}"))?;
         let port = listener
             .local_addr()
             .map_err(|e| format!("egress bridge local_addr: {e}"))?
             .port();
         let proxy_url = Zeroizing::new(format!("http://sp:{}@127.0.0.1:{port}", token.as_str()));
+        let listener =
+            TcpListener::from_std(listener).map_err(|e| format!("start egress bridge: {e}"))?;
 
-        let accept_task = tokio::spawn(run_accept_loop(
+        let accept_task = runtime.spawn(run_accept_loop(
             listener,
             Arc::new(socket_path),
             expected_auth,
@@ -313,9 +319,13 @@ async fn handle_connect(
         }
     };
 
-    let Ok(mut unix) = UnixStream::connect(&*socket_path as &Path).await else {
-        let _ = write_http_error(&mut tcp, "502 Bad Gateway", &[]).await;
-        return;
+    let mut unix = match UnixStream::connect(&*socket_path as &Path).await {
+        Ok(unix) => unix,
+        Err(error) => {
+            tracing::warn!(%error, "unix egress proxy socket unavailable");
+            let _ = write_http_error(&mut tcp, "502 Bad Gateway", &[]).await;
+            return;
+        }
     };
     if unix.write_all(forwarded_headers.as_bytes()).await.is_err() {
         let _ = write_http_error(&mut tcp, "502 Bad Gateway", &[]).await;
@@ -383,9 +393,7 @@ mod tests {
         assert_ne!(l64_a, l64_b);
 
         let dir = tempfile::tempdir().unwrap();
-        let bridge = EgressBridge::start(dir.path().join("exit.sock"), l64_a)
-            .await
-            .unwrap();
+        let bridge = EgressBridge::start(dir.path().join("exit.sock"), l64_a).unwrap();
         drop(bridge);
     }
 
@@ -432,9 +440,7 @@ mod tests {
             unix.write_all(b"pong").await.unwrap();
         });
 
-        let bridge = EgressBridge::start(sock_path, "cli-agy".into())
-            .await
-            .unwrap();
+        let bridge = EgressBridge::start(sock_path, "cli-agy".into()).unwrap();
         let stripped = bridge.proxy_url().strip_prefix("http://").unwrap();
         let (creds, addr) = stripped.split_once('@').unwrap();
         let auth = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
@@ -475,9 +481,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
         listener.set_nonblocking(true).unwrap();
 
-        let bridge = EgressBridge::start(sock_path, "cli-claude".into())
-            .await
-            .unwrap();
+        let bridge = EgressBridge::start(sock_path, "cli-claude".into()).unwrap();
         let addr = bridge.proxy_url().split_once('@').unwrap().1;
 
         for req in [

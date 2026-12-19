@@ -14,6 +14,92 @@ async fn advance_clock(duration: Duration) {
 }
 
 const KEY: &str = "synthetic-passthrough-secret";
+
+#[tokio::test]
+async fn unix_egress_proxy_connects_to_original_tls_host_and_rejects_bad_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("egress.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut config = config(dir.path());
+    config.passthrough.egress_proxy = Some(format!("unix://{}", socket.display()));
+    let gateway = open(config).unwrap();
+    let client = gateway.inner.passthrough.routes[0].client.clone();
+    let task = tokio::spawn(async move {
+        let (mut unix, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(unix.read_u8().await.unwrap());
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("CONNECT provider.invalid:443 HTTP/1.1\r\n")
+        );
+        unix.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut record = [0u8; 5];
+        unix.read_exact(&mut record).await.unwrap();
+        assert_eq!(record[0], 22);
+        let mut hello = vec![0u8; usize::from(u16::from_be_bytes([record[3], record[4]]))];
+        unix.read_exact(&mut hello).await.unwrap();
+        assert!(
+            hello
+                .windows(b"provider.invalid".len())
+                .any(|w| w == b"provider.invalid")
+        );
+        // A plaintext reply cannot satisfy the upstream TLS handshake.
+        unix.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+    });
+    assert!(
+        client
+            .get("https://provider.invalid/answer")
+            .send()
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unix_egress_proxy_rejection_and_missing_socket_never_dial_direct() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("egress.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut config = config(dir.path());
+    config.passthrough.egress_proxy = Some(format!("unix://{}", socket.display()));
+    let gateway = open(config).unwrap();
+    let client = gateway.inner.passthrough.routes[0].client.clone();
+    let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}/answer",
+        direct.local_addr().unwrap().port()
+    );
+    let task = tokio::spawn(async move {
+        let (mut unix, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(unix.read_u8().await.unwrap());
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("CONNECT 127.0.0.1:"));
+        unix.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    assert!(client.get(&url).send().await.is_err());
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    fs::remove_file(&socket).unwrap();
+    assert!(client.get(&url).send().await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), direct.accept())
+            .await
+            .is_err()
+    );
+}
 struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
@@ -2793,8 +2879,9 @@ async fn passthrough_early_refusals_and_body_disconnect_log_one_completion() {
                 (status, json!({"error":{"code":outcome}})),
             );
         } else {
-            // EOF before Content-Length bytes cancels body receipt, before forwarding.
-            drop(caller);
+            // Keep the peer connected until accept; EOF before Content-Length
+            // bytes still cancels body receipt before forwarding.
+            caller.shutdown().await.unwrap();
         }
         let lines = tokio::time::timeout(Duration::from_secs(4), async {
             loop {

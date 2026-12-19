@@ -23,7 +23,13 @@ The JSON configuration refuses unknown fields and has no `version` field:
 - `passthrough`: required server configuration with `socket_path`, optional `health_path`
   (requires at least one configured passthrough route; rejected at startup when
   `passthrough.routes` is empty), positive `max_connections`, `routes`,
-  optional `retry_policies` and optional `forwarder`.
+  optional `retry_policies`, optional `forwarder`, and optional `egress_proxy`.
+  `egress_proxy` is `unix:///absolute/socket/path` only; each route may override it.
+  The same effective proxy carries the route's provider requests and login token
+  refreshes through HTTP CONNECT. An absent proxy preserves direct egress.
+  Invalid paths fail configuration validation. A missing socket or rejected CONNECT
+  fails the request without falling back to direct egress. TLS certificate and SNI
+  checks still use the original upstream hostname.
 - `cli`: optional native CLI/MCP listener configuration (`socket_path`,
   `group_readable`, positive `max_connections`, `runtime_root`, optional
   `egress_proxy`, and `accounts`; rejected if `cli.accounts` contains duplicate
