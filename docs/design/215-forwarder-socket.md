@@ -15,7 +15,9 @@ This change adds a separate socket for the forwarder and leaves the core record 
 1. **Connect to the forwarder socket.** The connection opens.
 2. **Write the first line** `run r-42\n`. The gateway accepts `r-42` as the run identity.
 3. **Copy the sandboxed workload's HTTP bytes** without parsing them.
-   The gateway selects a route of the forwarder's tenant and records `job_id: "r-42"`, regardless of workload headers.
+   The gateway selects a route of the forwarder's tenant, regardless of workload headers.
+   If `core_socket_path` is configured, the gateway records `job_id: "r-42"`.
+   Standalone gateways without Core skip request-record storage.
 
 Previously, one socket required an owner-only directory, mode 0600 and the gateway's own peer user ID.
 A route was globally unique by method and path.
