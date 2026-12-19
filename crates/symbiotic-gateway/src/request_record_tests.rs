@@ -1637,7 +1637,7 @@ async fn request_records_run_without_core_socket_persists_local_gate_and_skips_d
         .unwrap();
     assert_eq!(decoded(&read(caller).await).0, 200);
     harness.stop.take().unwrap().send(()).unwrap();
-    harness.task.await.unwrap().unwrap();
+    (&mut harness.task).await.unwrap().unwrap();
 
     let outbox = crate::outbox::Outbox::open(&cfg.state_dir).unwrap();
     assert!(outbox.first().await.unwrap().is_none());
