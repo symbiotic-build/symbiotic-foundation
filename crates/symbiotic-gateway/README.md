@@ -29,8 +29,10 @@ The JSON configuration refuses unknown fields and has no `version` field:
   refreshes through HTTP CONNECT. An absent proxy preserves direct egress.
   Routes sharing a login file must use the same effective `egress_proxy`.
   Invalid paths fail configuration validation. A missing socket or rejected CONNECT
-  fails the request without falling back to direct egress. TLS certificate and SNI
-  checks still use the original upstream hostname.
+  never falls back to direct egress. CONNECT 429 and 503 retry on the same proxy
+  for at most three total sends, with each delay capped at five seconds. Other
+  CONNECT rejections fail immediately. TLS certificate and SNI checks still use
+  the original upstream hostname.
 - `cli`: optional native CLI/MCP listener configuration (`socket_path`,
   `group_readable`, positive `max_connections`, `runtime_root`, optional
   `egress_proxy`, and `accounts`; rejected if `cli.accounts` contains duplicate

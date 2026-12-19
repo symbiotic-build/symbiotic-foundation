@@ -45,13 +45,29 @@ struct Failure {
     message: Option<String>,
     new_session: bool,
 }
+struct RetryFlags {
+    started: bool,
+    fallback_available: bool,
+    proxy_connect_failure: bool,
+}
 impl Failure {
-    fn proxy() -> Self {
+    fn proxy(response: Option<crate::cli::egress_bridge::ConnectFailure>) -> Self {
+        let (class, retry_after) = match response {
+            Some(response) if response.status == 429 => {
+                (ErrorClass::Throttle, response.retry_after)
+            }
+            Some(response) if response.status == 503 => (ErrorClass::Server, response.retry_after),
+            _ => (ErrorClass::Final, None),
+        };
+        let mut headers = HeaderMap::new();
+        if let Some(retry_after) = retry_after {
+            headers.insert("retry-after", retry_after);
+        }
         Self {
             status: 502,
             code: "egress_proxy_unavailable".into(),
-            class: ErrorClass::Final,
-            headers: HeaderMap::new(),
+            class,
+            headers,
             event: None,
             message: None,
             new_session: false,
@@ -68,6 +84,22 @@ impl Failure {
             new_session: false,
         }
     }
+}
+
+fn proxy_retry_rule(attempt: u32) -> RetryRule {
+    RetryRule {
+        action: if attempt >= 3 {
+            RetryAction::Fail
+        } else {
+            RetryAction::RetrySame
+        },
+        max_attempts: Some(3),
+        backoff: Default::default(),
+    }
+}
+
+fn bounded_proxy_delay(delay: Duration) -> Duration {
+    delay.min(Duration::from_secs(5))
 }
 enum AnswerOutcome {
     Complete,
@@ -423,18 +455,26 @@ impl Passthrough {
         failure: &Failure,
         log: &AttemptLog<'_>,
         policy: &RetryPolicy,
-        started: bool,
-        fallback_available: bool,
+        flags: RetryFlags,
     ) -> Result<RetryDecision> {
+        let RetryFlags {
+            started,
+            fallback_available,
+            proxy_connect_failure,
+        } = flags;
         if contains_secret(failure.code.as_bytes(), &route.secrets().await) {
             return Err(GatewayError::InvalidProviderJson);
         }
-        let class = route
-            .config
-            .error_classes
-            .get(&failure.code)
-            .copied()
-            .unwrap_or(failure.class);
+        let class = if proxy_connect_failure {
+            failure.class
+        } else {
+            route
+                .config
+                .error_classes
+                .get(&failure.code)
+                .copied()
+                .unwrap_or(failure.class)
+        };
         if class == ErrorClass::Throttle {
             route.retries.concurrency.outcome(true, &route.config)?;
         }
@@ -445,7 +485,12 @@ impl Passthrough {
             bytes_reached_caller: started,
             route_name: route.config.name.clone(),
         };
-        let mut rule = retry_policy::decision(policy, self.retry_hook.as_ref(), &context);
+        let proxy_retry = proxy_connect_failure;
+        let mut rule = if proxy_retry {
+            proxy_retry_rule(log.attempt)
+        } else {
+            retry_policy::decision(policy, self.retry_hook.as_ref(), &context)
+        };
         // Chat Completions has no replayable item identity. Even policy hooks cannot
         // resend or switch once any downstream bytes (including headers) escaped.
         if (started && route.config.stream == StreamDialect::OpenaiChatCompletions)
@@ -479,7 +524,7 @@ impl Passthrough {
                 .flatten()
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| retry::parse_retry_after(v, self.now().timestamp()).ok());
-            Some(match retry_after {
+            let delay = match retry_after {
                 Some(s) => Duration::from_secs(s),
                 None => Duration::from_millis(
                     retry::delay_ms(
@@ -492,6 +537,11 @@ impl Passthrough {
                     )
                     .map_err(|_| GatewayError::StateUnavailable)?,
                 ),
+            };
+            Some(if proxy_retry {
+                bounded_proxy_delay(delay)
+            } else {
+                delay
             })
         } else {
             None
@@ -569,6 +619,10 @@ impl Passthrough {
         tracing::info!(route = initial.config.name, "request admitted");
         let request_model = wait.model.clone();
         let mut route = initial;
+        #[cfg(test)]
+        let use_tracked_proxy = self.wire_base.is_none();
+        #[cfg(not(test))]
+        let use_tracked_proxy = true;
         let mut fallback = initial.config.fallback_routes.iter();
         let mut started = false;
         let mut join = ItemJoin::new(route.config.max_held_event_bytes);
@@ -763,8 +817,15 @@ impl Passthrough {
                     .await;
             }
             // Reusable body storage is cloned only after admission succeeds.
-            let transport_request = route
-                .client
+            // Reqwest drops CONNECT status and headers from its error. A bridge per send
+            // keeps the observed rejection tied to this attempt under concurrency.
+            let tracked = if use_tracked_proxy {
+                route.tracked_client()?
+            } else {
+                None
+            };
+            let transport_client = tracked.as_ref().map_or(&route.client, |(client, _)| client);
+            let transport_request = transport_client
                 .request(
                     match route.config.method {
                         PassthroughMethod::Get => reqwest::Method::GET,
@@ -782,7 +843,7 @@ impl Passthrough {
                 .build()
                 .map_err(|_| GatewayError::InvalidRequest)?;
             // execute() starts reqwest's timers; defer it until the grant actually sends.
-            let transport = async { route.client.execute(transport_request).await };
+            let transport = async { transport_client.execute(transport_request).await };
             let mut was_new = false;
             let mut quota_refused = false;
             wait.model = request_model.clone();
@@ -850,6 +911,9 @@ impl Passthrough {
                 .as_ref()
                 .err()
                 .is_some_and(crate::unix_egress::proxy_connect_failed);
+            let connect_response = tracked
+                .as_ref()
+                .and_then(|(_, bridge)| bridge.take_connect_failure());
             let transport_code = sent.as_ref().err().map(|_| {
                 if proxy_connect_failure {
                     "egress_proxy_unavailable"
@@ -871,7 +935,7 @@ impl Passthrough {
                 observed: sent.as_ref().ok().map(|r| r.status().as_u16()),
             };
             let failure = match sent {
-                Err(_) if proxy_connect_failure => Failure::proxy(),
+                Err(_) if proxy_connect_failure => Failure::proxy(connect_response),
                 Err(_) => Failure::network("network", None),
                 Ok(mut response) => {
                     wait.record_status = Some(response.status().as_u16());
@@ -1046,7 +1110,7 @@ impl Passthrough {
                 }
             };
             wait.finish_record();
-            if proxy_connect_failure {
+            if proxy_connect_failure && failure.class == ErrorClass::Final {
                 log.warn(
                     &failure.code,
                     ErrorClass::Final,
@@ -1087,11 +1151,33 @@ impl Passthrough {
                     backoff: Default::default(),
                 }
             } else {
-                self.retry_decision(route, &failure, &log, &policy, started, fallback.len() != 0)
-                    .await?
+                self.retry_decision(
+                    route,
+                    &failure,
+                    &log,
+                    &policy,
+                    RetryFlags {
+                        started,
+                        fallback_available: fallback.len() != 0,
+                        proxy_connect_failure,
+                    },
+                )
+                .await?
             };
             // Keep the single probe until its outcome has recorded the shared hold.
             drop(session);
+            if proxy_connect_failure && decision.action == RetryAction::Fail {
+                return self
+                    .local_error(
+                        write,
+                        started,
+                        failure.status,
+                        "egress_proxy_unavailable",
+                        wait,
+                        None,
+                    )
+                    .await;
+            }
             let complete = join
                 .discard_partial()
                 .map_err(|_| GatewayError::InvalidProviderJson)?;
@@ -1553,5 +1639,48 @@ impl Route {
                 .and_then(|e| e.get("type"))
                 .and_then(serde_json::Value::as_str)
         })
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use crate::cli::egress_bridge::ConnectFailure;
+
+    #[test]
+    fn connect_statuses_classify_only_saturation_as_retryable() {
+        for (status, class) in [
+            (429, ErrorClass::Throttle),
+            (503, ErrorClass::Server),
+            (403, ErrorClass::Final),
+            (407, ErrorClass::Final),
+            (502, ErrorClass::Final),
+        ] {
+            let failure = Failure::proxy(Some(ConnectFailure {
+                status,
+                retry_after: None,
+            }));
+            assert_eq!(failure.class, class, "CONNECT {status}");
+            assert_eq!(failure.status, 502);
+            assert_eq!(failure.code, "egress_proxy_unavailable");
+        }
+        assert_eq!(Failure::proxy(None).class, ErrorClass::Final);
+    }
+
+    #[test]
+    fn connect_retry_exhausts_after_three_attempts_and_caps_delay() {
+        assert_eq!(proxy_retry_rule(1).action, RetryAction::RetrySame);
+        assert_eq!(proxy_retry_rule(2).action, RetryAction::RetrySame);
+        assert_eq!(proxy_retry_rule(3).action, RetryAction::Fail);
+        assert_eq!(proxy_retry_rule(4).action, RetryAction::Fail);
+        assert_eq!(proxy_retry_rule(1).max_attempts, Some(3));
+        assert_eq!(
+            bounded_proxy_delay(Duration::from_secs(60)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            bounded_proxy_delay(Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
     }
 }

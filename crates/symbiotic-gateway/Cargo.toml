@@ -16,6 +16,7 @@ hex.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+httparse = "1"
 libc = "0.2"
 reqwest.workspace = true
 rusqlite.workspace = true
