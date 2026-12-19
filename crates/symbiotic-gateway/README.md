@@ -16,7 +16,7 @@ The JSON configuration refuses unknown fields and has no `version` field:
 
 - `log`: optional logging directives; `SYMBIOTIC_LOG` overrides them.
 - `state_dir`: owner-only runtime directory containing the account database and `outbox.sqlite`.
-- `core_socket_path`: required absolute Unix socket path for the core service.
+- `core_socket_path`: optional absolute Unix socket path for the core service (omit or set `null` to run without core record shipping or budget refreshes).
 - `max_secret_bytes`: maximum credential bytes; at least 32.
 - `max_header_bytes`: maximum HTTP/1.1 request header bytes on the `passthrough` listener; at least 4 124, preserving the previous top-level minimum. (The `cli` HTTP/2 `h2c` listener uses pinned `hyper 1.10.1`'s default `max_header_list_size` of **16 KiB** (`16 384` bytes).)
 - `io_timeout_seconds`: positive caller socket I/O and core record-delivery timeout.

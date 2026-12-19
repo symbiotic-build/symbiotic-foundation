@@ -1266,7 +1266,8 @@ async fn gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_rest
     // Bind a counting Core socket that accepts and immediately drops connections (simulating failure).
     let core_attempts = Arc::new(AtomicUsize::new(0));
     let core_attempts_srv = core_attempts.clone();
-    let core_listener = tokio::net::UnixListener::bind(&cfg.core_socket_path).unwrap();
+    let core_listener =
+        tokio::net::UnixListener::bind(cfg.core_socket_path.as_deref().unwrap()).unwrap();
     let core_task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = core_listener.accept().await else {
@@ -1475,7 +1476,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
     assert!(!initial_closed);
 
     // Bind Core later with an exhausted budget for default/codex-1.
-    let core_sock = cfg.core_socket_path.clone();
+    let core_sock = cfg.core_socket_path.clone().unwrap();
     let core_listener = tokio::net::UnixListener::bind(&core_sock).unwrap();
     let matched_lookups = Arc::new(AtomicUsize::new(0));
     let core_matched_lookups = Arc::clone(&matched_lookups);
@@ -1729,7 +1730,7 @@ async fn cli_pool_rechecks_quota_and_cooldown_after_selection_delay() {
                 accounts: vec![c1, c2],
             },
         );
-        cfg.core_socket_path = core_sock;
+        cfg.core_socket_path = Some(core_sock);
         let gateway = Gateway::open(cfg).unwrap();
         let cli = gateway.cli_state().unwrap();
         let pool = cli.pool.clone();
@@ -1901,7 +1902,7 @@ async fn cli_pool_fetches_open_codex_budget_once_per_acquire() {
             accounts: vec![c1],
         },
     );
-    cfg.core_socket_path = core_sock;
+    cfg.core_socket_path = Some(core_sock);
 
     let req = InvokeRequest {
         family: "codex".into(),
@@ -2033,7 +2034,7 @@ async fn records_run_skips_startup_quota_lookup_for_ungated_native_accounts() {
             accounts: vec![agy],
         },
     );
-    cfg.core_socket_path = core_sock;
+    cfg.core_socket_path = Some(core_sock);
     let gateway = Gateway::open(cfg).unwrap();
     let records = gateway.cli_state().unwrap().records.clone();
 
@@ -4196,7 +4197,7 @@ async fn gateway_cli_skips_codex_launch_when_caller_disconnects_during_core_look
             accounts: vec![codex],
         },
     );
-    let core_sock = cfg.core_socket_path.clone();
+    let core_sock = cfg.core_socket_path.clone().unwrap();
     let outbox_db = cfg.state_dir.join("outbox.sqlite");
     let cli_sock = cfg.cli.as_ref().unwrap().socket_path.clone();
 

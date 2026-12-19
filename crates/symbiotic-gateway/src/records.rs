@@ -318,7 +318,7 @@ struct Account {
 }
 pub(crate) struct Records {
     pub outbox: Outbox,
-    core_path: PathBuf,
+    core_path: Option<PathBuf>,
     core_timeout: Duration,
     accounts: HashMap<String, Account>,
     pub clock: symbiotic_queue::jobs::JobClock,
@@ -373,6 +373,9 @@ impl Records {
             accounts,
             clock,
         }))
+    }
+    pub(crate) fn has_core(&self) -> bool {
+        self.core_path.is_some()
     }
     pub fn observe(&self, account: &str, readings: &[Reading], time: DateTime<Utc>) {
         let Some(account_gate) = self.accounts.get(account) else {
@@ -535,9 +538,11 @@ impl Records {
             }
             should_refresh
         };
-        if refresh {
+        if let Some(ref core_path) = self.core_path
+            && refresh
+        {
             let result = async {
-                let mut core = Core::connect(&self.core_path).await?;
+                let mut core = Core::connect(core_path).await?;
                 let reply = core.call("budget.get", json!({"account": name})).await?;
                 self.budgets(&reply["ok"]["budgets"])
             };
@@ -549,6 +554,10 @@ impl Records {
                     "quota refresh failed"
                 ),
             }
+            if let Ok(mut gate) = account.gate.lock() {
+                gate.initial_refresh_done = true;
+            }
+        } else if refresh {
             if let Ok(mut gate) = account.gate.lock() {
                 gate.initial_refresh_done = true;
             }
@@ -607,6 +616,9 @@ impl Records {
         Ok(gate.closed(name, (self.clock)()))
     }
     pub async fn run(&self) -> Result<()> {
+        let Some(ref core_path) = self.core_path else {
+            return Ok(());
+        };
         for account in self.accounts.keys() {
             self.closed(account, None).await?;
         }
@@ -624,7 +636,7 @@ impl Records {
                 let record: Value =
                     serde_json::from_str(&body).map_err(|_| GatewayError::StateUnavailable)?;
                 if core.is_none() {
-                    core = Some(Core::connect(&self.core_path).await?);
+                    core = Some(Core::connect(core_path).await?);
                 }
                 let reply = core
                     .as_mut()

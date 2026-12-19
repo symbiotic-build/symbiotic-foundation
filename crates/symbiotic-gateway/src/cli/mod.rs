@@ -162,7 +162,7 @@ pub(crate) fn validate(
         || !cli.runtime_root.is_absolute()
         || cli.max_connections == 0
         || cli.max_connections > Semaphore::MAX_PERMITS
-        || cli.socket_path == config.core_socket_path
+        || config.core_socket_path.as_deref() == Some(cli.socket_path.as_path())
         || cli.socket_path == config.passthrough.socket_path
         || config
             .passthrough
@@ -1144,6 +1144,9 @@ async fn persist_quota_refusal(
     refusal_msg: String,
 ) -> (String, String) {
     let request_id = record.request_id.clone();
+    if !state.records.has_core() {
+        return ("quota_exhausted".to_string(), refusal_msg);
+    }
     let persisted = match serde_json::to_string(&record) {
         Ok(body) => state
             .records
@@ -1609,14 +1612,18 @@ async fn run_invocation_stream(
                 usage: Usage::from_cli(&outcome.cli_usage),
                 meter: Meter::default(),
             };
-            let persisted = match serde_json::to_string(&record) {
-                Ok(body) => state
-                    .records
-                    .outbox
-                    .insert_durable(request_id.clone(), body)
-                    .await
-                    .is_ok(),
-                Err(_) => false,
+            let persisted = if !state.records.has_core() {
+                true
+            } else {
+                match serde_json::to_string(&record) {
+                    Ok(body) => state
+                        .records
+                        .outbox
+                        .insert_durable(request_id.clone(), body)
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                }
             };
             if !persisted {
                 let cooldown_detail = match lease.finish(false, None, now).await {
@@ -1681,14 +1688,18 @@ async fn run_invocation_stream(
                 usage: partial_usage,
                 meter: Meter::default(),
             };
-            let persisted = match serde_json::to_string(&record) {
-                Ok(body) => state
-                    .records
-                    .outbox
-                    .insert_durable(request_id.clone(), body)
-                    .await
-                    .is_ok(),
-                Err(_) => false,
+            let persisted = if !state.records.has_core() {
+                true
+            } else {
+                match serde_json::to_string(&record) {
+                    Ok(body) => state
+                        .records
+                        .outbox
+                        .insert_durable(request_id.clone(), body)
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                }
             };
             let cooldown_err = lease.finish(false, None, now).await.err();
             match (persisted, cooldown_err) {
