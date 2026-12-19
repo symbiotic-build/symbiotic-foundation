@@ -557,10 +557,10 @@ impl Records {
             if let Ok(mut gate) = account.gate.lock() {
                 gate.initial_refresh_done = true;
             }
-        } else if refresh {
-            if let Ok(mut gate) = account.gate.lock() {
-                gate.initial_refresh_done = true;
-            }
+        } else if refresh
+            && let Ok(mut gate) = account.gate.lock()
+        {
+            gate.initial_refresh_done = true;
         }
         if let Some(reader) = usage_reader {
             let due = {
