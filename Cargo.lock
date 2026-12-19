@@ -1686,6 +1686,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "libc",

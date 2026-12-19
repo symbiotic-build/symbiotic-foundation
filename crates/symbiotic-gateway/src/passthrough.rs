@@ -455,6 +455,7 @@ enum Credential {
 }
 struct Route {
     config: PassthroughRoute,
+    proxy: Option<String>,
     account: AccountAdmission,
     credential: Credential,
     client: reqwest::Client,
@@ -463,6 +464,48 @@ struct Route {
     seen: Mutex<SeenSessions>,
     health: Arc<Mutex<RouteActivity>>,
     balance_refresh: Notify,
+}
+impl Route {
+    fn client(
+        &self,
+        bridge: Option<&crate::cli::egress_bridge::EgressBridge>,
+    ) -> Result<reqwest::Client> {
+        route_client(&self.config, bridge)
+    }
+
+    fn tracked_client(
+        &self,
+    ) -> Result<Option<(reqwest::Client, crate::cli::egress_bridge::EgressBridge)>> {
+        let Some(proxy) = self.proxy.as_deref() else {
+            return Ok(None);
+        };
+        let bridge = crate::unix_egress::tracked_bridge(proxy, "passthrough")
+            .map_err(|_| GatewayError::StateUnavailable)?;
+        let client = self.client(Some(&bridge))?;
+        Ok(Some((client, bridge)))
+    }
+}
+
+fn route_client(
+    route: &PassthroughRoute,
+    bridge: Option<&crate::cli::egress_bridge::EgressBridge>,
+) -> Result<reqwest::Client> {
+    crate::unix_egress::client(
+        reqwest::Client::builder()
+            .https_only(true)
+            .read_timeout(Duration::from_secs(route.idle_timeout_seconds))
+            .connect_timeout(Duration::from_secs(route.idle_timeout_seconds))
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .http1_only()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never()),
+        bridge,
+    )
+    .map_err(|_| GatewayError::StateUnavailable)
 }
 pub(crate) struct Passthrough {
     routes: Vec<Route>,
@@ -540,22 +583,7 @@ impl Passthrough {
             };
             let egress_bridge = crate::unix_egress::bridge(proxy.map(String::as_str))
                 .map_err(|_| GatewayError::StateUnavailable)?;
-            let client = crate::unix_egress::client(
-                reqwest::Client::builder()
-                    .https_only(true)
-                    .read_timeout(Duration::from_secs(config_route.idle_timeout_seconds))
-                    .connect_timeout(Duration::from_secs(config_route.idle_timeout_seconds))
-                    .no_gzip()
-                    .no_brotli()
-                    .no_deflate()
-                    .no_zstd()
-                    .http1_only()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never()),
-                egress_bridge.as_ref(),
-            )
-            .map_err(|_| GatewayError::StateUnavailable)?;
+            let client = route_client(config_route, egress_bridge.as_ref())?;
             let scope = symbiotic_ai_runtime::account_scope(
                 &config_route.identity(),
                 config_route.account_sharing_key.as_ref(),
@@ -577,6 +605,7 @@ impl Passthrough {
             };
             routes.push(Route {
                 config: config_route.clone(),
+                proxy: proxy.cloned(),
                 account,
                 credential,
                 client,

@@ -70,6 +70,7 @@ async fn gateway_connect_failure(
     authority: &str,
     status: u16,
     expected_code: &str,
+    proxy_responses: &[u16],
 ) {
     let proxy_path = dir.join("egress.sock");
     let proxy = tokio::net::UnixListener::bind(&proxy_path).unwrap();
@@ -91,21 +92,28 @@ async fn gateway_connect_failure(
         reply
     };
     let proxy_exchange = async {
-        let (mut tunnel, _) = proxy.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(tunnel.read_u8().await.unwrap());
+        for &proxy_status in proxy_responses {
+            let (mut tunnel, _) = proxy.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(tunnel.read_u8().await.unwrap());
+            }
+            assert!(
+                String::from_utf8_lossy(&head)
+                    .starts_with(&format!("CONNECT {authority} HTTP/1.1\r\n")),
+                "{}",
+                String::from_utf8_lossy(&head)
+            );
+            tunnel
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {proxy_status} Rejected\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
         }
-        assert!(
-            String::from_utf8_lossy(&head)
-                .starts_with(&format!("CONNECT {authority} HTTP/1.1\r\n")),
-            "{}",
-            String::from_utf8_lossy(&head)
-        );
-        tunnel
-            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
     };
     let (reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(request, proxy_exchange)
@@ -132,8 +140,33 @@ async fn gateway_provider_request_uses_connect_and_fails_promptly() {
         "provider.invalid:443",
         502,
         "egress_proxy_unavailable",
+        &[502],
     )
     .await;
+}
+
+#[tokio::test]
+async fn gateway_connect_retries_only_429_and_503_and_exhausts_after_three_sends() {
+    for proxy_responses in [
+        &[429, 502][..],
+        &[503, 502],
+        &[429, 429, 429],
+        &[503, 503, 503],
+        &[403],
+        &[407],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("key"), b"synthetic-proxy-key");
+        gateway_connect_failure(
+            dir.path(),
+            config(dir.path()),
+            "provider.invalid:443",
+            502,
+            "egress_proxy_unavailable",
+            proxy_responses,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -174,6 +207,7 @@ async fn gateway_expired_codex_login_uses_connect() {
         "auth.openai.com:443",
         503,
         "credential_unavailable",
+        &[502],
     )
     .await;
 }

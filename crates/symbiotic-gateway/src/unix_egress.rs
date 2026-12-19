@@ -47,6 +47,13 @@ pub(crate) fn bridge(raw: Option<&str>) -> Result<Option<EgressBridge>, String> 
     .transpose()
 }
 
+pub(crate) fn tracked_bridge(raw: &str, route_label: &str) -> Result<EgressBridge, String> {
+    if !valid(raw) {
+        return Err("egress_proxy must be unix:///absolute/clean/path".into());
+    }
+    EgressBridge::start_tracked(raw[7..].into(), route_label.into())
+}
+
 pub(crate) fn client(
     mut builder: reqwest::ClientBuilder,
     bridge: Option<&EgressBridge>,
