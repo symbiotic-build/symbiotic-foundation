@@ -1331,7 +1331,7 @@ Malformed heads, unknown routes and oversized bodies also emit one completion
 with zero attempts. Disconnects during body receipt emit `cancelled` without a status.
 The request span uses the validated `x-symbiotic-request-id` header. The span is
 ERROR level, so a `warn` filter still keeps the request ID on warnings.
-Absent or invalid IDs use `local-` plus a generated UUID v4 in logs only.
+Absent or invalid IDs use `local-` plus a generated UUID v4 in logs and persisted request records.
 Health waiting entries still require a valid caller-supplied ID.
 Credentials, bodies and other header values are excluded from these events.
 The `upstream failure` warning is an exception: `provider_message` carries the
