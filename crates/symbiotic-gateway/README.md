@@ -16,7 +16,7 @@ The JSON configuration refuses unknown fields and has no `version` field:
 
 - `log`: optional logging directives; `SYMBIOTIC_LOG` overrides them.
 - `state_dir`: owner-only runtime directory containing the account database and `outbox.sqlite`.
-- `core_socket_path`: optional absolute Unix socket path for the core service (omit or set `null` to run without core record shipping or budget refreshes).
+- `core_socket_path`: optional absolute Unix socket path for the core service when running standalone HTTP passthrough (omit or set `null` to skip request-record queueing, delivery, and Core budget refreshes while preserving local quota observations). Required whenever `cli` is configured.
 - `max_secret_bytes`: maximum credential bytes; at least 32.
 - `max_header_bytes`: maximum HTTP/1.1 request header bytes on the `passthrough` listener; at least 4 124, preserving the previous top-level minimum. (The `cli` HTTP/2 `h2c` listener uses pinned `hyper 1.10.1`'s default `max_header_list_size` of **16 KiB** (`16 384` bytes).)
 - `io_timeout_seconds`: positive caller socket I/O and core record-delivery timeout.
@@ -213,7 +213,7 @@ Numeric readings use the provider's unit. DeepSeek's latest successful balance
 poll adds its currency, remaining balance and poll time. Optional
 `balance.allowance` is a decimal string in that currency and supplies the reading's limit.
 
-The gateway queues records to one SQLite writer as each attempt ends. Recording
+When `core_socket_path` is configured, the gateway queues records to one SQLite writer as each attempt ends. Recording
 never blocks or fails the call. `state_dir/outbox.sqlite` uses WAL,
 `synchronous=FULL` and `user_version` 1. Migration 1 creates `outbox`, which orders
 records by `seq` and makes `request_id` unique, and `gate`, which stores each
@@ -223,7 +223,11 @@ delete per acknowledged delivery. Gate observations add one account upsert per
 observation update. The writer keeps disk work off the request handler.
 Failed writes log `outbox_write_failed` or `gate_write_failed`.
 
-One drain task sends records in order over `core_socket_path` using the core's
+When `core_socket_path` is omitted or `null` (allowed only for standalone HTTP
+passthrough without `cli`), the gateway skips queueing new request rows, core
+delivery, and `budget.get` refreshes while still persisting local `gate`
+observations across restarts. When `core_socket_path` is configured, one drain
+task sends records in order over `core_socket_path` using the core's
 `request.record` JSON-line protocol. It reuses its connection while draining. Each delivery uses `io_timeout_seconds`.
 Success removes the row and updates the quota gate from the returned budgets.
 `request_id_conflict` logs an error and removes the row. Other failures retain
@@ -244,7 +248,7 @@ HTTP 402 with `quota_exhausted`; every quota refusal also records
 `refused: "quota_exhausted"` and null usage. Every gate transition logs the
 account, reading name and reason.
 
-The gateway asks the core for `budget.get` at startup and at most once every 10 s
+When `core_socket_path` is configured, the gateway asks the core for `budget.get` at startup and at most once every 10 s
 while closed gates receive requests. Each lookup times out after 2 s. A failed
 lookup preserves the gate. An offline core does not prevent startup or forwarding
 through open gates. Records accumulate in the outbox until delivery resumes.
