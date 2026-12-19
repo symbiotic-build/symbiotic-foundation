@@ -1120,8 +1120,7 @@ Each listing attempt also produces a request record, with null usage.
 
 ### Request records, quota limits, and provider balance
 
-The gateway requires an absolute `core_socket_path`. It serves calls while the
-core is offline and delivers its durable outbox when the core returns.
+Standalone HTTP passthrough (no `cli` listener) may omit `core_socket_path` (or set it to `null`): it preserves local quota observations in `gate`, skips writing new request rows to `outbox`, skips Core delivery, and skips `budget.get` refreshes. Whenever `cli` is configured, or when Core accounting is desired, an absolute `core_socket_path` is required; if a configured Core is offline, the gateway keeps serving calls and leaves records queued in the durable outbox until delivery resumes.
 Only Codex percent readings with a 10 080-minute window receive a header-derived
 limit of 100. The newest local reading or core budget closes the account gate
 when exhausted, unless the core permits credits. Passed reset times open it.

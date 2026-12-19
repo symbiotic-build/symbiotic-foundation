@@ -1615,34 +1615,38 @@ async fn failed_gate_write_recovers_on_identical_core_reading_and_survives_offli
 
 #[tokio::test]
 async fn request_records_run_without_core_socket_persists_local_gate_and_skips_drain() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = config(dir.path());
-    cfg.core_socket_path = None;
-    cfg.validate_routes().unwrap();
-    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
-    assert!(!records.has_core());
-    // Returns Ok(()) immediately without spawning a core connection or emitting drain warnings.
-    records.run().await.unwrap();
-    assert!(!records.closed("tenant/account", None).await.unwrap());
+    let mut provider = Fixture::start().await;
+    let mut harness = Harness::start(&provider, |c| c.core_socket_path = None).await;
+    let cfg = harness.process.config().clone();
+    assert!(cfg.core_socket_path.is_none());
 
-    let now = (test_clock::clock())();
-    records.observe(
-        "tenant/account",
-        &[crate::records::Reading {
-            name: "codex.primary".into(),
-            unit: "percent".into(),
-            used: Some(100.0),
-            remaining: None,
-            limit: Some(100.0),
-            window_minutes: Some(10080),
-            resets_at: Some(now + chrono::Duration::days(1)),
-            read_at: Some(now),
-        }],
-        now,
-    );
-    records.outbox.flush().await.unwrap();
-    assert!(records.is_closed("tenant/account").unwrap());
-    assert!(records.outbox.first().await.unwrap().is_none());
+    let caller = harness
+        .connect(
+            "/v1/responses",
+            br#"{"model":"requested-model"}"#,
+            "x-symbiotic-request-id: standalone-1\r\n",
+        )
+        .await;
+    let reset = Utc::now() + chrono::Duration::days(1);
+    provider
+        .next()
+        .await
+        .reply
+        .send(responses_reply(100, reset.timestamp()))
+        .ok()
+        .unwrap();
+    assert_eq!(decoded(&read(caller).await).0, 200);
+    harness.stop.take().unwrap().send(()).unwrap();
+    harness.task.await.unwrap().unwrap();
+
+    let outbox = crate::outbox::Outbox::open(&cfg.state_dir).unwrap();
+    assert!(outbox.first().await.unwrap().is_none());
+    drop(outbox);
+
+    let reopened = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    assert!(!reopened.has_core());
+    reopened.run().await.unwrap();
+    assert!(reopened.is_closed("tenant/account").unwrap());
 }
 
 #[path = "quota_usage_tests.rs"]
