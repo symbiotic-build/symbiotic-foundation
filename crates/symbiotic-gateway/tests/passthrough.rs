@@ -14,6 +14,171 @@ fn config(dir: &std::path::Path) -> GatewayConfig {
     serde_json::from_value(json!({"state_dir":dir.join("state"),"core_socket_path":dir.join("core.sock"),"max_secret_bytes":4096,"max_header_bytes":8388608,"io_timeout_seconds":2,"passthrough":{"socket_path":dir.join("pass.sock"),"health_path":dir.join("health.json"),"max_connections":8,"routes":[{"name":"responses","tenant":"tenant","account":"account","account_sharing_key":null,"method":"post","path":"/v1/responses","destination":"https://provider.invalid/answer","secret":{"backend":"owner_only_file","path":dir.join("key")},"stream":"openai_responses","forward_headers":["content-type"],"return_headers":["x-codex-turn-state"],"max_request_bytes":4096,"max_response_bytes":4096,"max_in_flight":2,"requests_per_minute":null,"idle_timeout_seconds":1}]}})).unwrap()
 }
 #[test]
+fn passthrough_unix_egress_proxy_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    for value in [
+        "unix:///run/egress/egress/egress-router.sock",
+        "unix:///tmp/proxy.sock",
+    ] {
+        config.passthrough.routes[0].egress_proxy = None;
+        config.passthrough.egress_proxy = Some(value.into());
+        assert_eq!(config.validate_routes(), Ok(()));
+        config.passthrough.routes[0].egress_proxy = Some(value.into());
+        assert_eq!(config.validate_routes(), Ok(()));
+    }
+    for value in [
+        "unix://relative.sock",
+        "unix:///",
+        "unix:////tmp/proxy.sock",
+        "unix:///tmp/../proxy.sock",
+        "unix:///tmp/proxy.sock?x=1",
+        "http://127.0.0.1:8080",
+        "https://proxy.example",
+        "socks5://proxy.example",
+    ] {
+        config.passthrough.routes[0].egress_proxy = None;
+        config.passthrough.egress_proxy = Some(value.into());
+        assert!(config.validate_routes().is_err(), "accepted {value}");
+        config.passthrough.egress_proxy = None;
+        config.passthrough.routes[0].egress_proxy = Some(value.into());
+        assert!(config.validate_routes().is_err(), "accepted route {value}");
+    }
+}
+
+#[test]
+fn proxied_route_refuses_direct_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path());
+    let mut fallback = settings.passthrough.routes[0].clone();
+    fallback.name = "fallback".into();
+    fallback.path = "/fallback".into();
+    settings.passthrough.routes.push(fallback);
+    settings.passthrough.routes[0].fallback_routes = vec!["fallback".into()];
+    settings.passthrough.routes[0].egress_proxy = Some("unix:///tmp/proxy.sock".into());
+    assert!(settings.validate_routes().is_err());
+    settings.passthrough.routes[1].egress_proxy = Some("unix:///tmp/other.sock".into());
+    assert_eq!(settings.validate_routes(), Ok(()));
+    settings.passthrough.egress_proxy = Some("unix:///tmp/proxy.sock".into());
+    settings.passthrough.routes[1].egress_proxy = None;
+    assert_eq!(settings.validate_routes(), Ok(()));
+}
+
+async fn gateway_connect_failure(
+    dir: &std::path::Path,
+    mut settings: GatewayConfig,
+    authority: &str,
+    status: u16,
+    expected_code: &str,
+) {
+    let proxy_path = dir.join("egress.sock");
+    let proxy = tokio::net::UnixListener::bind(&proxy_path).unwrap();
+    settings.core_socket_path = None;
+    settings.passthrough.health_path = None;
+    settings.passthrough.egress_proxy = Some(format!("unix://{}", proxy_path.display()));
+    let socket_path = settings.passthrough.socket_path.clone();
+    let gateway = Gateway::open(settings).unwrap();
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let server = tokio::spawn(symbiotic_gateway::passthrough::serve(gateway, listener));
+    let request = async {
+        let mut caller = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        caller
+            .write_all(b"POST /v1/responses HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        caller.read_to_end(&mut reply).await.unwrap();
+        reply
+    };
+    let proxy_exchange = async {
+        let (mut tunnel, _) = proxy.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tunnel.read_u8().await.unwrap());
+        }
+        assert!(
+            String::from_utf8_lossy(&head)
+                .starts_with(&format!("CONNECT {authority} HTTP/1.1\r\n")),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        tunnel
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(request, proxy_exchange)
+    })
+    .await
+    .expect("proxy failure must return promptly");
+    assert!(
+        reply.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+    assert!(String::from_utf8_lossy(&reply).contains(expected_code));
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn gateway_provider_request_uses_connect_and_fails_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("key"), b"synthetic-proxy-key");
+    gateway_connect_failure(
+        dir.path(),
+        config(dir.path()),
+        "provider.invalid:443",
+        502,
+        "egress_proxy_unavailable",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn gateway_expired_codex_login_uses_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("login.json");
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 1;
+    write(
+        &store,
+        serde_json::to_string(&json!({
+            "version": 1,
+            "family": "chatgpt_codex",
+            "issuer": "https://auth.openai.com",
+            "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+            "access_token": "synthetic-access",
+            "refresh_token": "synthetic-refresh",
+            "id_token": null,
+            "account_id": "synthetic-account",
+            "principal_type": null,
+            "principal_id": null,
+            "expires_at": expires_at
+        }))
+        .unwrap()
+        .as_bytes(),
+    );
+    let mut settings = config(dir.path());
+    settings.passthrough.routes[0].secret = symbiotic_gateway::secrets::SecretSource::LoginFile {
+        path: store,
+        family: symbiotic_gateway::secrets::LoginFamily::ChatgptCodex,
+    };
+    gateway_connect_failure(
+        dir.path(),
+        settings,
+        "auth.openai.com:443",
+        503,
+        "credential_unavailable",
+    )
+    .await;
+}
+
+#[test]
 fn passthrough_contract_validation_refuses_ambiguous_routes_destinations_and_limits_without_io() {
     let dir = tempfile::tempdir().unwrap();
     let good = config(dir.path());
