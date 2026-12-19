@@ -24,7 +24,7 @@ version = "0.2.0"
 edition = "2024"
 authors = ["Symbiotic Contributors"]
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/symbiotic-ai/symbiotic-foundation"
+repository = "https://github.com/symbiotic-build/symbiotic-foundation"
 
 [workspace.dependencies]
 async-trait = "0.1"
