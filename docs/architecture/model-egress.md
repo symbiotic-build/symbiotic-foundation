@@ -1053,6 +1053,13 @@ local `x-symbiotic-retry-policy` header. Unknown names get 400.
 Neither the header nor hook is sent upstream. The queue never relies on provider
 retry behavior in client tools.
 
+A recognized HTTP CONNECT saturation rejection (429 or 503) uses the request's
+existing send count: at most three total sends, with each retry delay capped at
+five seconds. This CONNECT decision bypasses route `error_classes`, named
+`retry_policies` and embedded retry hooks. Once a tunnel opens, provider failures
+follow the ordinary retry policy; the three-send CONNECT limit does not cap all
+provider retries.
+
 The caller may send local `x-symbiotic-request-id` with 1–64 printable ASCII bytes.
 Health lists identified waits with their reason and Unix-second start time.
 `x-symbiotic-queue-waited-ms` reports total waits before the first downstream byte.

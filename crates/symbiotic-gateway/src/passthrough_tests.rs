@@ -746,6 +746,56 @@ async fn passthrough_contract_retry_after_rounds_fractional_seconds_up() {
 }
 
 #[tokio::test]
+async fn gateway_connect_retry_after_is_capped_at_five_seconds() {
+    let directory = tempfile::tempdir().unwrap();
+    let proxy_path = directory.path().join("egress.sock");
+    let proxy = tokio::net::UnixListener::bind(&proxy_path).unwrap();
+    let mut settings = config(directory.path());
+    settings.core_socket_path = None;
+    settings.passthrough.egress_proxy = Some(format!("unix://{}", proxy_path.display()));
+    settings.passthrough.routes[0].max_queue_wait_seconds = Some(0);
+    let frozen_at = Utc::now() + chrono::Duration::seconds(60);
+    let process = open_with_clock(settings, Arc::new(move || frozen_at)).unwrap();
+    let (mut caller, server) = UnixStream::pair().unwrap();
+    let request = async {
+        caller
+            .write_all(b"POST /v1/responses HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        let owner = process.clone();
+        let handler = tokio::spawn(async move { connection(&owner, server, false).await });
+        let reply = read(caller).await;
+        handler.await.unwrap().unwrap();
+        reply
+    };
+    let proxy_exchange = async {
+        let (mut tunnel, _) = proxy.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tunnel.read_u8().await.unwrap());
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("CONNECT provider.invalid:443 HTTP/1.1\r\n"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        tunnel
+            .write_all(b"HTTP/1.1 429 Rejected\r\nRetry-After: 30\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(request, proxy_exchange)
+    })
+    .await
+    .expect("capped retry check must return promptly");
+    let (status, headers, body) = decoded(&reply);
+    assert_eq!(status, 429);
+    assert!(headers.contains("retry-after: 5\r\n"), "{headers}");
+    assert_eq!(body, br#"{"error":{"code":"rate_limited"}}"#);
+}
+
+#[tokio::test]
 async fn invalid_content_encoding_and_type_and_response_overflow_end_without_final_chunk() {
     let mut fixture = Fixture::start().await;
     let harness =
