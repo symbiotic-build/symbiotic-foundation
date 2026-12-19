@@ -846,11 +846,22 @@ impl Passthrough {
                 continue;
             };
             let attempt = next_attempt;
+            let proxy_connect_failure = sent
+                .as_ref()
+                .err()
+                .is_some_and(crate::unix_egress::proxy_connect_failed);
+            let transport_code = sent.as_ref().err().map(|_| {
+                if proxy_connect_failure {
+                    "egress_proxy_unavailable"
+                } else {
+                    "network"
+                }
+            });
             tracing::info!(
                 route = route.config.name,
                 attempt,
                 status = sent.as_ref().ok().map(|r| r.status().as_u16()),
-                code = sent.as_ref().err().map(|_| "network"),
+                code = transport_code,
                 "upstream status"
             );
             let log = AttemptLog {
@@ -860,7 +871,7 @@ impl Passthrough {
                 observed: sent.as_ref().ok().map(|r| r.status().as_u16()),
             };
             let failure = match sent {
-                Err(error) if crate::unix_egress::proxy_connect_failed(&error) => Failure::proxy(),
+                Err(_) if proxy_connect_failure => Failure::proxy(),
                 Err(_) => Failure::network("network", None),
                 Ok(mut response) => {
                     wait.record_status = Some(response.status().as_u16());
@@ -1035,12 +1046,32 @@ impl Passthrough {
                 }
             };
             wait.finish_record();
+            if proxy_connect_failure {
+                log.warn(
+                    &failure.code,
+                    ErrorClass::Final,
+                    started,
+                    "fail",
+                    None,
+                    None,
+                );
+                drop(session);
+                return self
+                    .local_error(
+                        write,
+                        started,
+                        failure.status,
+                        "egress_proxy_unavailable",
+                        wait,
+                        None,
+                    )
+                    .await;
+            }
             let mut policy = route.config.retry_policy.clone();
             if let Some(named) = named {
                 policy.extend(named.clone());
             }
             let decision = if failure.code == model::DiagnosticCode::ProviderBalanceExhausted.code()
-                || failure.code == "egress_proxy_unavailable"
             {
                 log.warn(
                     &failure.code,
@@ -1106,7 +1137,6 @@ impl Passthrough {
                         ));
                         let code = if failure.code
                             == model::DiagnosticCode::ProviderBalanceExhausted.code()
-                            || failure.code == "egress_proxy_unavailable"
                         {
                             failure.code.as_str()
                         } else {
