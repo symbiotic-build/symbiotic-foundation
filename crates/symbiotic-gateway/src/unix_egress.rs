@@ -1,7 +1,26 @@
 //! Reqwest's Unix socket transport skips CONNECT, so reuse the authenticated CLI bridge.
 
 use crate::cli::egress_bridge::EgressBridge;
-use std::path::{Component, Path};
+use std::{
+    error::Error as _,
+    path::{Component, Path},
+};
+
+/// Reqwest wraps hyper-util's CONNECT tunnel error without exposing its type.
+/// A TLS or provider I/O failure after CONNECT has no tunnel error in its chain.
+pub(crate) fn proxy_connect_failed(error: &reqwest::Error) -> bool {
+    if !error.is_connect() {
+        return false;
+    }
+    let mut source = error.source();
+    while let Some(error) = source {
+        if error.to_string().starts_with("tunnel error: ") {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
 
 pub(crate) fn valid(raw: &str) -> bool {
     let Some(path) = raw.strip_prefix("unix://") else {
