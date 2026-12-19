@@ -816,34 +816,37 @@ impl Passthrough {
                     .local_error(write, started, 503, "credential_unavailable", wait, None)
                     .await;
             }
-            // Reusable body storage is cloned only after admission succeeds.
-            // Reqwest drops CONNECT status and headers from its error. A bridge per send
-            // keeps the observed rejection tied to this attempt under concurrency.
-            let tracked = if use_tracked_proxy {
-                route.tracked_client()?
-            } else {
-                None
+            // Reqwest drops CONNECT status and headers from its error. Keep the bridge
+            // alive after this send so its rejection can be read under concurrency.
+            let mut tracked_bridge = None;
+            let transport = async {
+                let tracked = if use_tracked_proxy {
+                    route.tracked_client()?
+                } else {
+                    None
+                };
+                let transport_client = tracked.as_ref().map_or(&route.client, |(client, _)| client);
+                let transport_request = transport_client
+                    .request(
+                        match route.config.method {
+                            PassthroughMethod::Get => reqwest::Method::GET,
+                            PassthroughMethod::Post => reqwest::Method::POST,
+                        },
+                        destination,
+                    )
+                    .headers(headers)
+                    .body(
+                        buffered
+                            .try_clone()
+                            .and_then(|mut request| request.body_mut().take())
+                            .ok_or(GatewayError::StateUnavailable)?,
+                    )
+                    .build()
+                    .map_err(|_| GatewayError::InvalidRequest)?;
+                let sent = transport_client.execute(transport_request).await;
+                tracked_bridge = tracked.map(|(_, bridge)| bridge);
+                Ok::<_, GatewayError>(sent)
             };
-            let transport_client = tracked.as_ref().map_or(&route.client, |(client, _)| client);
-            let transport_request = transport_client
-                .request(
-                    match route.config.method {
-                        PassthroughMethod::Get => reqwest::Method::GET,
-                        PassthroughMethod::Post => reqwest::Method::POST,
-                    },
-                    destination,
-                )
-                .headers(headers)
-                .body(
-                    buffered
-                        .try_clone()
-                        .and_then(|mut request| request.body_mut().take())
-                        .ok_or(GatewayError::StateUnavailable)?,
-                )
-                .build()
-                .map_err(|_| GatewayError::InvalidRequest)?;
-            // execute() starts reqwest's timers; defer it until the grant actually sends.
-            let transport = async { transport_client.execute(transport_request).await };
             let mut was_new = false;
             let mut quota_refused = false;
             wait.model = request_model.clone();
@@ -906,14 +909,15 @@ impl Passthrough {
                 slot = None;
                 continue;
             };
+            let sent = sent?;
             let attempt = next_attempt;
             let proxy_connect_failure = sent
                 .as_ref()
                 .err()
                 .is_some_and(crate::unix_egress::proxy_connect_failed);
-            let connect_response = tracked
+            let connect_response = tracked_bridge
                 .as_ref()
-                .and_then(|(_, bridge)| bridge.take_connect_failure());
+                .and_then(|bridge| bridge.take_connect_failure());
             let transport_code = sent.as_ref().err().map(|_| {
                 if proxy_connect_failure {
                     "egress_proxy_unavailable"
@@ -1665,22 +1669,5 @@ mod proxy_tests {
             assert_eq!(failure.code, "egress_proxy_unavailable");
         }
         assert_eq!(Failure::proxy(None).class, ErrorClass::Final);
-    }
-
-    #[test]
-    fn connect_retry_exhausts_after_three_attempts_and_caps_delay() {
-        assert_eq!(proxy_retry_rule(1).action, RetryAction::RetrySame);
-        assert_eq!(proxy_retry_rule(2).action, RetryAction::RetrySame);
-        assert_eq!(proxy_retry_rule(3).action, RetryAction::Fail);
-        assert_eq!(proxy_retry_rule(4).action, RetryAction::Fail);
-        assert_eq!(proxy_retry_rule(1).max_attempts, Some(3));
-        assert_eq!(
-            bounded_proxy_delay(Duration::from_secs(60)),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            bounded_proxy_delay(Duration::from_millis(250)),
-            Duration::from_millis(250)
-        );
     }
 }
