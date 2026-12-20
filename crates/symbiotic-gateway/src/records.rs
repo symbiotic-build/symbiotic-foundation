@@ -51,6 +51,13 @@ pub(crate) struct Reading {
 pub(crate) struct Meter {
     pub readings: Vec<Reading>,
     pub provider: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<Admission>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Admission {
+    pub time: DateTime<Utc>,
+    pub readings: Vec<Reading>,
 }
 impl Meter {
     pub fn headers(headers: &reqwest::header::HeaderMap) -> Self {
@@ -108,7 +115,11 @@ impl Meter {
                 ..Default::default()
             });
         }
-        Self { readings, provider }
+        Self {
+            readings,
+            provider,
+            admission: None,
+        }
     }
 }
 fn numeric(value: &str) -> Option<f64> {
@@ -454,6 +465,38 @@ impl Records {
             .lock()
             .map_err(|_| GatewayError::StateUnavailable)?;
         Ok(gate.closed(name, (self.clock)()))
+    }
+    pub(crate) fn admission(&self, name: &str) -> Result<Option<Admission>> {
+        let account = self
+            .accounts
+            .get(name)
+            .ok_or(GatewayError::StateUnavailable)?;
+        let mut gate = account
+            .gate
+            .lock()
+            .map_err(|_| GatewayError::StateUnavailable)?;
+        let time = (self.clock)();
+        if gate.closed(name, time) {
+            return Ok(None);
+        }
+        let readings = gate
+            .readings
+            .iter()
+            .filter(|(name, _)| name.starts_with("codex."))
+            .filter_map(|(_, sources)| sources.newest())
+            .filter(|observation| {
+                observation.reading.limit.is_some()
+                    && (observation.reading.used.is_some()
+                        || observation.reading.remaining.is_some())
+                    && observation.at() <= time
+            })
+            .map(|observation| {
+                let mut reading = observation.reading.clone();
+                reading.read_at = Some(observation.at());
+                reading
+            })
+            .collect();
+        Ok(Some(Admission { time, readings }))
     }
     pub(crate) fn budgets(&self, value: &Value) -> Result<()> {
         let budgets: Vec<Budget> =

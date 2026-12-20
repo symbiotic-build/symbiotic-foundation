@@ -56,6 +56,7 @@ fn walk(path: &Path, day: NaiveDate, jobs: &mut BTreeSet<String>, errors: &mut V
 struct Quota {
     account: String,
     state: String,
+    reading: Value,
     warned: bool,
     allowed: bool,
 }
@@ -122,7 +123,8 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
         "SELECT seq, time, subject_id, kind, payload, NULL FROM events
          WHERE kind IN ('budget.reading', 'budget.warning', 'budget.exhausted', 'decision.answered')
          UNION ALL
-         SELECT events.seq, events.time, events.subject_id, events.kind, '{}', requests.account
+         SELECT events.seq, events.time, events.subject_id, events.kind,
+                COALESCE(json_extract(events.payload, '$.meter.admission'), 'null'), requests.account
          FROM requests CROSS JOIN events
            ON events.subject_kind = 'request' AND events.subject_id = requests.request_id
           AND events.kind = 'model.request'
@@ -143,6 +145,7 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
                 let q = quotas.entry(id.clone()).or_default();
                 q.account = string(p, "account")?.into();
                 q.state = string(p, "state")?.into();
+                q.reading = p["reading"].clone();
                 if q.state == "open" {
                     q.allowed = false;
                     q.warned = false;
@@ -174,9 +177,65 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
             "model.request" => {
                 let account = request_account
                     .ok_or_else(|| Error::new("store_error", "request event without its row"))?;
+                let admitted_at = p
+                    .get("time")
+                    .and_then(Value::as_str)
+                    .map(|time| date(time, "meter.admission.time"))
+                    .transpose()?;
                 for (budget, q) in &quotas {
                     if q.account == account && q.state == "exhausted" && !q.allowed {
-                        violations.push(json!({"budget_id":budget,"request_id":id,"problem":"request sent while exhausted without an answered allow_over_limit decision"}));
+                        let recovered = admitted_at.is_some_and(|time| {
+                            p["readings"].as_array().is_some_and(|readings| {
+                                readings.iter().any(|reading| {
+                                    let name = reading["name"].as_str();
+                                    if budget
+                                        .strip_prefix(account.as_str())
+                                        .and_then(|tail| tail.strip_prefix('/'))
+                                        != name
+                                        || reading["unit"] != q.reading["unit"]
+                                        || reading["limit"] != q.reading["limit"]
+                                        || reading["window_minutes"] != q.reading["window_minutes"]
+                                    {
+                                        return false;
+                                    }
+                                    let reset = q.reading["resets_at"]
+                                        .as_str()
+                                        .and_then(|at| date(at, "resets_at").ok());
+                                    let admitted_reset = reading["resets_at"]
+                                        .as_str()
+                                        .and_then(|at| date(at, "resets_at").ok());
+                                    let observed_at = reading["read_at"]
+                                        .as_str()
+                                        .and_then(|at| date(at, "read_at").ok());
+                                    let stored_at = q.reading["read_at"]
+                                        .as_str()
+                                        .and_then(|at| date(at, "read_at").ok());
+                                    reset.zip(admitted_reset).is_some_and(|(reset, admitted)| {
+                                        reset == admitted && reset <= time
+                                    }) || observed_at.zip(stored_at).is_some_and(
+                                        |(observed, stored)| {
+                                            observed > stored
+                                                && observed <= time
+                                                && reading["used"]
+                                                    .as_f64()
+                                                    .or_else(|| {
+                                                        reading["remaining"]
+                                                            .as_f64()
+                                                            .zip(reading["limit"].as_f64())
+                                                            .map(|(remaining, limit)| {
+                                                                limit - remaining
+                                                            })
+                                                    })
+                                                    .zip(reading["limit"].as_f64())
+                                                    .is_some_and(|(spent, limit)| spent < limit)
+                                        },
+                                    )
+                                })
+                            })
+                        });
+                        if !recovered {
+                            violations.push(json!({"budget_id":budget,"request_id":id,"problem":"request sent while exhausted without an answered allow_over_limit decision"}));
+                        }
                     }
                 }
             }

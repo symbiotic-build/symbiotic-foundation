@@ -123,6 +123,7 @@ pub(super) struct RequestLog {
     pub(super) records: Option<Arc<crate::records::Records>>,
     usage: Option<crate::records::Usage>,
     meter: crate::records::Meter,
+    admission: Option<crate::records::Admission>,
     refused: Option<&'static str>,
     record_pending: bool,
     record_status: Option<u16>,
@@ -146,6 +147,7 @@ impl RequestLog {
             records: None,
             usage: None,
             meter: Default::default(),
+            admission: None,
             refused: None,
             record_pending: true,
             record_status: None,
@@ -210,6 +212,7 @@ impl RequestLog {
         if let Some(records) = &self.records {
             let time = (records.clock)();
             let mut meter = std::mem::take(&mut self.meter);
+            meter.admission = self.admission.take();
             if let Some(reading) = records.balance(&self.account) {
                 meter.readings.push(reading);
             }
@@ -250,6 +253,7 @@ impl RequestLog {
         }
     }
     fn prepare_record(&mut self, route: &Route, model: &str) {
+        self.admission = None;
         if !self.record_pending {
             self.record_pending = true;
             self.record_status = None;
@@ -855,9 +859,10 @@ impl Passthrough {
             let sent = grant
                 .start_checked(
                     || {
-                        if self.records.is_closed(&wait.account).map_err(|_| {
+                        wait.admission = self.records.admission(&wait.account).map_err(|_| {
                             model::ModelError::Queue(model::DiagnosticCode::QueueFailure)
-                        })? {
+                        })?;
+                        if wait.admission.is_none() {
                             quota_refused = true;
                             return Ok(None);
                         }

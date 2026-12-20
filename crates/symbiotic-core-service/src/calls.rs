@@ -325,8 +325,21 @@ fn validate_request(args: &Value) -> Result<()> {
         }
     }
     let meter = args.get("meter").ok_or_else(|| invalid("meter"))?;
-    fields(meter, &["readings", "provider"])?;
+    fields(meter, &["readings", "provider", "admission"])?;
     let readings = readings(meter)?;
+    let (admitted_at, admission_readings) = if let Some(admission) = meter.get("admission") {
+        fields(admission, &["time", "readings"])?;
+        let admitted_at = date(string(admission, "time")?, "meter.admission.time")?;
+        if admitted_at > date(string(args, "time")?, "time")? {
+            return Err(invalid("meter.admission.time"));
+        }
+        let readings = admission["readings"]
+            .as_array()
+            .ok_or_else(|| invalid("meter.admission.readings"))?;
+        (Some(admitted_at), readings.as_slice())
+    } else {
+        (None, &[][..])
+    };
     if let Some(provider) = meter.get("provider")
         && !provider
             .as_object()
@@ -334,7 +347,7 @@ fn validate_request(args: &Value) -> Result<()> {
     {
         return Err(invalid("meter.provider"));
     }
-    for reading in readings {
+    for (index, reading) in readings.iter().chain(admission_readings).enumerate() {
         fields(
             reading,
             &[
@@ -372,6 +385,20 @@ fn validate_request(args: &Value) -> Result<()> {
         for key in ["read_at", "resets_at"] {
             if reading.get(key).is_some() {
                 date(string(reading, key)?, key)?;
+            }
+        }
+        if index >= readings.len() {
+            if reading["limit"].as_f64().is_none()
+                || (reading["used"].as_f64().is_none() && reading["remaining"].as_f64().is_none())
+            {
+                return Err(invalid("meter.admission.readings"));
+            }
+            if date(
+                string(reading, "read_at")?,
+                "meter.admission.readings.read_at",
+            )? > admitted_at.ok_or_else(|| invalid("meter.admission.time"))?
+            {
+                return Err(invalid("meter.admission.readings.read_at"));
             }
         }
     }

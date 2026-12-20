@@ -214,6 +214,101 @@ fn allowance_is_replayed_and_reset_clears_it() {
     );
 }
 #[test]
+fn stored_reset_admits_request_before_its_response_reading() {
+    let (_dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    create(&mut store, "job");
+    let reset = chrono::Utc::now() - chrono::Duration::minutes(1);
+    let mut full = record("full", Some(100.0));
+    full["meter"]["readings"][0]["resets_at"] = json!(reset);
+    full["meter"]["readings"][0]["window_minutes"] = json!(10080);
+    ok(&mut store, "request.record", full);
+    let mut recovered = record("after-reset", Some(100.0));
+    let admitted_at = time();
+    recovered["time"] = json!(admitted_at);
+    recovered["meter"]["readings"][0]["resets_at"] = json!(reset);
+    recovered["meter"]["readings"][0]["window_minutes"] = json!(10080);
+    recovered["meter"]["admission"] = json!({"time":admitted_at,"readings":[{
+        "name":"weekly","unit":"percent","used":100.0,"limit":100.0,
+        "window_minutes":10080,"resets_at":reset,"read_at":admitted_at
+    }]});
+    ok(&mut store, "request.record", recovered);
+    let result = report(&mut store, warden.path());
+    assert_eq!(result["quota"]["violations"], json!([]));
+    assert_eq!(result["passed"], true, "{result}");
+}
+
+#[test]
+fn matching_below_limit_observation_admits_request_before_its_response_reading() {
+    let (_dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    create(&mut store, "job");
+    let reset = chrono::Utc::now() + chrono::Duration::hours(1);
+    let mut full = record("full", Some(100.0));
+    full["meter"]["readings"][0]["resets_at"] = json!(reset);
+    full["meter"]["readings"][0]["window_minutes"] = json!(10080);
+    let admitted_at = (chrono::DateTime::parse_from_rfc3339(full["time"].as_str().unwrap())
+        .unwrap()
+        + chrono::Duration::milliseconds(1))
+    .to_rfc3339();
+    ok(&mut store, "request.record", full);
+    let mut recovered = record("observed-open", Some(100.0));
+    recovered["time"] = json!(admitted_at);
+    recovered["meter"]["readings"][0]["resets_at"] = json!(reset);
+    recovered["meter"]["readings"][0]["window_minutes"] = json!(10080);
+    recovered["meter"]["admission"] = json!({"time":admitted_at,"readings":[{
+        "name":"weekly","unit":"percent","used":10.0,"limit":100.0,
+        "window_minutes":10080,"resets_at":reset,"read_at":admitted_at
+    }]});
+    ok(&mut store, "request.record", recovered);
+    let result = report(&mut store, warden.path());
+    assert_eq!(result["quota"]["violations"], json!([]));
+    assert_eq!(result["passed"], true, "{result}");
+}
+
+#[test]
+fn response_recovery_without_admission_evidence_still_violates_quota() {
+    let (_dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    create(&mut store, "job");
+    ok(&mut store, "request.record", record("full", Some(100.0)));
+    ok(
+        &mut store,
+        "request.record",
+        record("unauthorized", Some(10.0)),
+    );
+    let result = report(&mut store, warden.path());
+    assert_eq!(
+        result["quota"]["violations"],
+        json!([{
+            "budget_id":"account/weekly","request_id":"unauthorized",
+            "problem":"request sent while exhausted without an answered allow_over_limit decision"
+        }])
+    );
+    assert_eq!(result["passed"], false);
+}
+#[test]
+fn unrelated_below_limit_observation_does_not_authorize_exhausted_budget() {
+    let (_dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    create(&mut store, "job");
+    ok(&mut store, "request.record", record("full", Some(100.0)));
+    let mut unauthorized = record("unauthorized", Some(10.0));
+    let admitted_at = time();
+    unauthorized["time"] = json!(admitted_at);
+    unauthorized["meter"]["admission"] = json!({"time":admitted_at,"readings":[{
+        "name":"other","unit":"percent","used":10.0,"limit":100.0,"read_at":admitted_at
+    }]});
+    ok(&mut store, "request.record", unauthorized);
+    assert_eq!(
+        report(&mut store, warden.path())["quota"]["violations"],
+        json!([{
+            "budget_id":"account/weekly","request_id":"unauthorized",
+            "problem":"request sent while exhausted without an answered allow_over_limit decision"
+        }])
+    );
+}
+#[test]
 fn malformed_manifests_fail_visibly_and_symlinks_are_not_followed() {
     let (_dir, mut store) = store();
     let warden = tempfile::tempdir().unwrap();
