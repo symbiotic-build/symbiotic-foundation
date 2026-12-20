@@ -142,6 +142,41 @@ fn route_validation_reports_startup_field_and_destination_refusals() {
 }
 
 #[test]
+fn vault_socket_route_validates_configuration_and_crosses_child_boundary() {
+    let mut valid = route();
+    valid.secret_ref = "slot".into();
+    valid.secret = SecretSource::VaultSocket {
+        socket_path: "/synthetic/private.sock".into(),
+        credential_name: "entry".into(),
+    };
+    assert_eq!(validate_routes(&[valid.clone()], FRAME_BYTES), Ok(()));
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        config(dir.path(), vec![valid.clone()], FRAME_BYTES).validate_child_process(),
+        Err(EgressError::ResolverRequiresThreadMode)
+    );
+    let mut child = config(dir.path(), vec![valid.clone()], FRAME_BYTES);
+    child.admission_key = valid.secret.clone();
+    assert_eq!(child.validate_child_process(), Ok(()));
+    let json = serde_json::to_value(&child).unwrap();
+    let restored: ProcessConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(restored.validate_child_process(), Ok(()));
+
+    for (path, name) in [
+        ("relative.sock", "entry"),
+        ("/synthetic/private.sock", ""),
+        ("/synthetic/private.sock", "bad/name"),
+    ] {
+        let mut candidate = valid.clone();
+        candidate.secret = SecretSource::VaultSocket {
+            socket_path: path.into(),
+            credential_name: name.into(),
+        };
+        refused(vec![candidate], FRAME_BYTES, EgressError::InvalidRequest);
+    }
+}
+
+#[test]
 fn route_validation_reports_startup_frame_and_route_set_refusals() {
     let error = EgressError::InvalidFrameConfiguration.to_string();
     for supported in [

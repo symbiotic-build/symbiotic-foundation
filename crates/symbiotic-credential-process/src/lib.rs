@@ -867,6 +867,14 @@ fn validate_route(route: &RouteConfig, max_frame: u32) -> Result<(), EgressError
     {
         return Err(EgressError::InvalidRequest);
     }
+    if let SecretSource::VaultSocket {
+        socket_path,
+        credential_name,
+    } = &route.secret
+        && (!socket_path.is_absolute() || !secrets::valid_credential_name(credential_name))
+    {
+        return Err(EgressError::InvalidRequest);
+    }
     let url = reqwest::Url::parse(&route.destination).map_err(|_| EgressError::InvalidRequest)?;
     let loopback = url.host_str().is_some_and(|host| {
         host == "localhost"

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/symbiotic-authz",
     "crates/symbiotic-supervise",
     "crates/symbiotic-egress",
     "crates/symbiotic-credential-process",

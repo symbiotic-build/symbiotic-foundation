@@ -28,7 +28,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let bytes = SecretSource::OwnerOnlyFile { path: path.into() }.load(1024 * 1024)?;
     let config: ProcessConfig = serde_json::from_slice(&bytes).map_err(
-        |_| "invalid configuration: supported secret backends are `none` and `owner_only_file`",
+        |_| "invalid configuration: supported secret backends are `none`, `owner_only_file`, and `vault_socket`",
     )?;
     symbiotic_core::logging::init(config.log.as_deref())?;
     let process = CredentialProcess::open(config)?;
