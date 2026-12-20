@@ -1236,5 +1236,5 @@ mod health;
 use health::RouteActivity;
 
 #[cfg(test)]
-#[path = "passthrough_tests.rs"]
+#[path = "passthrough_tests/mod.rs"]
 mod tests;

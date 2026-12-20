@@ -1209,7 +1209,7 @@ are deployment choices in the selected currency.
 
 Verification: `request_records_*` checks record delivery, usage, quota refusal,
 restart recovery and allowance readings. The balance tests in
-[`passthrough_tests.rs`](../../crates/symbiotic-gateway/src/passthrough_tests.rs)
+[`passthrough_tests/`](../../crates/symbiotic-gateway/src/passthrough_tests/)
 check warning re-arming and final HTTP 402 balance refresh.
 
 For a MiMo host, this example is one entry in `passthrough.routes`. The host
@@ -1323,7 +1323,7 @@ Provider fixtures use a test-only mapping to loopback HTTP; production routes
 always require HTTPS. Tests cover real Unix sockets and executable shutdown in
 [`passthrough.rs`](../../crates/symbiotic-gateway/tests/passthrough.rs),
 with provider fixtures in
-[`passthrough_tests.rs`](../../crates/symbiotic-gateway/src/passthrough_tests.rs).
+[`passthrough_tests/`](../../crates/symbiotic-gateway/src/passthrough_tests/).
 Login fixtures are in
 [`login.rs`](../../crates/symbiotic-gateway/tests/login.rs)
 and the login module's unit tests.
