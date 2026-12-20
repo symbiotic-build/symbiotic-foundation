@@ -133,6 +133,7 @@ Tool schemas are strict except `finish`, whose Warden-supplied report schema may
 
 - `read {path, start, end}`: lines `start` to `end` of one file, inclusive, numbered. The header shows the actual range returned (`path: lines start-end`). At most `read_max_lines` lines are returned. If the requested range exceeds the limit and another line exists, a cut marker reports the limit and the requested end line.
 - `search {pattern, path, max_hits}`: a regular-expression search over the files under `path` (null: the whole root). Hits are `path:line: text`, at most `min(max_hits, search_max_hits)`. Files with a NUL byte in their first 8 KiB, non-UTF-8 files, special files (including sockets, FIFOs and dangling links), unreadable files and directories, and `.git` directories are skipped. Missing or out-of-root starting paths remain errors.
+  Search streams one line at a time, so a single line without newlines can still occupy memory equal to the entire file size.
 - `list {path}`: the entries of one directory (null: the root), sorted, directories ending in `/`.
 - `note {kind, text, refs}`: adds one notes item and returns its id. `kind` is `covered`, `finding`, `question` or `plan`. `refs` is a list of `{path, ranges}` with inclusive `[start, end]` line ranges.
 - `note_drop {id}`: removes one notes item.
