@@ -15,10 +15,12 @@ futures-util = "0.3"
 hex.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "http1"] }
 httparse = "1"
 libc = "0.2"
 reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +34,8 @@ symbiotic-trace = { path = "../symbiotic-trace" }
 tempfile = "3"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "process", "rt-multi-thread", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tower-service = "0.3"
 tracing.workspace = true
 uuid.workspace = true
 zeroize = "1"

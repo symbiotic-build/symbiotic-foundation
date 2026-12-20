@@ -1,26 +1,7 @@
-//! Reqwest's Unix socket transport skips CONNECT, so reuse the authenticated CLI bridge.
+//! Unix proxy validation and the CLI/login loopback bridge.
 
 use crate::cli::egress_bridge::EgressBridge;
-use std::{
-    error::Error as _,
-    path::{Component, Path},
-};
-
-/// Reqwest wraps hyper-util's CONNECT tunnel error without exposing its type.
-/// A TLS or provider I/O failure after CONNECT has no tunnel error in its chain.
-pub(crate) fn proxy_connect_failed(error: &reqwest::Error) -> bool {
-    if !error.is_connect() {
-        return false;
-    }
-    let mut source = error.source();
-    while let Some(error) = source {
-        if error.to_string().starts_with("tunnel error: ") {
-            return true;
-        }
-        source = error.source();
-    }
-    false
-}
+use std::path::{Component, Path};
 
 pub(crate) fn valid(raw: &str) -> bool {
     let Some(path) = raw.strip_prefix("unix://") else {
@@ -45,13 +26,6 @@ pub(crate) fn bridge(raw: Option<&str>) -> Result<Option<EgressBridge>, String> 
         EgressBridge::start(raw[7..].into(), "passthrough".into())
     })
     .transpose()
-}
-
-pub(crate) fn tracked_bridge(raw: &str, route_label: &str) -> Result<EgressBridge, String> {
-    if !valid(raw) {
-        return Err("egress_proxy must be unix:///absolute/clean/path".into());
-    }
-    EgressBridge::start_tracked(raw[7..].into(), route_label.into())
 }
 
 pub(crate) fn client(

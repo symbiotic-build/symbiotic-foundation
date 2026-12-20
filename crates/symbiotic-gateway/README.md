@@ -29,7 +29,8 @@ The JSON configuration refuses unknown fields and has no `version` field:
   refreshes through HTTP CONNECT. An absent proxy preserves direct egress.
   Routes sharing a login file must use the same effective `egress_proxy`.
   Invalid paths fail configuration validation. A missing socket or rejected CONNECT
-  never falls back to direct egress. For forwarded provider requests, CONNECT
+  never falls back to direct egress. Passthrough routes pool their Unix CONNECT
+  tunnels for sequential HTTP/1.1 requests. For forwarded provider requests, CONNECT
   429 and 503 retry on the same proxy for at most three total sends, with each
   delay capped at five seconds. Other CONNECT rejections fail immediately.
   Login token refreshes and closed-quota usage reads use the non-retrying client.

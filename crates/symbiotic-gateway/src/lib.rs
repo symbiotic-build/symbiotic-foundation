@@ -17,6 +17,7 @@ pub use passthrough::{PassthroughConfig, PassthroughMethod, PassthroughRoute};
 pub mod secrets;
 mod server;
 pub mod stream;
+mod unix_connect;
 mod unix_egress;
 
 use serde::{Deserialize, Serialize};
