@@ -25,6 +25,7 @@ mod balance;
 #[path = "passthrough_usage.rs"]
 mod usage;
 use crate::GatewayError;
+use crate::unix_connect::{RouteClient, RouteResponse, UnixConnectError};
 pub use balance::{BalanceConfig, BalanceProvider, Currency, LowBalance};
 use forward::RequestLog;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -455,42 +456,29 @@ enum Credential {
 }
 struct Route {
     config: PassthroughRoute,
-    proxy: Option<String>,
     account: AccountAdmission,
     credential: Credential,
-    client: reqwest::Client,
-    _egress_bridge: Option<crate::cli::egress_bridge::EgressBridge>,
+    client: RouteClient,
     retries: AccountRetries,
     seen: Mutex<SeenSessions>,
     health: Arc<Mutex<RouteActivity>>,
     balance_refresh: Notify,
 }
-impl Route {
-    fn client(
-        &self,
-        bridge: Option<&crate::cli::egress_bridge::EgressBridge>,
-    ) -> Result<reqwest::Client> {
-        route_client(&self.config, bridge)
+fn route_client(route: &PassthroughRoute, proxy: Option<&str>) -> Result<RouteClient> {
+    if let Some(proxy) = proxy {
+        if !crate::unix_egress::valid(proxy) {
+            return Err(GatewayError::StateUnavailable);
+        }
+        return Ok(RouteClient::Proxied(
+            crate::unix_connect::UnixConnectClient::new(
+                PathBuf::from(&proxy[7..]),
+                Duration::from_secs(route.idle_timeout_seconds),
+                route.max_in_flight,
+            )
+            .map_err(|_| GatewayError::StateUnavailable)?,
+        ));
     }
-
-    fn tracked_client(
-        &self,
-    ) -> Result<Option<(reqwest::Client, crate::cli::egress_bridge::EgressBridge)>> {
-        let Some(proxy) = self.proxy.as_deref() else {
-            return Ok(None);
-        };
-        let bridge = crate::unix_egress::tracked_bridge(proxy, "passthrough")
-            .map_err(|_| GatewayError::StateUnavailable)?;
-        let client = self.client(Some(&bridge))?;
-        Ok(Some((client, bridge)))
-    }
-}
-
-fn route_client(
-    route: &PassthroughRoute,
-    bridge: Option<&crate::cli::egress_bridge::EgressBridge>,
-) -> Result<reqwest::Client> {
-    crate::unix_egress::client(
+    let client = crate::unix_egress::client(
         reqwest::Client::builder()
             .https_only(true)
             .read_timeout(Duration::from_secs(route.idle_timeout_seconds))
@@ -503,9 +491,10 @@ fn route_client(
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never()),
-        bridge,
+        None,
     )
-    .map_err(|_| GatewayError::StateUnavailable)
+    .map_err(|_| GatewayError::StateUnavailable)?;
+    Ok(RouteClient::Direct(client))
 }
 pub(crate) struct Passthrough {
     routes: Vec<Route>,
@@ -581,9 +570,7 @@ impl Passthrough {
                     Credential::Static(key)
                 }
             };
-            let egress_bridge = crate::unix_egress::bridge(proxy.map(String::as_str))
-                .map_err(|_| GatewayError::StateUnavailable)?;
-            let client = route_client(config_route, egress_bridge.as_ref())?;
+            let client = route_client(config_route, proxy.map(String::as_str))?;
             let scope = symbiotic_ai_runtime::account_scope(
                 &config_route.identity(),
                 config_route.account_sharing_key.as_ref(),
@@ -605,11 +592,9 @@ impl Passthrough {
             };
             routes.push(Route {
                 config: config_route.clone(),
-                proxy: proxy.cloned(),
                 account,
                 credential,
                 client,
-                _egress_bridge: egress_bridge,
                 retries,
                 seen: Default::default(),
                 health: Default::default(),
@@ -659,15 +644,17 @@ impl Passthrough {
     pub(crate) fn set_test_wire_base(&mut self, base: String) {
         self.wire_base = Some(base);
         for route in &mut self.routes {
-            route.client = reqwest::Client::builder()
-                .no_proxy()
-                .no_gzip()
-                .no_brotli()
-                .no_deflate()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-                .expect("test client");
+            route.client = RouteClient::Direct(
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .no_gzip()
+                    .no_brotli()
+                    .no_deflate()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .expect("test client"),
+            );
         }
     }
 
@@ -1091,6 +1078,14 @@ async fn connection_request(
         wait.outcome = error.to_string();
     }
     result
+}
+
+fn route_http_error(error: UnixConnectError) -> GatewayError {
+    match error {
+        UnixConnectError::Timeout => GatewayError::Timeout,
+        UnixConnectError::Direct(error) => http_error(error),
+        _ => GatewayError::Transport,
+    }
 }
 
 fn http_error(error: reqwest::Error) -> GatewayError {

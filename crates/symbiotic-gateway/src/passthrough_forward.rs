@@ -623,19 +623,10 @@ impl Passthrough {
         tracing::info!(route = initial.config.name, "request admitted");
         let request_model = wait.model.clone();
         let mut route = initial;
-        #[cfg(test)]
-        let use_tracked_proxy = self.wire_base.is_none();
-        #[cfg(not(test))]
-        let use_tracked_proxy = true;
         let mut fallback = initial.config.fallback_routes.iter();
         let mut started = false;
         let mut join = ItemJoin::new(route.config.max_held_event_bytes);
-        let mut buffered = reqwest::Request::new(
-            reqwest::Method::POST,
-            reqwest::Url::parse("https://provider.invalid")
-                .map_err(|_| GatewayError::InvalidRequest)?,
-        );
-        *buffered.body_mut() = Some(original.clone().into());
+        let mut body = bytes::Bytes::from(original.clone());
         let mut slot = None;
         let mut concurrency = None;
         let mut authentication: Option<(HeaderMap, Option<LoginRequest>)> = None;
@@ -820,17 +811,9 @@ impl Passthrough {
                     .local_error(write, started, 503, "credential_unavailable", wait, None)
                     .await;
             }
-            // Reqwest drops CONNECT status and headers from its error. Keep the bridge
-            // alive after this send so its rejection can be read under concurrency.
-            let mut tracked_bridge = None;
             let transport = async {
-                let tracked = if use_tracked_proxy {
-                    route.tracked_client()?
-                } else {
-                    None
-                };
-                let transport_client = tracked.as_ref().map_or(&route.client, |(client, _)| client);
-                let transport_request = transport_client
+                let request = route
+                    .client
                     .request(
                         match route.config.method {
                             PassthroughMethod::Get => reqwest::Method::GET,
@@ -839,17 +822,10 @@ impl Passthrough {
                         destination,
                     )
                     .headers(headers)
-                    .body(
-                        buffered
-                            .try_clone()
-                            .and_then(|mut request| request.body_mut().take())
-                            .ok_or(GatewayError::StateUnavailable)?,
-                    )
+                    .body(body.clone())
                     .build()
                     .map_err(|_| GatewayError::InvalidRequest)?;
-                let sent = transport_client.execute(transport_request).await;
-                tracked_bridge = tracked.map(|(_, bridge)| bridge);
-                Ok::<_, GatewayError>(sent)
+                Ok::<_, GatewayError>(route.client.execute(request).await)
             };
             let mut was_new = false;
             let mut quota_refused = false;
@@ -919,10 +895,8 @@ impl Passthrough {
             let proxy_connect_failure = sent
                 .as_ref()
                 .err()
-                .is_some_and(crate::unix_egress::proxy_connect_failed);
-            let connect_response = tracked_bridge
-                .as_ref()
-                .and_then(|bridge| bridge.take_connect_failure());
+                .and_then(UnixConnectError::proxy_failure)
+                .is_some();
             let transport_code = sent.as_ref().err().map(|_| {
                 if proxy_connect_failure {
                     "egress_proxy_unavailable"
@@ -944,7 +918,9 @@ impl Passthrough {
                 observed: sent.as_ref().ok().map(|r| r.status().as_u16()),
             };
             let failure = match sent {
-                Err(_) if proxy_connect_failure => Failure::proxy(connect_response),
+                Err(error) if proxy_connect_failure => {
+                    Failure::proxy(error.proxy_failure().flatten().cloned())
+                }
                 Err(_) => Failure::network("network", None),
                 Ok(mut response) => {
                     wait.record_status = Some(response.status().as_u16());
@@ -1282,11 +1258,10 @@ impl Passthrough {
                 slot = None;
             }
             if join.has_completed_items() {
-                *buffered.body_mut() = Some(
-                    join.continuation(&original)
-                        .map_err(|_| GatewayError::InvalidProviderJson)?
-                        .into(),
-                );
+                body = join
+                    .continuation(&original)
+                    .map_err(|_| GatewayError::InvalidProviderJson)?
+                    .into();
             }
             join.next_attempt();
         }
@@ -1294,7 +1269,7 @@ impl Passthrough {
     async fn answer(
         &self,
         route: &Route,
-        response: &mut reqwest::Response,
+        response: &mut RouteResponse,
         write: &mut (impl tokio::io::AsyncWrite + Unpin),
         started: &mut bool,
         join: &mut ItemJoin,
@@ -1565,7 +1540,7 @@ impl Passthrough {
     async fn answer_head(
         &self,
         route: &Route,
-        response: &reqwest::Response,
+        response: &RouteResponse,
         write: &mut (impl tokio::io::AsyncWrite + Unpin),
         kind: &str,
         wait: &mut RequestLog,
@@ -1604,9 +1579,9 @@ fn failure_message(value: &serde_json::Value, secrets: &[String]) -> Result<Opti
         .transpose()
 }
 
-async fn error_body(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+async fn error_body(response: &mut RouteResponse, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+    while let Some(chunk) = response.chunk().await.map_err(route_http_error)? {
         if bytes.len().saturating_add(chunk.len()) > limit {
             return Err(GatewayError::LimitExceeded);
         }

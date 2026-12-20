@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -16,8 +16,6 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-// Match hyper-util's CONNECT response buffer so oversized replies stay final.
-const MAX_OBSERVED_HEADER_BYTES: usize = 8 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TUNNELS: usize = 64;
 const EGRESS_ROUTE_HEADER: &str = "spaceport-egress-route";
@@ -86,10 +84,10 @@ pub(crate) fn format_cli_route_label(family: &str) -> Result<String, String> {
 pub(crate) struct EgressBridge {
     proxy_url: Zeroizing<String>,
     accept_task: JoinHandle<()>,
-    connect_failure: Option<Arc<Mutex<Option<ConnectFailure>>>>,
 }
 
-/// A complete rejection seen on this request's dedicated CONNECT bridge.
+/// Retry metadata for one rejected CONNECT.
+#[derive(Clone, Debug)]
 pub(crate) struct ConnectFailure {
     pub(crate) status: u16,
     pub(crate) retry_after: Option<reqwest::header::HeaderValue>,
@@ -103,18 +101,6 @@ impl Drop for EgressBridge {
 
 impl EgressBridge {
     pub(crate) fn start(socket_path: PathBuf, route_label: String) -> Result<Self, String> {
-        Self::start_with_observation(socket_path, route_label, false)
-    }
-
-    pub(crate) fn start_tracked(socket_path: PathBuf, route_label: String) -> Result<Self, String> {
-        Self::start_with_observation(socket_path, route_label, true)
-    }
-
-    fn start_with_observation(
-        socket_path: PathBuf,
-        route_label: String,
-        tracked: bool,
-    ) -> Result<Self, String> {
         if !valid_route_label(&route_label) {
             return Err("invalid spaceport-egress-route label".into());
         }
@@ -139,28 +125,21 @@ impl EgressBridge {
         let listener =
             TcpListener::from_std(listener).map_err(|e| format!("start egress bridge: {e}"))?;
 
-        let connect_failure = tracked.then(|| Arc::new(Mutex::new(None)));
         let accept_task = runtime.spawn(run_accept_loop(
             listener,
             Arc::new(socket_path),
             expected_auth,
             Arc::from(route_label),
-            connect_failure.clone(),
         ));
 
         Ok(Self {
             proxy_url,
             accept_task,
-            connect_failure,
         })
     }
 
     pub(crate) fn proxy_url(&self) -> &str {
         self.proxy_url.as_str()
-    }
-
-    pub(crate) fn take_connect_failure(&self) -> Option<ConnectFailure> {
-        self.connect_failure.as_ref()?.lock().ok()?.take()
     }
 }
 
@@ -169,7 +148,6 @@ async fn run_accept_loop(
     socket_path: Arc<PathBuf>,
     expected_auth: Arc<Zeroizing<String>>,
     route_label: Arc<str>,
-    connect_failure: Option<Arc<Mutex<Option<ConnectFailure>>>>,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_TUNNELS));
     let mut tunnels = JoinSet::new();
@@ -188,8 +166,7 @@ async fn run_accept_loop(
                     Arc::clone(&socket_path),
                     Arc::clone(&expected_auth),
                     Arc::clone(&route_label),
-                    connect_failure.clone(),
-                    permit,
+                            permit,
                 ));
             }
             Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
@@ -304,7 +281,6 @@ async fn handle_connect(
     socket_path: Arc<PathBuf>,
     expected_auth: Arc<Zeroizing<String>>,
     route_label: Arc<str>,
-    connect_failure: Option<Arc<Mutex<Option<ConnectFailure>>>>,
     _permit: OwnedSemaphorePermit,
 ) {
     let mut buf = Vec::with_capacity(1024);
@@ -366,44 +342,23 @@ async fn handle_connect(
     if !trailing.is_empty() && unix.write_all(trailing).await.is_err() {
         return;
     }
-    if let Some(observed) = connect_failure {
-        let mut response_head = Vec::new();
-        while response_head.len() < MAX_HEADER_BYTES {
-            let Ok(n) = unix.read(&mut scratch).await else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            response_head.extend_from_slice(&scratch[..n]);
-            if let Some(end) = response_head.windows(4).position(|w| w == b"\r\n\r\n") {
-                let end = end + 4;
-                if end <= MAX_OBSERVED_HEADER_BYTES
-                    && let Some(failure) = parse_connect_failure(&response_head[..end])
-                    && let Ok(mut slot) = observed.lock()
-                {
-                    *slot = Some(failure);
-                }
-                break;
-            }
-        }
-        if tcp.write_all(&response_head).await.is_err() {
-            return;
-        }
-    }
     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
 }
 
-fn parse_connect_failure(head: &[u8]) -> Option<ConnectFailure> {
+#[cfg(test)]
+pub(crate) fn parse_connect_failure(head: &[u8]) -> Option<ConnectFailure> {
     let mut headers = [httparse::EMPTY_HEADER; 100];
     let mut response = httparse::Response::new(&mut headers);
     if !matches!(response.parse(head).ok()?, httparse::Status::Complete(_)) {
         return None;
     }
+    connect_failure_from_response(&response).filter(|f| matches!(f.status, 429 | 503))
+}
+
+pub(crate) fn connect_failure_from_response(
+    response: &httparse::Response<'_, '_>,
+) -> Option<ConnectFailure> {
     let status = response.code?;
-    if !matches!(status, 429 | 503) {
-        return None;
-    }
     let mut retry_after = response
         .headers
         .iter()

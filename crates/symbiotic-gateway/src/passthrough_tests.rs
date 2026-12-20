@@ -100,6 +100,64 @@ async fn unix_egress_proxy_rejection_and_missing_socket_never_dial_direct() {
             .is_err()
     );
 }
+#[tokio::test]
+async fn proxied_passthrough_route_reuses_pooled_connect_tunnel_across_sends() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("egress.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut cfg = config(dir.path());
+    cfg.core_socket_path = None;
+    cfg.passthrough.egress_proxy = Some(format!("unix://{}", socket.display()));
+    let mut process = open(cfg).unwrap();
+    Arc::get_mut(&mut process.inner).unwrap().passthrough.routes[0].client =
+        crate::unix_connect::RouteClient::Proxied(crate::unix_connect::tests::client(socket));
+    let server = tokio::spawn(async move {
+        let (mut unix, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(unix.read_u8().await.unwrap());
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("CONNECT provider.invalid:443 HTTP/1.1\r\n")
+        );
+        unix.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let tls_cfg = crate::unix_connect::tests::server_config(
+            crate::unix_connect::tests::PROVIDER_CERT,
+            crate::unix_connect::tests::PROVIDER_KEY,
+        );
+        let mut tls = tokio_rustls::TlsAcceptor::from(tls_cfg)
+            .accept(unix)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(tls.read_u8().await.unwrap());
+            }
+            let mut body = [0u8; 2];
+            tls.read_exact(&mut body).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"result\":\"ok\"}").await.unwrap();
+        }
+    });
+    for _ in 0..2 {
+        let (mut caller, srv) = UnixStream::pair().unwrap();
+        caller
+            .write_all(b"POST /v1/responses HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        let owner = process.clone();
+        let handler = tokio::spawn(async move { connection(&owner, srv, false).await });
+        assert_eq!(decoded(&read(caller).await).0, 200);
+        handler.await.unwrap().unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
 struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
@@ -300,23 +358,25 @@ impl Harness {
         let pass = &mut Arc::get_mut(&mut process.inner).unwrap().passthrough;
         pass.wire_base = Some(fixture.base.clone());
         for mut route in std::mem::take(&mut pass.routes) {
-            route.client = reqwest::Client::builder()
-                .no_proxy()
-                .no_gzip()
-                .no_brotli()
-                .no_deflate()
-                .no_zstd()
-                .http1_only()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .read_timeout(
-                    fixture
-                        .idle_timeout
-                        .unwrap_or(Duration::from_secs(route.config.idle_timeout_seconds)),
-                )
-                .connect_timeout(Duration::from_secs(route.config.idle_timeout_seconds))
-                .build()
-                .unwrap();
+            route.client = RouteClient::Direct(
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .no_gzip()
+                    .no_brotli()
+                    .no_deflate()
+                    .no_zstd()
+                    .http1_only()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .read_timeout(
+                        fixture
+                            .idle_timeout
+                            .unwrap_or(Duration::from_secs(route.config.idle_timeout_seconds)),
+                    )
+                    .connect_timeout(Duration::from_secs(route.config.idle_timeout_seconds))
+                    .build()
+                    .unwrap(),
+            );
             route.credential = match route.credential {
                 Credential::Login(login) => {
                     // Unwrap also detaches the idle task's weak reference before
@@ -889,13 +949,15 @@ async fn cooldown_is_durable_across_runtime_restart() {
     let pass = &mut Arc::get_mut(&mut process.inner).unwrap().passthrough;
     pass.wire_base = Some(fixture.base.clone());
     for route in &mut pass.routes {
-        route.client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .read_timeout(Duration::from_secs(1))
-            .build()
-            .unwrap();
+        route.client = RouteClient::Direct(
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .read_timeout(Duration::from_secs(1))
+                .build()
+                .unwrap(),
+        );
     }
     let listener = bind(&process).unwrap();
     let owner = process.clone();
