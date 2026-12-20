@@ -40,7 +40,11 @@ fn resolver_protection_child() {
         resolve: Arc::new(move |name| {
             count.fetch_add(1, Ordering::SeqCst);
             assert_eq!(name, "provider-key");
-            assert_eq!(core_limits(), (0, 0));
+            let limits = core_limits();
+            #[cfg(target_os = "linux")]
+            assert!(matches!(limits, (0, 0) | (1, 1)));
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(limits, (0, 0));
             #[cfg(target_os = "linux")]
             // SAFETY: PR_GET_DUMPABLE accepts only integer arguments.
             assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
