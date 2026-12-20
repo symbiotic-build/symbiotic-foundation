@@ -321,7 +321,7 @@ async fn read_note_finish_persists_records_and_prints_only_report_fence() {
     assert_eq!(logs.len(), 3);
     assert_eq!(
         logs[0],
-        json!({"step":1,"steps_left":5,"final":false,"response_id":"resp_test","calls":[{"call_id":"call_read","name":"read","arguments":"{\"end\":2,\"path\":\"file.txt\",\"start\":1}","outcome":"ok","result_chars":54,"shown_chars":54}],"notes_added":[],"notes_dropped":[],"stop":null})
+        json!({"step":1,"steps_left":5,"final":false,"response_id":"resp_test","calls":[{"call_id":"call_read","name":"read","arguments":"{\"end\":2,\"path\":\"file.txt\",\"start\":1}","outcome":"ok","result_chars":49,"shown_chars":49}],"notes_added":[],"notes_dropped":[],"stop":null})
     );
     assert_eq!(logs[1]["notes_added"], json!([1]));
     assert_eq!(logs[2]["stop"], "finished");
@@ -331,9 +331,7 @@ async fn read_note_finish_persists_records_and_prints_only_report_fence() {
         json!({"next_id":2,"items":[{"id":1,"step":2,"kind":"covered","text":"read the file","refs":[{"path":"file.txt","ranges":[[1,2]]}]}]})
     );
     let requests = server.requests();
-    assert!(
-        tail(&requests[1]).contains("file.txt: lines 1-2 of 3\n1| first line\n2| second line\n")
-    );
+    assert!(tail(&requests[1]).contains("file.txt: lines 1-2\n1| first line\n2| second line\n"));
     assert!(tail(&requests[2]).contains("\"text\":\"read the file\""));
 }
 
@@ -438,11 +436,11 @@ async fn read_line_output_and_per_step_caps_are_visible() {
     exit(&fixture.run(&server).await, 0);
     let requests = server.requests();
     let text = tail(&requests[1]);
-    assert!(text.contains("[cut: read_max_lines 2; requested through line 3]"));
+    assert!(text.contains("[cut: read_max_lines 2; requested through line 100]"));
     assert!(!text.contains("3| third"));
     let capped = format!(
-        "long.txt: lines 1-2 of 3\n1| {}[cut: 122 of 288 characters]",
-        "界".repeat(94)
+        "long.txt: lines 1-2\n1| {}[cut: 122 of 285 characters]",
+        "界".repeat(99)
     );
     let result = text
         .split("\nResult step 1 tool \"read\" arguments ")
@@ -458,7 +456,7 @@ async fn read_line_output_and_per_step_caps_are_visible() {
     assert!(result.chars().count() <= 150);
     assert!(text.contains("error: reads_per_step exceeded"));
     let logs = fixture.logs();
-    assert_eq!(logs[0]["calls"][1]["result_chars"], 288);
+    assert_eq!(logs[0]["calls"][1]["result_chars"], 285);
     assert_eq!(logs[0]["calls"][1]["shown_chars"], capped.chars().count());
     assert_eq!(logs[0]["calls"][2]["error"], "reads_per_step exceeded");
 }
@@ -1002,23 +1000,24 @@ async fn search_skips_unreadable_files_and_directories_and_returns_text_hits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_streams_requested_lines_and_counts_the_remaining_lines() {
+async fn read_streams_requested_lines_and_detects_cuts() {
     for (bytes, start, expected) in [
         (
             &b"one\ntwo\nthree\n"[..],
             2,
-            "file.txt: lines 2-3 of 3\n2| two\n3| three\n",
+            "file.txt: lines 2-3\n2| two\n3| three\n",
         ),
         (
             &b"one\r\ntwo\r\nthree\r"[..],
             1,
-            "file.txt: lines 1-2 of 3\n1| one\n2| two\n[cut: read_max_lines 2; requested through line 3]\n",
+            "file.txt: lines 1-2\n1| one\n2| two\n[cut: read_max_lines 2; requested through line 100]\n",
         ),
         (
             &b"\n\nlast"[..],
             1,
-            "file.txt: lines 1-2 of 3\n1| \n2| \n[cut: read_max_lines 2; requested through line 3]\n",
+            "file.txt: lines 1-2\n1| \n2| \n[cut: read_max_lines 2; requested through line 100]\n",
         ),
+        (&b"one\ntwo"[..], 1, "file.txt: lines 1-2\n1| one\n2| two\n"),
     ] {
         let fixture = Fixture::new(json!({"read_max_lines":2}));
         fs::write(fixture.root.join("file.txt"), bytes).unwrap();
@@ -1041,11 +1040,11 @@ async fn output_cap_counts_unicode_and_keeps_the_marker_for_tiny_limits() {
         (
             60,
             format!(
-                "file.txt: lines 1-1 of 1\n1| {}[cut: 33 of 229 characters]",
-                "界".repeat(5)
+                "file.txt: lines 1-1\n1| {}[cut: 33 of 224 characters]",
+                "界".repeat(10)
             ),
         ),
-        (1, "[cut: 0 of 229 characters]".into()),
+        (1, "[cut: 0 of 224 characters]".into()),
     ] {
         let fixture = Fixture::new(json!({"tool_output_max_chars":limit}));
         fs::write(fixture.root.join("file.txt"), "界".repeat(200)).unwrap();

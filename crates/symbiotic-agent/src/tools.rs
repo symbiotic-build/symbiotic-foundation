@@ -89,28 +89,39 @@ impl Tools {
         }
         let file =
             fs::File::open(self.resolve(&args.path)?).map_err(|e| format!("{}: {e}", args.path))?;
+        Self::read_lines(&args, max_lines, BufReader::new(file))
+    }
+
+    fn read_lines(args: &Read, max_lines: usize, reader: impl BufRead) -> Result<String, String> {
         let requested_end = args.end.min(args.start.saturating_add(max_lines - 1));
         let mut selected = String::new();
-        let mut line_count = 0;
-        for line in BufReader::new(file).lines() {
+        let mut shown_end = 0;
+        let mut lines = reader.lines();
+        for (index, line) in lines.by_ref().take(requested_end).enumerate() {
             let line = line.map_err(|e| format!("{}: {e}", args.path))?;
-            line_count += 1;
-            if (args.start..=requested_end).contains(&line_count) {
-                selected.push_str(&format!("{line_count}| {line}\n"));
+            shown_end = index + 1;
+            if shown_end >= args.start {
+                selected.push_str(&format!("{shown_end}| {line}\n"));
             }
         }
-        let end = args.end.min(line_count);
-        if args.start > end {
+        if args.start > shown_end {
             return Err("read start is beyond the last line".into());
         }
-        let shown_end = requested_end.min(line_count);
         let mut result = format!(
-            "{}: lines {}-{} of {}\n{selected}",
-            args.path, args.start, shown_end, line_count
+            "{}: lines {}-{shown_end}\n{selected}",
+            args.path, args.start
         );
-        if shown_end < end {
+        if shown_end == requested_end
+            && requested_end < args.end
+            && lines
+                .next()
+                .transpose()
+                .map_err(|e| format!("{}: {e}", args.path))?
+                .is_some()
+        {
             result.push_str(&format!(
-                "[cut: read_max_lines {max_lines}; requested through line {end}]\n"
+                "[cut: read_max_lines {max_lines}; requested through line {}]\n",
+                args.end
             ));
         }
         Ok(result)
@@ -239,24 +250,28 @@ impl Tools {
                 Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(()),
                 Err(error) => return Err(error.to_string()),
             };
-            let mut bytes = Vec::new();
+            let mut prefix = Vec::new();
             file.by_ref()
                 .take(8192)
-                .read_to_end(&mut bytes)
+                .read_to_end(&mut prefix)
                 .map_err(|e| e.to_string())?;
-            if bytes.contains(&0) {
+            if prefix.contains(&0) {
                 return Ok(());
             }
-            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                return Ok(());
-            };
-            for (index, line) in text.lines().enumerate() {
-                if pattern.is_match(line) {
-                    hits.push(format!("{relative}:{}: {line}", index + 1));
-                    if hits.len() == limit {
-                        break;
+            let file_hit_start = hits.len();
+            let reader = BufReader::new(prefix.as_slice().chain(file));
+            for (index, line) in reader.lines().enumerate() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(error) if error.kind() == ErrorKind::InvalidData => {
+                        hits.truncate(file_hit_start);
+                        return Ok(());
                     }
+                    Err(error) => return Err(error.to_string()),
+                };
+                // Validate the entire file even after reaching the hit limit.
+                if hits.len() < limit && pattern.is_match(&line) {
+                    hits.push(format!("{relative}:{}: {line}", index + 1));
                 }
             }
         }
@@ -359,6 +374,48 @@ pub(crate) fn cap(text: &str, limit: usize) -> Capped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_opening_range_consumes_only_one_lookahead_line() {
+        let text = format!("one\ntwo\nthree\n{}", "tail\n".repeat(8192));
+        let mut reader = BufReader::with_capacity(8, std::io::Cursor::new(text.as_bytes()));
+        let args = Read {
+            path: "file.txt".into(),
+            start: 1,
+            end: 100,
+        };
+        assert_eq!(
+            Tools::read_lines(&args, 2, &mut reader).unwrap(),
+            "file.txt: lines 1-2\n1| one\n2| two\n[cut: read_max_lines 2; requested through line 100]\n"
+        );
+        assert_eq!(reader.get_ref().position(), 16);
+        assert_eq!(reader.lines().next().unwrap().unwrap(), "tail");
+    }
+
+    #[test]
+    fn search_discards_early_hits_after_late_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "needle kept\n").unwrap();
+        let mut invalid = format!("needle discarded\n{}", "other\n".repeat(4096)).into_bytes();
+        invalid.push(0xff);
+        fs::write(dir.path().join("b.txt"), invalid).unwrap();
+        // Split a UTF-8 character across the binary prefix boundary.
+        fs::write(
+            dir.path().join("c.txt"),
+            format!("{}界\0\nneedle later\n", "a".repeat(8191)),
+        )
+        .unwrap();
+        let tools = Tools::new(dir.path()).unwrap();
+        let args = Search {
+            pattern: "needle".into(),
+            path: None,
+            max_hits: None,
+        };
+        assert_eq!(
+            tools.search(args, 2).unwrap(),
+            "a.txt:1: needle kept\nc.txt:2: needle later\n[cut: search hit limit reached]"
+        );
+    }
 
     #[test]
     fn request_tools_use_strict_schemas_except_finish() {
