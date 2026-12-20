@@ -227,11 +227,12 @@ poll adds its currency, remaining balance and poll time. Optional
 
 When `core_socket_path` is configured, the gateway queues records to one SQLite writer as each attempt ends. Recording
 never blocks or fails the call. `state_dir/outbox.sqlite` uses WAL,
-`synchronous=FULL` and `user_version` 1. Migration 1 creates `outbox`, which orders
-records by `seq` and makes `request_id` unique, and `gate`, which stores each
+`synchronous=FULL` and `user_version` 2. The schema creates `outbox`, which orders
+records by `seq`, makes `request_id` unique, and tracks `delivery_status`, and `gate`, which stores each
 account's latest local and core observations, including `over_limit_allowed`.
-The native outbox cost is one insert per attempt, an indexed head read and one
-delete per acknowledged delivery. Gate observations add one account upsert per
+Version 1 stores migrate to version 2 with existing receipts marked `pending`.
+The native outbox cost is one insert per attempt, an indexed pending head read and one
+delete per acknowledged delivery. A conflicting receipt gets one status update instead. Gate observations add one account upsert per
 observation update. The writer keeps disk work off the request handler.
 Failed writes log `outbox_write_failed` or `gate_write_failed`.
 
@@ -242,9 +243,9 @@ observations across restarts. When `core_socket_path` is configured, one drain
 task sends records in order over `core_socket_path` using the core's
 `request.record` JSON-line protocol. It reuses its connection while draining. Each delivery uses `io_timeout_seconds`.
 Success removes the row and updates the quota gate from the returned budgets.
-`request_id_conflict` logs an error and retains the row for recovery. Other failures retain
+`request_id_conflict` logs an error and retains the row as `conflicted` without selecting it again. The drain continues with the next pending receipt, including after a restart. Other failures retain
 rows and retry with delays doubling from 1 s to 30 s. New records wake the drain.
-Startup drains records retained across restarts.
+Startup drains pending records retained across restarts.
 
 A Codex percent reading carries a limit of 100 only when its window is 10 080
 minutes. Other header readings carry no limit. Before every upstream attempt,

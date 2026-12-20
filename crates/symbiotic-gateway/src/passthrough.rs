@@ -1017,11 +1017,11 @@ async fn connection_request(
     let id = request_id
         .filter(|_| !invalid_id)
         .and_then(|value| std::str::from_utf8(value).ok());
-    if let Some(id) = id {
-        wait.span.record("request_id", id);
-        wait.request_id = id.to_owned();
-    }
     let Some(route) = route else {
+        if let Some(id) = id {
+            wait.span.record("request_id", id);
+            wait.request_id = id.to_owned();
+        }
         return refuse(process, socket, 404, "route_not_found", wait).await;
     };
     wait.route = Some(route.config.name.clone());
@@ -1030,6 +1030,10 @@ async fn connection_request(
     // A caller's first-attempt key must not name another request's retry receipt.
     if id.is_some_and(overlaps_retry_receipt) {
         return refuse(process, socket, 400, "request_id_invalid", wait).await;
+    }
+    if let Some(id) = id {
+        wait.span.record("request_id", id);
+        wait.request_id = id.to_owned();
     }
     wait.records = Some(pass.records.clone());
     if request.length > route.config.max_request_bytes {

@@ -37,7 +37,7 @@ impl FakeCore {
                                 if stream.read_line(&mut line).await.unwrap() == 0 { break; }
                                 let call: Value = serde_json::from_str(&line).unwrap();
                                 let record = call["call"] == "request.record";
-                                let reply = if record && conflict { json!({"error":{"reason":"request_id_conflict","message":"synthetic conflict"}}) }
+                                let reply = if record && conflict && call["args"]["request_id"] == "job-1" { json!({"error":{"reason":"request_id_conflict","message":"synthetic conflict"}}) }
                                 else { json!({"ok":{"duplicate":false,"seq":1,"budgets":budgets.lock().unwrap().clone()}}) };
                                 if !record { assert_eq!(call["call"], "budget.get"); gets.fetch_add(1, Ordering::SeqCst); }
                                 if stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.is_err() { break; }
@@ -374,7 +374,7 @@ async fn request_records_passed_weekly_reset_opens_the_gate_without_core() {
 }
 
 #[tokio::test]
-async fn request_records_conflict_is_deleted_without_blocking_the_next_row() {
+async fn request_records_conflict_is_retained_without_blocking_the_next_row() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = FakeCore::start(&dir.path().join("core.sock"), true).await;
     let mut provider = Fixture::start().await;
@@ -401,6 +401,28 @@ async fn request_records_conflict_is_deleted_without_blocking_the_next_row() {
         assert_eq!(core.next().await["request_id"], id);
     }
     empty_outbox(&harness.process).await;
+    let state_dir = &harness.process.config().state_dir;
+    let conn = rusqlite::Connection::open(state_dir.join("outbox.sqlite")).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    let (request_id, body, status): (String, String, String) = conn
+        .query_row(
+            "SELECT request_id, record, delivery_status FROM outbox",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(request_id, "job-1");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["request_id"],
+        "job-1"
+    );
+    assert_eq!(status, "conflicted");
+    drop(conn);
+    let reopened = crate::outbox::Outbox::open(state_dir).unwrap();
+    assert!(reopened.first().await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -495,7 +517,7 @@ async fn request_records_core_outage_survives_restart_and_drains_in_order() {
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        1
+        2
     );
     assert_eq!(
         conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))

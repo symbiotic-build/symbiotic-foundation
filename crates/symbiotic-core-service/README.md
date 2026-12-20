@@ -94,6 +94,7 @@ Fields:
   An absent or invalid header leaves the generated `local-<uuid>` ID.
   On the [forwarder socket](../symbiotic-gateway/README.md#forwarder-socket), the gateway ignores that header and generates `<run identity>-<32 hexadecimal characters>` from the connection's first line.
   On both sockets, attempt n ≥ 2 carries `<request ID of attempt 1>.<n>`. The core is idempotent on it.
+  The owner socket refuses a caller ID ending in a canonical retry suffix (`.2` through `.<u32::MAX>`, without leading zeros) with HTTP 400 `request_id_invalid` before provider dispatch or record creation. For example, `ticket.2` cannot be a caller ID because it can name retry 2 of `ticket`.
 - `job_id` (string, required): the same for every attempt.
   On the owner socket, it is the request ID of attempt 1 before the last `-`, or the whole ID if no `-` occurs.
   For Warden, this is the caller's job id. On the forwarder socket, it is the run identity.

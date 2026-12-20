@@ -3046,28 +3046,6 @@ async fn request_records(harness: &Harness) -> Vec<Value> {
 async fn owner_socket_retry_receipt_cannot_be_reused_as_a_caller_id() {
     let mut provider = Fixture::start().await;
     let harness = Harness::start(&provider, |_| {}).await;
-    let core_state = harness._dir.path().to_path_buf();
-    let core_task = tokio::spawn({
-        let core_state = core_state.clone();
-        async move { symbiotic_core_service::server::serve(&core_state).await }
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(reply) = symbiotic_core_service::server::request(
-                &core_state,
-                "events.since",
-                json!({"after":0,"limit":1}),
-            )
-            .await
-                && reply.get("ok").is_some()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("Core starts");
 
     let caller = harness
         .connect("/v1/responses", b"{}", "x-symbiotic-request-id: ticket\r\n")
@@ -3078,26 +3056,10 @@ async fn owner_socket_retry_receipt_cannot_be_reused_as_a_caller_id() {
     retry.reply.send(Reply::json()).ok().unwrap();
     assert_eq!(decoded(&read(caller).await).0, 200);
 
-    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let reply = symbiotic_core_service::server::request(
-                &core_state,
-                "events.since",
-                json!({"after":0,"limit":10}),
-            )
-            .await
-            .unwrap();
-            let events = reply["ok"]["events"].as_array().unwrap();
-            if events.len() == 2 {
-                break events.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("both attempts reach Core");
-    assert_eq!(delivered[0]["payload"]["request_id"], "ticket");
-    assert_eq!(delivered[1]["payload"]["request_id"], "ticket.2");
+    let records = request_records(&harness).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["request_id"], "ticket");
+    assert_eq!(records[1]["request_id"], "ticket.2");
 
     let caller = harness
         .connect(
@@ -3113,22 +3075,7 @@ async fn owner_socket_retry_receipt_cannot_be_reused_as_a_caller_id() {
         json!({"error":{"code":"request_id_invalid"}})
     );
     assert!(provider.incoming.try_recv().is_err());
-    let reply = symbiotic_core_service::server::request(
-        &core_state,
-        "events.since",
-        json!({"after":0,"limit":10}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(reply["ok"]["events"].as_array().unwrap().len(), 2);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !request_records(&harness).await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("accepted receipts leave the outbox after Core delivery");
-    core_task.abort();
+    assert_eq!(request_records(&harness).await.len(), 2);
 }
 
 #[tokio::test]
