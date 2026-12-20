@@ -5,13 +5,18 @@
 #![cfg(feature = "queue")]
 
 mod core_parity;
+mod job_dispatch;
 mod leases_and_abandonment;
 mod rate_and_traces;
-mod reconciliation_and_jobs;
+mod reconciliation;
+mod reservation_and_recovery;
+mod retry_deadlines_and_refs;
 
+use job_dispatch::*;
 use leases_and_abandonment::*;
 use rate_and_traces::*;
-use reconciliation_and_jobs::*;
+use reconciliation::*;
+use reservation_and_recovery::*;
 
 use async_trait::async_trait;
 use chrono::Utc;
