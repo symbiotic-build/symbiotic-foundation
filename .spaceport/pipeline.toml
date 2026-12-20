@@ -29,7 +29,7 @@ needs = ["clippy"]
 caches = ["cargo_registry", "target"]
 paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/**", "examples/**", "fuzz/**"]
 run = [
-  "cargo test --release --locked -p symbiotic-ai-runtime --test runtime production_request_debug_dir_is_refused_at_bind_time -- --exact",
+  "cargo test --release --locked -p symbiotic-ai-runtime --test runtime registry_and_limits::production_request_debug_dir_is_refused_at_bind_time -- --exact",
   "cargo test --workspace --locked",
   "cargo test --locked -p symbiotic-credential-process --test egress authority::executable_preserves_numeric_provider_cost_after_restart -- --exact",
   "cargo test -p symbiotic-core --features schema --locked --test schemas",
