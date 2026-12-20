@@ -82,6 +82,123 @@ fn budget(allowed: bool, at: DateTime<Utc>, reset: DateTime<Utc>) -> Value {
 }
 
 #[tokio::test]
+async fn real_core_receipt_revokes_old_window_allowance_and_persists_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let core_state = dir.path().join("core-state");
+    let at = (test_clock::clock())();
+    let old_reset = DateTime::from_timestamp(at.timestamp() + 3600, 0).unwrap();
+    let new_reset = old_reset + chrono::Duration::seconds(61);
+    let mut store = symbiotic_core_service::Store::open(&core_state).unwrap();
+    let seed = json!({
+        "request_id":"seed","job_id":"job","account":"tenant/account",
+        "route":"responses","model":"model","status":200,"time":at,
+        "usage":{"normalized":{"input_tokens":1},"provider":{}},
+        "meter":{"readings":[{"name":"codex.secondary","unit":"percent",
+            "used":100.0,"limit":100.0,"window_minutes":10080,
+            "read_at":at-chrono::Duration::seconds(1),"resets_at":old_reset}],"provider":{}}
+    });
+    let seeded: Value = serde_json::from_str(&symbiotic_core_service::dispatch(
+        &mut store,
+        &json!({"call":"request.record","args":seed}).to_string(),
+    ))
+    .unwrap();
+    assert!(seeded.get("ok").is_some(), "{seeded}");
+    let decision = seeded["ok"]["budgets"][0]["open_decision_ids"][1]
+        .as_str()
+        .unwrap();
+    let answered: Value = serde_json::from_str(&symbiotic_core_service::dispatch(
+        &mut store,
+        &json!({"call":"decision.answer","args":{
+            "decision_id":decision,"revision":1,
+            "answer":{"kind":"option","optionId":"allow_over_limit"},
+            "answered_by":{"id":"operator","kind":"human","displayName":"Operator"}
+        }})
+        .to_string(),
+    ))
+    .unwrap();
+    assert!(answered.get("ok").is_some(), "{answered}");
+    drop(store);
+
+    let state = core_state.clone();
+    let core_task = tokio::spawn(async move {
+        symbiotic_core_service::server::serve(&state).await.unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while symbiotic_core_service::server::request(
+            &core_state,
+            "budget.get",
+            json!({"account":"tenant/account"}),
+        )
+        .await
+        .is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, |c| {
+        c.core_socket_path = Some(core_state.join("core.sock"))
+    })
+    .await;
+    let caller = harness.connect("/v1/responses", b"{}", "").await;
+    provider
+        .next()
+        .await
+        .reply
+        .send(responses_reply(100, new_reset.timestamp()))
+        .ok()
+        .unwrap();
+    assert_eq!(decoded(&read(caller).await).0, 200);
+    empty_outbox(&harness.process).await;
+    let receipt = symbiotic_core_service::server::request(
+        &core_state,
+        "budget.get",
+        json!({"account":"tenant/account"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["ok"]["budgets"][0]["over_limit_allowed"], false);
+    assert_eq!(
+        receipt["ok"]["budgets"][0]["open_decision_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let caller = harness.connect("/v1/responses", b"{}", "").await;
+    let (status, _, body) = decoded(&read(caller).await);
+    assert_eq!(status, 402);
+    assert!(String::from_utf8_lossy(&body).contains("quota_exhausted"));
+    assert!(provider.incoming.try_recv().is_err());
+    harness
+        .process
+        .inner
+        .passthrough
+        .records
+        .outbox
+        .flush()
+        .await
+        .unwrap();
+    let restored =
+        crate::records::Records::open(harness.process.config(), test_clock::clock()).unwrap();
+    assert!(restored.is_closed("tenant/account").unwrap());
+    assert!(restored.closed("tenant/account", None).await.unwrap());
+    core_task.abort();
+    let _ = core_task.await;
+    let mut reopened_core = symbiotic_core_service::Store::open(&core_state).unwrap();
+    let reopened: Value = serde_json::from_str(&symbiotic_core_service::dispatch(
+        &mut reopened_core,
+        &json!({"call":"budget.get","args":{"account":"tenant/account"}}).to_string(),
+    ))
+    .unwrap();
+    assert_eq!(reopened["ok"]["budgets"][0]["over_limit_allowed"], false);
+}
+
+#[tokio::test]
 async fn old_window_allowance_lapses_on_early_reset() {
     let (capture, _subscriber) = LogCapture::install("info");
     let dir = tempfile::tempdir().unwrap();

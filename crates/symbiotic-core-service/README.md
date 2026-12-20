@@ -127,7 +127,7 @@ Fields:
 - **Spent** is `used` when present, else `limit - remaining`.
 - **States:** `open` below 90 % of the limit; `warning` from 90 %; `exhausted` from 100 %.
 - **Decisions:** entering `warning` opens one decision (continue to 100 %, pause new jobs on this account, or move them to another route). Entering `exhausted` opens a second decision: allow spending past the limit (on Codex, credits) or keep refusing. Answering it with `allow_over_limit` sets `over_limit_allowed`.
-- **Window reset:** a reading below 90 % moves the budget back to `open`, withdraws its open decisions and clears `over_limit_allowed`.
+- **Window reset:** a reading below 90 % moves the budget back to `open`, withdraws its open decisions and clears `over_limit_allowed`. Core also clears that allowance when a previous reading predates its scheduled reset and the new reading reaches it, or when the provider moves `resets_at` forward by more than 60 seconds. If the new window is already `warning` or `exhausted`, Core withdraws old open decisions and opens fresh decisions for that window, including a new choice to allow spending past the limit.
 - **Order:** a reading older than the budget's last reading (by `read_at`) is stored with its request but does not move the budget, so an outbox draining old records cannot roll the meter back.
 - **Job cost** is the per-field sum of `usage.normalized` over the job's requests.
 

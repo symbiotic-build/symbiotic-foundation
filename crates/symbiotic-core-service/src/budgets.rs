@@ -1,6 +1,21 @@
 use crate::*;
 use symbiotic_core::decision::*;
 
+pub(crate) fn window_reset(old: &Value, new: &Value) -> Result<bool> {
+    let Some(old_reset) = old["resets_at"].as_str() else {
+        return Ok(false);
+    };
+    let old_reset = date(old_reset, "resets_at")?;
+    let old_read_at = date(string(old, "read_at")?, "read_at")?;
+    let new_read_at = date(string(new, "read_at")?, "read_at")?;
+    Ok((old_read_at < old_reset && old_reset <= new_read_at)
+        || new["resets_at"]
+            .as_str()
+            .map(|reset| date(reset, "resets_at"))
+            .transpose()?
+            .is_some_and(|reset| reset - old_reset > chrono::Duration::seconds(60)))
+}
+
 pub(crate) fn get(conn: &Connection, account: &str) -> Result<Vec<Value>> {
     let budgets = rows(
         conn,
@@ -63,33 +78,20 @@ pub(crate) fn apply(conn: &Connection, account: &str, reading: &Value, time: &st
     } else {
         "open"
     };
-    let allowed = state != "open" && old.as_ref().is_some_and(|v| v["over_limit_allowed"] == 1);
     let mut normalized = reading.clone();
     normalized["read_at"] = json!(read_at);
+    let reset = old
+        .as_ref()
+        .map(|v| window_reset(&v["meter"], &normalized))
+        .transpose()?
+        .unwrap_or(false);
+    let allowed =
+        state != "open" && !reset && old.as_ref().is_some_and(|v| v["over_limit_allowed"] == 1);
+    let effective_old_state = if reset { "open" } else { old_state };
     conn.execute("INSERT INTO budgets(id,account,name,unit,\"limit\",spent,meter,state,warn_at,over_limit_allowed,read_at,updated) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(id) DO UPDATE SET unit=excluded.unit,\"limit\"=excluded.\"limit\",spent=excluded.spent,meter=excluded.meter,state=excluded.state,over_limit_allowed=excluded.over_limit_allowed,read_at=excluded.read_at,updated=excluded.updated", params![id,account,name,string(reading,"unit")?,limit,spent,normalized.to_string(),state,warn_at,allowed,read_at])?;
     let payload = json!({"budget_id":id,"account":account,"reading":normalized,"spent":spent,"limit":limit,"state":state});
     append(conn, "budget", &id, "budget.reading", &payload)?;
-    if old_state == "open" && state != "open" {
-        let (_, event) = append(
-            conn,
-            "budget",
-            &id,
-            "budget.warning",
-            &json!({"budget_id":id,"account":account,"state":"warning","spent":spent,"limit":limit}),
-        )?;
-        open_decision(conn, &id, "warning", event)?;
-    }
-    if old_state != "exhausted" && state == "exhausted" {
-        let (_, event) = append(
-            conn,
-            "budget",
-            &id,
-            "budget.exhausted",
-            &json!({"budget_id":id,"account":account,"state":"exhausted","spent":spent,"limit":limit}),
-        )?;
-        open_decision(conn, &id, "exhausted", event)?;
-    }
-    if old_state != "open" && state == "open" {
+    if old_state != "open" && (state == "open" || reset) {
         for mut decision in rows(
             conn,
             "SELECT * FROM decisions WHERE budget_id=?1 AND state='open' ORDER BY rowid",
@@ -112,6 +114,26 @@ pub(crate) fn apply(conn: &Connection, account: &str, reading: &Value, time: &st
                 &decision,
             )?;
         }
+    }
+    if effective_old_state == "open" && state != "open" {
+        let (_, event) = append(
+            conn,
+            "budget",
+            &id,
+            "budget.warning",
+            &json!({"budget_id":id,"account":account,"state":"warning","spent":spent,"limit":limit}),
+        )?;
+        open_decision(conn, &id, "warning", event)?;
+    }
+    if effective_old_state != "exhausted" && state == "exhausted" {
+        let (_, event) = append(
+            conn,
+            "budget",
+            &id,
+            "budget.exhausted",
+            &json!({"budget_id":id,"account":account,"state":"exhausted","spent":spent,"limit":limit}),
+        )?;
+        open_decision(conn, &id, "exhausted", event)?;
     }
     Ok(())
 }

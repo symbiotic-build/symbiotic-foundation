@@ -1,6 +1,98 @@
 mod common;
 use common::*;
 use serde_json::json;
+
+fn exhausted_reading(
+    id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    reset: chrono::DateTime<chrono::Utc>,
+) -> serde_json::Value {
+    let mut request = record(id, Some(100.0));
+    request["time"] = json!(at);
+    request["meter"]["readings"][0]["read_at"] = json!(at);
+    request["meter"]["readings"][0]["resets_at"] = json!(reset);
+    request["meter"]["readings"][0]["window_minutes"] = json!(10080);
+    request
+}
+
+#[test]
+fn exhausted_new_window_clears_allowance_and_reopens_decisions() {
+    for scheduled in [true, false] {
+        let (dir, mut store) = store();
+        let at = chrono::Utc::now();
+        let old_at = at - chrono::Duration::minutes(2);
+        let old_reset = if scheduled {
+            at - chrono::Duration::minutes(1)
+        } else {
+            at + chrono::Duration::hours(1)
+        };
+        ok(
+            &mut store,
+            "request.record",
+            exhausted_reading("old", old_at, old_reset),
+        );
+        let old_decisions = budget(&mut store)["open_decision_ids"].clone();
+        answer(
+            &mut store,
+            old_decisions[1].as_str().unwrap(),
+            "allow_over_limit",
+        );
+
+        if !scheduled {
+            ok(
+                &mut store,
+                "request.record",
+                exhausted_reading(
+                    "jitter",
+                    at - chrono::Duration::seconds(1),
+                    old_reset + chrono::Duration::seconds(60),
+                ),
+            );
+            let unchanged = budget(&mut store);
+            assert_eq!(unchanged["over_limit_allowed"], true);
+            assert_eq!(unchanged["open_decision_ids"], json!([old_decisions[0]]));
+        }
+
+        let new_reset = if scheduled {
+            old_reset
+        } else {
+            old_reset + chrono::Duration::seconds(121)
+        };
+        ok(
+            &mut store,
+            "request.record",
+            exhausted_reading("new", at, new_reset),
+        );
+        let fresh = budget(&mut store);
+        assert_eq!(fresh["state"], "exhausted");
+        assert_eq!(fresh["over_limit_allowed"], false);
+        assert_eq!(fresh["open_decision_ids"].as_array().unwrap().len(), 2);
+        assert_ne!(fresh["open_decision_ids"][0], old_decisions[0]);
+        assert_ne!(fresh["open_decision_ids"][1], old_decisions[1]);
+        let kinds = events(&mut store)
+            .into_iter()
+            .map(|e| e["kind"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &kinds[kinds.len() - 6..],
+            [
+                "budget.reading",
+                "decision.withdrawn",
+                "budget.warning",
+                "decision.opened",
+                "budget.exhausted",
+                "decision.opened",
+            ]
+        );
+        drop(store);
+        let mut reopened = symbiotic_core_service::Store::open(dir.path()).unwrap();
+        assert_eq!(budget(&mut reopened)["over_limit_allowed"], false);
+        assert_eq!(
+            budget(&mut reopened)["open_decision_ids"],
+            fresh["open_decision_ids"]
+        );
+    }
+}
 #[test]
 fn thresholds_open_one_decision_each_and_reset_withdraws_open_decisions() {
     let (_dir, mut store) = store();

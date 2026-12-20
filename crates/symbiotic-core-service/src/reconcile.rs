@@ -123,7 +123,7 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
         "SELECT seq, time, subject_id, kind, payload, NULL FROM events
          WHERE kind IN ('budget.reading', 'budget.warning', 'budget.exhausted', 'decision.answered')
          UNION ALL
-         SELECT events.seq, events.time, events.subject_id, events.kind,
+         SELECT events.seq, requests.time, events.subject_id, events.kind,
                 COALESCE(json_extract(requests.meter, '$.admission'), 'null'), requests.account
          FROM requests CROSS JOIN events
            ON events.subject_kind = 'request' AND events.subject_id = requests.request_id
@@ -143,6 +143,10 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
         match kind.as_str() {
             "budget.reading" => {
                 let q = quotas.entry(id.clone()).or_default();
+                if budgets::window_reset(&q.reading, &p["reading"])? {
+                    q.allowed = false;
+                    q.warned = false;
+                }
                 q.account = string(p, "account")?.into();
                 q.state = string(p, "state")?.into();
                 q.reading = p["reading"].clone();
@@ -182,8 +186,18 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
                     .and_then(Value::as_str)
                     .map(|time| date(time, "meter.admission.time"))
                     .transpose()?;
+                let request_at = date(&time, "request.time")?;
                 for (budget, q) in &quotas {
-                    if q.account == account && q.state == "exhausted" && !q.allowed {
+                    let allowance_expired = q.allowed
+                        && q.reading["resets_at"]
+                            .as_str()
+                            .map(|reset| date(reset, "resets_at"))
+                            .transpose()?
+                            .is_some_and(|reset| reset <= admitted_at.unwrap_or(request_at));
+                    if q.account == account
+                        && q.state == "exhausted"
+                        && (!q.allowed || allowance_expired)
+                    {
                         let recovered = admitted_at.is_some_and(|time| {
                             p["readings"].as_array().is_some_and(|readings| {
                                 readings.iter().any(|reading| {
