@@ -325,8 +325,21 @@ fn validate_request(args: &Value) -> Result<()> {
         }
     }
     let meter = args.get("meter").ok_or_else(|| invalid("meter"))?;
-    fields(meter, &["readings", "provider"])?;
+    fields(meter, &["readings", "provider", "admission"])?;
     let readings = readings(meter)?;
+    let (admitted_at, admission_readings) = if let Some(admission) = meter.get("admission") {
+        fields(admission, &["time", "readings"])?;
+        let admitted_at = date(string(admission, "time")?, "meter.admission.time")?;
+        if admitted_at > date(string(args, "time")?, "time")? {
+            return Err(invalid("meter.admission.time"));
+        }
+        let readings = admission["readings"]
+            .as_array()
+            .ok_or_else(|| invalid("meter.admission.readings"))?;
+        (Some(admitted_at), readings.as_slice())
+    } else {
+        (None, &[][..])
+    };
     if let Some(provider) = meter.get("provider")
         && !provider
             .as_object()
@@ -334,10 +347,15 @@ fn validate_request(args: &Value) -> Result<()> {
     {
         return Err(invalid("meter.provider"));
     }
-    for reading in readings {
-        fields(
-            reading,
-            &[
+    for (index, reading) in readings.iter().chain(admission_readings).enumerate() {
+        let path = if index < readings.len() {
+            "meter.readings"
+        } else {
+            "meter.admission.readings"
+        };
+        let object = reading.as_object().ok_or_else(|| invalid(path))?;
+        for key in object.keys() {
+            if ![
                 "name",
                 "unit",
                 "used",
@@ -346,32 +364,54 @@ fn validate_request(args: &Value) -> Result<()> {
                 "window_minutes",
                 "resets_at",
                 "read_at",
-            ],
-        )?;
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(invalid(&format!("{path}.{key}")));
+            }
+        }
         for key in ["name", "unit"] {
-            string(reading, key).map_err(|_| invalid(&format!("meter.readings.{key}")))?;
+            string(reading, key).map_err(|_| invalid(&format!("{path}.{key}")))?;
         }
         for key in ["used", "remaining", "limit"] {
             if let Some(v) = reading.get(key)
                 && v.as_f64().is_none_or(|n| !n.is_finite())
             {
-                return Err(invalid(&format!("meter.readings.{key}")));
+                return Err(invalid(&format!("{path}.{key}")));
             }
         }
         if reading
             .get("limit")
             .is_some_and(|v| v.as_f64().is_none_or(|n| n <= 0.0))
         {
-            return Err(invalid("meter.readings.limit"));
+            return Err(invalid(&format!("{path}.limit")));
         }
         if let Some(v) = reading.get("window_minutes")
             && v.as_u64().is_none()
         {
-            return Err(invalid("meter.readings.window_minutes"));
+            return Err(invalid(&format!("{path}.window_minutes")));
         }
         for key in ["read_at", "resets_at"] {
             if reading.get(key).is_some() {
-                date(string(reading, key)?, key)?;
+                date(
+                    string(reading, key).map_err(|_| invalid(&format!("{path}.{key}")))?,
+                    &format!("{path}.{key}"),
+                )?;
+            }
+        }
+        if index >= readings.len() {
+            if reading["limit"].as_f64().is_none()
+                || (reading["used"].as_f64().is_none() && reading["remaining"].as_f64().is_none())
+            {
+                return Err(invalid("meter.admission.readings"));
+            }
+            if date(
+                string(reading, "read_at")
+                    .map_err(|_| invalid("meter.admission.readings.read_at"))?,
+                "meter.admission.readings.read_at",
+            )? > admitted_at.ok_or_else(|| invalid("meter.admission.time"))?
+            {
+                return Err(invalid("meter.admission.readings.read_at"));
             }
         }
     }

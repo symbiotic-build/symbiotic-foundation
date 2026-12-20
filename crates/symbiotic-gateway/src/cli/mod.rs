@@ -1419,12 +1419,16 @@ async fn run_invocation_stream(
         return Err(pre_launch_cancel_err(proto_opt));
     }
 
-    if requires_quota_gate(&lease.account)
-        && state
+    let admission = if requires_quota_gate(&lease.account) {
+        state
             .records
-            .is_closed(&lease.account.record_account())
-            .unwrap_or(true)
-    {
+            .admission(&lease.account.record_account())
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if requires_quota_gate(&lease.account) && admission.is_none() {
         let account = lease.account.record_account();
         let model = invoke
             .model
@@ -1607,7 +1611,10 @@ async fn run_invocation_stream(
                 time: now,
                 refused: None,
                 usage: Usage::from_cli(&outcome.cli_usage),
-                meter: Meter::default(),
+                meter: Meter {
+                    admission: admission.clone(),
+                    ..Default::default()
+                },
             };
             let persisted = match serde_json::to_string(&record) {
                 Ok(body) => state
@@ -1679,7 +1686,10 @@ async fn run_invocation_stream(
                 time: now,
                 refused: None,
                 usage: partial_usage,
-                meter: Meter::default(),
+                meter: Meter {
+                    admission,
+                    ..Default::default()
+                },
             };
             let persisted = match serde_json::to_string(&record) {
                 Ok(body) => state
