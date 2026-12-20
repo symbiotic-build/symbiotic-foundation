@@ -108,6 +108,70 @@ async fn usage_unauthorized_renews_and_retries_once() {
 }
 
 #[tokio::test]
+async fn usage_header_renewal_can_exceed_usage_get_timeout() {
+    let mut provider = Fixture::start().await;
+    provider.idle_timeout = Some(Duration::from_secs(30));
+    let harness = Harness::start(&provider, |config| {
+        usage_config(config);
+        let SecretSource::LoginFile { path, .. } = &config.passthrough.routes[0].secret else {
+            unreachable!()
+        };
+        let mut store: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        store["expires_at"] = json!(Utc::now().timestamp() as u64 + 60);
+        write_private(path, serde_json::to_vec(&store).unwrap().as_slice());
+    })
+    .await;
+    let reset = ((test_clock::clock())() + chrono::Duration::days(1)).timestamp();
+    let read = tokio::spawn(async move {
+        let passthrough = &harness.process.inner.passthrough;
+        passthrough
+            .usage_reader(&passthrough.routes[0])
+            .unwrap()
+            .await
+    });
+    let renewal = provider.next().await;
+    assert!(renewal.head.starts_with("POST /oauth/token HTTP/1.1"));
+    advance_clock(Duration::from_secs(3)).await;
+    renewal.reply.send(super::renewal()).ok().unwrap();
+    let usage = provider.next().await;
+    assert!(usage.head.contains("GET /backend-api/wham/usage"));
+    assert!(usage.head.contains("synthetic-new-access"));
+    usage
+        .reply
+        .send(usage_reply(20.0, reset, 604800))
+        .ok()
+        .unwrap();
+    assert_eq!(read.await.unwrap().unwrap()[1].0.used, Some(20.0));
+}
+
+#[tokio::test]
+async fn second_usage_unauthorized_fences_login() {
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, usage_config).await;
+    exhaust(&harness, &mut provider).await;
+    let caller = harness.connect("/v1/responses", b"{}", "").await;
+    let first = provider.next().await;
+    assert_usage(&first);
+    first.reply.send(Reply::status(401)).ok().unwrap();
+    let renewal = provider.next().await;
+    assert!(renewal.head.starts_with("POST /oauth/token HTTP/1.1"));
+    renewal.reply.send(super::renewal()).ok().unwrap();
+    let retry = provider.next().await;
+    assert!(retry.head.contains("synthetic-new-access"));
+    retry.reply.send(Reply::status(401)).ok().unwrap();
+    assert_quota_refusal(caller).await;
+    harness
+        .health_where(|h| h["routes"][0]["login"] == "renewal_failed")
+        .await;
+    let fence = fs::read(harness._dir.path().join("login.json.renewal")).unwrap();
+    assert!(!fence.is_empty());
+    advance_clock(Duration::from_secs(301)).await;
+    let subsequent = harness.connect("/v1/responses", b"{}", "").await;
+    assert_quota_refusal(subsequent).await;
+    assert_no_provider_request(&mut provider);
+}
+
+#[tokio::test]
 async fn shared_native_reader_requires_matching_account_and_valid_route() {
     let provider = Fixture::start().await;
     let matching = Harness::start(&provider, usage_config).await;

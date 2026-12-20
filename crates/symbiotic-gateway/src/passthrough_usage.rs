@@ -51,9 +51,9 @@ impl Passthrough {
             .transpose()
             .map_err(|_| "usage_destination_invalid")?
             .unwrap_or(destination);
-        let (headers, login_request) = tokio::time::timeout(USAGE_TIMEOUT, route.headers())
+        let (headers, login_request) = route
+            .headers()
             .await
-            .map_err(|_| "usage_timeout")?
             .map_err(|_| "usage_credential_unavailable")?;
         let send = |headers| {
             route
@@ -79,6 +79,10 @@ impl Passthrough {
                 .await
                 .map_err(|_| "usage_timeout")?
                 .map_err(|_| "usage_transport")?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                let _ = login.after_unauthorized(&mut login_request).await;
+                return Err("usage_credential_unavailable");
+            }
         }
         if response.status() != reqwest::StatusCode::OK {
             return Err("usage_upstream_status");

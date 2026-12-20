@@ -256,9 +256,9 @@ marked `exhausted`, closes the gate unless the core's latest budget permits
 `over_limit_allowed`. Only Codex readings gate requests (operator decision 5,
 2026-11-01); a DeepSeek budget at its allowance warns through the core and does
 not refuse. A passed reset time opens the gate, and an `over_limit_allowed`
-answer lapses when a newer reading falls below the limit or its reset advances
-by more than 60 s into a new exhausted window. An early reset can therefore
-refuse again while the core is unreachable. Closed gates return local
+answer lapses when its stored reset time arrives, when a newer reading falls below
+the limit, or when its reset advances by more than 60 s into a new exhausted window.
+An early reset can therefore refuse again while the core is unreachable. Closed gates return local
 HTTP 402 with `quota_exhausted`; when `core_socket_path` is configured, every quota refusal also records
 `refused: "quota_exhausted"` and null usage. Every gate transition logs the
 account, reading name and reason.
@@ -277,12 +277,13 @@ On HTTP 401, it renews the login token and retries the usage GET once.
 It calls only the usage path, never a path that lists or consumes reset credits.
 This read reports quota state and runs no model, so it cannot spend credits.
 
-The cost is at most one usage read per closed account per 300 s, including failed
-reads. There are no usage reads while the gate is open or without an arriving
-request. Requests for the account wait for an in-flight read before the gate
-judges them. Header retrieval, each GET and the response body read each have a 2 s
-limit; token renewal can finish without that cancellation. The read uses the route's `max_response_bytes`
-bound. Failure preserves observations and logs one static diagnostic code without
+The cost is at most one usage refresh per closed account per 300 s, including failed
+reads (one refresh sends one usage GET, or two GETs and one token renewal on HTTP 401).
+There are no usage reads while the gate is open or without an arriving request.
+Requests for the account wait for an in-flight read before the gate
+judges them. Login's 30 s exchange deadline governs token renewal during header
+retrieval; each usage GET and the response body read have a 2 s limit. The read
+uses the route's `max_response_bytes` bound. Failure preserves observations and logs one static diagnostic code without
 provider text.
 
 The answer's `rate_limit.primary_window` and `secondary_window` become local
