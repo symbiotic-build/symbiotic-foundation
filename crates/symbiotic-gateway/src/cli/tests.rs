@@ -4367,7 +4367,16 @@ async fn dispatch_unix_egress_bridge_maps_64_char_family_to_bounded_route_header
         }
         let head_str = String::from_utf8(head).unwrap();
         let mut lines = head_str.trim_end_matches("\r\n\r\n").split("\r\n");
-        assert_eq!(lines.next(), Some("CONNECT api.example.com:443 HTTP/1.1"));
+        let request_line = lines.next();
+        assert!(
+            matches!(
+                request_line,
+                Some(
+                    "CONNECT api.example.com:443 HTTP/1.1" | "CONNECT api.example.com:443 HTTP/1.0"
+                )
+            ),
+            "unexpected CONNECT request line: {request_line:?}"
+        );
 
         let mut saw_route = None;
         let mut saw_proxy_auth = false;

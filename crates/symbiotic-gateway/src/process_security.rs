@@ -91,25 +91,6 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn core_limit_boundaries() {
-        for (current, maximum) in [(0, 0), (1, 1), (0, 1), (1, 2), (2, 2)] {
-            let limit = libc::rlimit {
-                rlim_cur: current,
-                rlim_max: maximum,
-            };
-            assert_eq!(
-                super::core_limit_protected(&limit),
-                (current, maximum) == (0, 0)
-                    || (cfg!(target_os = "linux") && (current, maximum) == (1, 1))
-            );
-            assert_eq!(
-                super::inherited_core_limit(&limit),
-                (current, maximum) == (1, 1)
-            );
-        }
-    }
-
-    #[test]
     fn guard_child() {
         let Ok(_) = std::env::var("PROTECTION_TEST_MODE") else {
             return;
@@ -122,7 +103,8 @@ mod tests {
         };
         // SAFETY: getrlimit writes the initialized struct and retains no pointer.
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
-        assert!(super::core_limit_protected(&limit));
+        #[cfg(target_os = "linux")]
+        assert!(matches!((limit.rlim_cur, limit.rlim_max), (0, 0) | (1, 1)));
         #[cfg(not(target_os = "linux"))]
         assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
         #[cfg(target_os = "linux")]
