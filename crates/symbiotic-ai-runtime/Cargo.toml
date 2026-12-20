@@ -21,6 +21,7 @@ symbiotic-queue = { path = "../symbiotic-queue" }
 # `symbiotic-credential-process` link SQLite; the model/queue contracts do not.
 symbiotic-queue-sqlite = { path = "../symbiotic-queue-sqlite" }
 symbiotic-trace = { path = "../symbiotic-trace" }
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

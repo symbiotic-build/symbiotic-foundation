@@ -9,17 +9,12 @@ use std::{
 use symbiotic_model::SecretValue;
 
 /// Closed failure without credential names, values, or paths.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum VaultSocketError {
     /// The socket or credential is unavailable or invalid.
+    #[error("vault credential unavailable")]
     Unavailable,
 }
-impl std::fmt::Display for VaultSocketError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("vault credential unavailable")
-    }
-}
-impl std::error::Error for VaultSocketError {}
 
 /// Accept a typed identifier except standalone filesystem dot components.
 pub fn valid_credential_name(value: &str) -> bool {

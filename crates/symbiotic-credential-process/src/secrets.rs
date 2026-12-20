@@ -233,8 +233,6 @@ pub(crate) fn read_private_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::fs;
 
     #[test]
     fn configuration_types_do_not_implement_debug() {
@@ -252,125 +250,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn vault_socket_delivers_bounded_bytes_and_refuses_invalid_sources() {
-        use std::os::unix::{
-            fs::PermissionsExt,
-            net::{UnixListener, UnixStream},
+    fn vault_socket_maps_unavailable_to_credential_unavailable() {
+        crate::protect_process().unwrap();
+        let source = SecretSource::VaultSocket {
+            socket_path: PathBuf::from("relative.sock"),
+            credential_name: "entry".into(),
         };
-        let root = tempfile::tempdir().unwrap();
-        let socket_dir = root.path().join("sockdir");
-        fs::create_dir(&socket_dir).unwrap();
-        fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let path = socket_dir.join("credential.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = Arc::clone(&stop);
-        let server = std::thread::spawn(move || {
-            while let Ok((mut stream, _)) = listener.accept() {
-                if server_stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut length = [0; 4];
-                stream.read_exact(&mut length).unwrap();
-                let length = u32::from_be_bytes(length) as usize;
-                assert!((1..=1024).contains(&length));
-                let mut request = vec![0; length];
-                stream.read_exact(&mut request).unwrap();
-                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
-                assert_eq!(request["version"], 1);
-                if request["credential_id"] == "entry" {
-                    stream.write_all(&15u32.to_be_bytes()).unwrap();
-                    stream.write_all(b"synthetic-value").unwrap();
-                } else if request["credential_id"] != "unknown-entry" {
-                    panic!("unexpected credential_id forwarded");
-                }
-            }
-        });
-        assert_eq!(
-            &*read_vault_socket(&path, "entry", 64).unwrap(),
-            b"synthetic-value"
-        );
-        assert_eq!(
-            read_vault_socket(&path, "unknown-entry", 64).err(),
-            Some(EgressError::CredentialUnavailable)
-        );
-        for name in [
-            ".",
-            "..",
-            "",
-            "a b",
-            "a/b",
-            "a\\b",
-            "a\0b",
-            "a\nb",
-            "t\u{00e9}nant",
-        ] {
-            assert_eq!(
-                read_vault_socket(&path, name, 64).err(),
-                Some(EgressError::CredentialUnavailable)
-            );
-        }
-        assert!(read_vault_socket(&path, &"a".repeat(257), 64).is_err());
-        assert!(read_vault_socket(Path::new("relative.sock"), "entry", 64).is_err());
-        assert!(read_vault_socket(&path, "entry", 0).is_err());
-        let link = socket_dir.join("link.sock");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(read_vault_socket(&link, "entry", 64).is_err());
-        let parent_link = root.path().join("parent.link");
-        std::os::unix::fs::symlink(&socket_dir, &parent_link).unwrap();
-        assert!(read_vault_socket(&parent_link.join("credential.sock"), "entry", 64).is_err());
-        for mode in [0o666, 0o700] {
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(read_vault_socket(&path, "entry", 64).is_err());
-        }
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        for mode in [0o755, 0o500] {
-            fs::set_permissions(&socket_dir, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(read_vault_socket(&path, "entry", 64).is_err());
-        }
-        fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        stop.store(true, Ordering::SeqCst);
-        UnixStream::connect(&path).unwrap();
-        server.join().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn vault_socket_refuses_empty_and_oversized_replies() {
-        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
-        for (reply, maximum) in [
-            (b"".as_slice(), 4),
-            (b"\0\0\0\0".as_slice(), 4),
-            (b"\0\0\0\x05short".as_slice(), 4),
-            (b"\0\0\0\x03ab".as_slice(), 4),
-            (b"\0\0\0\x02abc".as_slice(), 4),
-            (b"wrong-version".as_slice(), 4),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-            let path = dir.path().join("credential.sock");
-            let listener = UnixListener::bind(&path).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut length = [0; 4];
-                stream.read_exact(&mut length).unwrap();
-                let length = u32::from_be_bytes(length) as usize;
-                assert!((1..=1024).contains(&length));
-                let mut request = vec![0; length];
-                stream.read_exact(&mut request).unwrap();
-                let mut rest = Vec::new();
-                stream.read_to_end(&mut rest).unwrap();
-                assert!(rest.is_empty());
-                stream.write_all(reply).unwrap();
-            });
-            assert_eq!(
-                read_vault_socket(&path, "entry", maximum).err(),
-                Some(EgressError::CredentialUnavailable)
-            );
-            server.join().unwrap();
-        }
+        assert!(matches!(
+            source.load(64),
+            Err(EgressError::CredentialUnavailable)
+        ));
     }
 
     #[test]

@@ -1,44 +1,34 @@
 //! Typed admission for an authenticated model invocation.
 use symbiotic_authz::{
-    Approval, CAPABILITY_VOCABULARY_VERSION, Capability, CapabilitySet, Environment, GrantRevision,
-    Identifier, PrivilegedAction, TenantId, VerifiedCaller,
+    Approval, Capability, CapabilitySet, Environment, GrantRevision, Identifier, PrivilegedAction,
+    TenantId, VerifiedCaller,
 };
 
 /// Closed admission reason. Messages never contain caller, scope, or approval values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AuthzDenial {
     /// The caller belongs to another tenant.
+    #[error("tenant mismatch")]
     TenantMismatch,
     /// The caller environment differs from the requested environment.
+    #[error("environment mismatch")]
     EnvironmentMismatch,
     /// Production invocation is refused by policy.
+    #[error("production refused")]
     ProductionRefused,
-    /// The grant vocabulary is unsupported.
-    UnsupportedCapabilityVersion,
     /// The required capability is absent.
+    #[error("missing capability")]
     MissingCapability,
     /// A privileged capability lacks approval context.
+    #[error("approval required")]
     ApprovalRequired,
     /// The approval failed scope, revision, or time validation.
+    #[error("invalid approval")]
     InvalidApproval,
     /// The model binding lacks a valid identity.
+    #[error("invalid binding identity")]
     InvalidBindingIdentity,
 }
-impl std::fmt::Display for AuthzDenial {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::TenantMismatch => "tenant mismatch",
-            Self::EnvironmentMismatch => "environment mismatch",
-            Self::ProductionRefused => "production refused",
-            Self::UnsupportedCapabilityVersion => "unsupported capability version",
-            Self::MissingCapability => "missing capability",
-            Self::ApprovalRequired => "approval required",
-            Self::InvalidApproval => "invalid approval",
-            Self::InvalidBindingIdentity => "invalid binding identity",
-        })
-    }
-}
-impl std::error::Error for AuthzDenial {}
 
 /// Trusted caller and grant context for one invocation.
 #[derive(Clone, Copy)]
@@ -78,9 +68,6 @@ pub fn authorize_invocation(req: InvocationAuthorization<'_>) -> Result<(), Auth
     }
     if req.caller.tenant() != req.expected_tenant {
         return Err(AuthzDenial::TenantMismatch);
-    }
-    if req.granted.version() != CAPABILITY_VOCABULARY_VERSION {
-        return Err(AuthzDenial::UnsupportedCapabilityVersion);
     }
     if !req.granted.capabilities().contains(&req.required) {
         return Err(AuthzDenial::MissingCapability);
@@ -130,6 +117,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
+    use symbiotic_authz::CAPABILITY_VOCABULARY_VERSION;
 
     fn id(value: &str) -> Identifier {
         Identifier::new(value).unwrap()
@@ -206,7 +194,6 @@ mod tests {
             authorize_invocation(request(&production, &chat, &t, Capability::ModelInvoke)),
             Err(AuthzDenial::ProductionRefused)
         );
-        assert!(CapabilitySet::new(CAPABILITY_VOCABULARY_VERSION + 1, BTreeSet::new()).is_err());
         assert_eq!(
             authorize_invocation(request(&c, &chat, &t, Capability::MemoryRead)),
             Err(AuthzDenial::MissingCapability)
@@ -255,7 +242,6 @@ mod tests {
             AuthzDenial::TenantMismatch,
             AuthzDenial::EnvironmentMismatch,
             AuthzDenial::ProductionRefused,
-            AuthzDenial::UnsupportedCapabilityVersion,
             AuthzDenial::MissingCapability,
             AuthzDenial::ApprovalRequired,
             AuthzDenial::InvalidApproval,

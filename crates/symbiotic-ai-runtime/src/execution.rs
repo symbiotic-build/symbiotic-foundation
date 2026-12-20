@@ -63,28 +63,14 @@ impl std::error::Error for ExecutionError {
 }
 
 /// Authorization refusal or a subsequent runtime execution failure.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AuthorizedExecutionError {
     /// Admission refused before provider or spend work.
-    Denied(AuthzDenial),
+    #[error("{0}")]
+    Denied(#[source] AuthzDenial),
     /// Execution failed after successful admission.
-    Execution(ExecutionError),
-}
-impl std::fmt::Display for AuthorizedExecutionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Denied(reason) => std::fmt::Display::fmt(reason, f),
-            Self::Execution(error) => std::fmt::Display::fmt(error, f),
-        }
-    }
-}
-impl std::error::Error for AuthorizedExecutionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Denied(reason) => Some(reason),
-            Self::Execution(error) => Some(error),
-        }
-    }
+    #[error("{0}")]
+    Execution(#[source] ExecutionError),
 }
 
 macro_rules! execute {
