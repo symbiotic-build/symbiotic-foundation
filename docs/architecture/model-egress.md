@@ -148,7 +148,7 @@ resends it; with `answer_recovery: "retain"`, final output is retained only by t
 ledger's existing recovery owner.
 
 The acceptance tests are `jobs_*` in
-`crates/symbiotic-credential-process/tests/egress.rs`: both transports, keyed joins,
+`crates/symbiotic-credential-process/tests/egress/jobs.rs`: both transports, keyed joins,
 revocation during account waits, successor authority after recovery expiry,
 foreign scopes/MAC tampering, and executable kill/restart without resending.
 `jobs_only_local_credential_failures_are_known_zero_charge` covers local resolution
@@ -270,7 +270,7 @@ or recovery. There is no separate unresolved-attempt table or cache and no
 second execution-state owner.
 
 Evidence: the `regression_request_budget_*` tests in
-`crates/symbiotic-credential-process/tests/egress.rs` cover three sends for six
+`crates/symbiotic-credential-process/tests/egress/request_budget.rs` cover three sends for six
 identical HTTP-400 classifier calls, restart, fresh-per-call renewal, separate
 inputs and rotated credentials, two HTTP-401 sends, concurrent exhaustion,
 positive renewal, success clearing, omission/validation, and no request,
@@ -710,7 +710,7 @@ admission key. For example, with a one-second provider timeout, a provider resol
 that waits for app release keeps direct dispatch pending without sending HTTP
 beyond that second; after release, provider execution starts with its own timeout.
 `regression_slow_resolver_delays_dispatch_beyond_provider_timeout` in
-`crates/symbiotic-credential-process/tests/egress.rs` pins this behavior with a
+`crates/symbiotic-credential-process/tests/egress/wire_and_resolver.rs` pins this behavior with a
 test-controlled release and a callback hang guard.
 
 Run `symbiotic-credential-process /absolute/path/config.json`. The JSON configuration
@@ -902,7 +902,7 @@ refuses replay. Existing model jobs also execute classification through their sh
 runner. No new database, index, queue, cache or scheduler is introduced.
 
 The `consumer_profile_*` integration tests in
-`crates/symbiotic-credential-process/tests/egress.rs` cover settings omission and
+`crates/symbiotic-credential-process/tests/egress/consumer_profile.rs` cover settings omission and
 exact request bodies, finish reasons and recovered output, typed Jev answers and
 once-only accounting, pre-consumption validation, and executable kill/reopen
 without a second provider request.
