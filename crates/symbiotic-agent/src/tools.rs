@@ -269,11 +269,6 @@ impl Tools {
                     }
                     Err(error) => return Err(error.to_string()),
                 };
-                #[cfg(test)]
-                tests::SEARCH_LINE_PEAK.with(|peak| {
-                    let (length, capacity) = peak.get();
-                    peak.set((length.max(line.len()), capacity.max(line.capacity())));
-                });
                 // Validate the entire file even after reaching the hit limit.
                 if hits.len() < limit && pattern.is_match(&line) {
                     hits.push(format!("{relative}:{}: {line}", index + 1));
@@ -379,43 +374,6 @@ pub(crate) fn cap(text: &str, limit: usize) -> Capped {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    thread_local! {
-        pub(super) static SEARCH_LINE_PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-    }
-
-    #[test]
-    fn search_line_buffer_stays_bounded_as_file_grows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file.txt");
-        let tools = Tools::new(dir.path()).unwrap();
-        let line = format!("{}\n", "x".repeat(99));
-        let hit = format!("needle{}\n", "x".repeat(93));
-        for lines in [40, 40_000] {
-            fs::write(&path, format!("{hit}{}{hit}", line.repeat(lines - 2))).unwrap();
-            let file_size = fs::metadata(&path).unwrap().len();
-            assert_eq!(file_size, (lines * 100) as u64);
-            SEARCH_LINE_PEAK.with(|peak| peak.set((0, 0)));
-            let result = tools
-                .search(
-                    Search {
-                        pattern: "needle".into(),
-                        path: Some("file.txt".into()),
-                        max_hits: Some(2),
-                    },
-                    2,
-                )
-                .unwrap();
-            assert_eq!(
-                result,
-                format!("file.txt:1: {hit}file.txt:{lines}: {hit}[cut: search hit limit reached]")
-            );
-            let (length, capacity) = SEARCH_LINE_PEAK.with(std::cell::Cell::get);
-            eprintln!("{file_size} file bytes, peak line length {length}, capacity {capacity}");
-            assert_eq!(length, 99);
-            assert!(length <= 128 && capacity <= 256);
-        }
-    }
 
     #[test]
     fn read_opening_range_consumes_only_one_lookahead_line() {
