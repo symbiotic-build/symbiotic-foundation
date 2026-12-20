@@ -174,20 +174,28 @@ async fn cli_pool_classifies_unsupported_requests_and_accounts() {
 
     let mut schema_req = test_invoke("agy", Mode::McpBridge);
     schema_req.json_schema = Some(serde_json::json!({"type":"object"}));
-    let (code, _, _) = pool.acquire(&schema_req, &records).await.err().unwrap();
+    let (code, _, _) = pool
+        .acquire(&schema_req, &records, None)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(code, "unsupported_json_schema");
 
     let pool_print_only =
         CliPool::open(&[test_account("p1", DriverKind::AgyPrint)], &runtime).unwrap();
     let (code, _, _) = pool_print_only
-        .acquire(&test_invoke("agy", Mode::McpBridge), &records)
+        .acquire(&test_invoke("agy", Mode::McpBridge), &records, None)
         .await
         .err()
         .unwrap();
     assert_eq!(code, "unsupported_mode");
 
     let (code, _, _) = pool
-        .acquire(&test_invoke("unknown-family", Mode::Stateless), &records)
+        .acquire(
+            &test_invoke("unknown-family", Mode::Stateless),
+            &records,
+            None,
+        )
         .await
         .err()
         .unwrap();
@@ -235,7 +243,7 @@ async fn codex_cli_account_honors_quota_gate_refusal() {
         chrono::Utc::now(),
     );
     let (code, _, exhausted_acct) = pool
-        .acquire(&test_invoke("codex", Mode::Stateless), &records)
+        .acquire(&test_invoke("codex", Mode::Stateless), &records, None)
         .await
         .err()
         .unwrap();
@@ -283,7 +291,7 @@ async fn cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling() {
         .unwrap();
 
     let lease = pool
-        .acquire(&test_invoke("agy", Mode::Stateless), &records)
+        .acquire(&test_invoke("agy", Mode::Stateless), &records, None)
         .await
         .expect("healthy sibling agy-2 must remain selectable");
     assert_eq!(lease.account.id, "agy-2");
@@ -295,7 +303,7 @@ async fn cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling() {
         .await
         .unwrap();
     let (code, _, _) = pool
-        .acquire(&test_invoke("agy", Mode::Stateless), &records)
+        .acquire(&test_invoke("agy", Mode::Stateless), &records, None)
         .await
         .err()
         .expect("all accounts failed cooldown persistence must return cooldown_persist_failed");
@@ -1752,7 +1760,7 @@ async fn cli_pool_rechecks_quota_and_cooldown_after_selection_delay() {
             let pool = pool.clone();
             let records = records.clone();
             let req = req.clone();
-            async move { pool.acquire(&req, &records).await }
+            async move { pool.acquire(&req, &records, None).await }
         });
 
         codex2_entered_rx.await.unwrap();
@@ -1921,12 +1929,12 @@ async fn cli_pool_fetches_open_codex_budget_once_per_acquire() {
     let records = cli.records.clone();
 
     // 1. Cold start: acquires open slot and runs exactly one Core budget lookup.
-    let lease1 = pool.acquire(&req, &records).await.unwrap();
+    let lease1 = pool.acquire(&req, &records, None).await.unwrap();
     assert_eq!(gets.load(Ordering::SeqCst), 1);
     drop(lease1);
 
     // 2. Warm open cache: still performs exactly one Core budget lookup per acquire.
-    let lease2 = pool.acquire(&req, &records).await.unwrap();
+    let lease2 = pool.acquire(&req, &records, None).await.unwrap();
     assert_eq!(gets.load(Ordering::SeqCst), 2);
     drop(lease2);
 
@@ -1967,7 +1975,7 @@ async fn cli_pool_fetches_open_codex_budget_once_per_acquire() {
     allow_over_limit.store(true, Ordering::SeqCst);
     let restarted = Gateway::open(cfg).unwrap();
     let cli2 = restarted.cli_state().unwrap();
-    let lease3 = cli2.pool.acquire(&req, &cli2.records).await.unwrap();
+    let lease3 = cli2.pool.acquire(&req, &cli2.records, None).await.unwrap();
     assert_eq!(gets.load(Ordering::SeqCst), 3);
     drop(lease3);
 

@@ -259,10 +259,21 @@ impl Observation {
         self.reading.read_at.unwrap_or(self.time)
     }
 }
+fn allowance_lapsed_by(core: &Observation, newer: &Observation) -> bool {
+    newer.at() > core.at()
+        && (!newer.exhausted
+            || matches!((newer.reading.resets_at, core.reading.resets_at),
+                (Some(new), Some(old)) if new.signed_duration_since(old) > chrono::Duration::seconds(60)))
+}
+fn is_gated_reading(name: &str) -> bool {
+    name.starts_with("codex.")
+}
 #[derive(Default, Serialize, Deserialize)]
 struct Sources {
     local: Option<Observation>,
     core: Option<Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lapsed_allowance: Option<(DateTime<Utc>, DateTime<Utc>)>,
     #[serde(skip)]
     closed: bool,
 }
@@ -277,11 +288,16 @@ impl Sources {
     fn closed(&mut self, account: &str, name: &str, now: DateTime<Utc>) -> bool {
         let newest = self.newest();
         // An allowance answers one window; it lapses with that window's reset.
-        let reason = if self
-            .core
-            .as_ref()
-            .is_some_and(|s| s.allowed && s.reading.resets_at.is_none_or(|t| t > now))
-        {
+        let allowance_current = self.core.as_ref().is_some_and(|s| {
+            s.allowed
+                && s.reading.resets_at.is_none_or(|t| t > now)
+                && self.lapsed_allowance != Some((s.at(), s.time))
+                && !self
+                    .local
+                    .as_ref()
+                    .is_some_and(|local| allowance_lapsed_by(s, local))
+        });
+        let reason = if allowance_current {
             "over_limit_allowed"
         } else if newest.is_some_and(|s| s.reading.resets_at.is_some_and(|t| t <= now)) {
             "window_reset"
@@ -319,7 +335,7 @@ impl AccountGate {
         // warn through the core. Evaluate every gated reading so every transition is logged.
         self.readings
             .iter_mut()
-            .filter(|(name, _)| name.starts_with("codex."))
+            .filter(|(name, _)| is_gated_reading(name))
             .fold(false, |closed, (name, sources)| {
                 sources.closed(account, name, now) || closed
             })
@@ -418,6 +434,12 @@ impl Records {
                 .as_ref()
                 .is_none_or(|old| observation.at() >= old.at());
             if accept && sources.local.as_ref() != Some(&observation) {
+                if let Some(core) = sources.core.as_ref().filter(|core| core.allowed)
+                    && is_gated_reading(&reading.name)
+                    && allowance_lapsed_by(core, &observation)
+                {
+                    sources.lapsed_allowance = Some((core.at(), core.time));
+                }
                 sources.local = Some(observation);
                 updated = true;
             }
@@ -525,9 +547,33 @@ impl Records {
                 .core
                 .as_ref()
                 .is_none_or(|old| (observation.at(), observation.time) >= (old.at(), old.time));
-            let changed = accept && sources.core.as_ref() != Some(&observation);
-            if changed {
+            let mut changed = accept && sources.core.as_ref() != Some(&observation);
+            if accept
+                && is_gated_reading(&budget.name)
+                && (changed || (sources.lapsed_allowance.is_none() && sources.local.is_some()))
+            {
+                if sources
+                    .lapsed_allowance
+                    .is_some_and(|lapsed| (observation.at(), observation.time) > lapsed)
+                {
+                    sources.lapsed_allowance = None;
+                    changed = true;
+                }
+                if observation.allowed
+                    && sources
+                        .local
+                        .as_ref()
+                        .is_some_and(|local| allowance_lapsed_by(&observation, local))
+                    && sources.lapsed_allowance != Some((observation.at(), observation.time))
+                {
+                    sources.lapsed_allowance = Some((observation.at(), observation.time));
+                    changed = true;
+                }
+            }
+            if accept && sources.core.as_ref() != Some(&observation) {
                 sources.core = Some(observation);
+            }
+            if changed {
                 gate.gate_version = gate.gate_version.saturating_add(1);
             }
             if changed || gate.persisted_version.load(Ordering::Acquire) < gate.gate_version {
@@ -543,7 +589,15 @@ impl Records {
     }
 
     pub(crate) async fn closed_native(&self, name: &str) -> Result<bool> {
-        self.closed_with_policy(name, None, true).await
+        self.closed_native_with(name, None).await
+    }
+
+    pub(crate) async fn closed_native_with(
+        &self,
+        name: &str,
+        usage_reader: Option<UsageRead<'_>>,
+    ) -> Result<bool> {
+        self.closed_with_policy(name, usage_reader, true).await
     }
 
     async fn closed_with_policy(

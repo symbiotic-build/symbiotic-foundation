@@ -80,6 +80,76 @@ fn responses_reply(used: u32, resets_at: i64) -> Reply {
 fn budget(allowed: bool, at: DateTime<Utc>, reset: DateTime<Utc>) -> Value {
     json!({"id":"account/codex.secondary","account":"tenant/account","name":"codex.secondary","unit":"percent","limit":100.0,"spent":100.0,"warn_at":0.9,"state":"exhausted","over_limit_allowed":allowed,"open_decision_ids":[],"reading":{"name":"codex.secondary","unit":"percent","used":100.0,"limit":100.0,"window_minutes":10080,"read_at":at,"resets_at":reset},"updated":at})
 }
+
+#[tokio::test]
+async fn old_window_allowance_lapses_on_early_reset() {
+    let (capture, _subscriber) = LogCapture::install("info");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    let now = (test_clock::clock())();
+    let old_reset = now + chrono::Duration::hours(1);
+    records
+        .budgets(&json!([budget(true, now, old_reset)]))
+        .unwrap();
+    assert!(!records.is_closed("tenant/account").unwrap());
+    let reading = |used, reset, seconds| crate::records::Reading {
+        name: "codex.secondary".into(),
+        unit: "percent".into(),
+        used: Some(used),
+        limit: Some(100.0),
+        window_minutes: Some(10080),
+        resets_at: Some(reset),
+        read_at: Some(now + chrono::Duration::seconds(seconds)),
+        ..Default::default()
+    };
+    records.observe(
+        "tenant/account",
+        &[reading(100.0, old_reset + chrono::Duration::seconds(60), 1)],
+        now,
+    );
+    assert!(!records.is_closed("tenant/account").unwrap());
+    records.observe("tenant/account", &[reading(20.0, old_reset, 2)], now);
+    assert!(!records.is_closed("tenant/account").unwrap());
+    records.observe(
+        "tenant/account",
+        &[reading(100.0, old_reset + chrono::Duration::seconds(60), 3)],
+        now,
+    );
+    records
+        .budgets(&json!([budget(true, now, old_reset)]))
+        .unwrap();
+    assert!(records.is_closed("tenant/account").unwrap());
+    records.outbox.flush().await.unwrap();
+    let restored = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    assert!(restored.is_closed("tenant/account").unwrap());
+    records
+        .budgets(&json!([budget(
+            true,
+            now + chrono::Duration::seconds(4),
+            old_reset
+        )]))
+        .unwrap();
+    assert!(!records.is_closed("tenant/account").unwrap());
+    records.observe(
+        "tenant/account",
+        &[reading(100.0, old_reset + chrono::Duration::seconds(61), 5)],
+        now,
+    );
+    assert!(records.is_closed("tenant/account").unwrap());
+    assert!(capture.lines().iter().any(|line| {
+        line["message"] == "quota gate changed"
+            && line["reason"] == "quota_exhausted"
+            && line["closed"] == true
+    }));
+}
+
 async fn empty_outbox(process: &Gateway) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while process
@@ -1038,6 +1108,31 @@ async fn request_records_exhausted_deepseek_budget_still_dispatches() {
         .ok()
         .unwrap();
     assert_eq!(decoded(&read(caller).await).0, 200);
+}
+
+#[tokio::test]
+async fn newer_deepseek_poll_does_not_store_lapsed_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(&cfg.state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    let now = Utc::now();
+    records.budgets(&json!([{"account":"tenant/account","name":"deepseek.balance","limit":50.0,"spent":51.0,"state":"exhausted","over_limit_allowed":true,"reading":{"name":"deepseek.balance","unit":"CNY","remaining":0.0,"read_at":now},"updated":now}])).unwrap();
+    records.observe(
+        "tenant/account",
+        &[crate::records::Reading {
+            name: "deepseek.balance".into(),
+            unit: "CNY".into(),
+            remaining: Some(1.0),
+            read_at: Some(now + chrono::Duration::seconds(1)),
+            ..Default::default()
+        }],
+        now,
+    );
+    records.outbox.flush().await.unwrap();
+    let gate: Value = serde_json::from_str(&records.outbox.load_gates().unwrap()[0].1).unwrap();
+    assert!(gate["deepseek.balance"].get("lapsed_allowance").is_none());
 }
 
 #[tokio::test]

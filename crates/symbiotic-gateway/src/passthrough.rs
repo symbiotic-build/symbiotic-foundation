@@ -632,6 +632,29 @@ impl Passthrough {
         self.records.clone()
     }
 
+    pub(crate) fn usage_reader_for_account<'a>(
+        &'a self,
+        account: &str,
+    ) -> Option<crate::records::UsageRead<'a>> {
+        self.routes
+            .iter()
+            .find(|route| {
+                route.config.record_account() == account
+                    && matches!(
+                        (&route.credential, &route.config.secret),
+                        (
+                            Credential::Login(_),
+                            SecretSource::LoginFile {
+                                family: LoginFamily::ChatgptCodex,
+                                ..
+                            }
+                        )
+                    )
+                    && usage::valid_usage_destination(&route.config.destination).is_ok()
+            })
+            .and_then(|route| self.usage_reader(route))
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_wire_base(&mut self, base: String) {
         self.wire_base = Some(base);
