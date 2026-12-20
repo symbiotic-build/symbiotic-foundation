@@ -948,10 +948,11 @@ impl Passthrough {
                 Err(_) => Failure::network("network", None),
                 Ok(mut response) => {
                     wait.record_status = Some(response.status().as_u16());
-                    wait.meter = crate::records::Meter::headers(response.headers());
+                    let observed_at = self.now();
+                    wait.meter = crate::records::Meter::headers(response.headers(), observed_at);
                     self.observed_headers(route, response.headers()).await?;
                     self.records
-                        .observe(&wait.account, &wait.meter.readings, self.now());
+                        .observe(&wait.account, &wait.meter.readings, observed_at);
                     let status = response.status().as_u16();
                     if status == 402 {
                         route.balance_refresh.notify_one();

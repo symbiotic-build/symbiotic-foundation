@@ -156,13 +156,17 @@ async fn request_records_responses_stream_keeps_both_usage_parts_and_weekly_mete
         record["meter"]["provider"],
         serde_json::to_value(raw_headers).unwrap()
     );
+    let observed_at =
+        DateTime::parse_from_rfc3339(record["meter"]["readings"][0]["read_at"].as_str().unwrap())
+            .unwrap();
+    assert!(observed_at <= DateTime::parse_from_rfc3339(record["time"].as_str().unwrap()).unwrap());
     assert_eq!(
         record["meter"]["readings"],
         json!([
-            {"name":"codex.primary","unit":"percent","used":12.0,"window_minutes":300},
-            {"name":"other.primary","unit":"percent","used":100.0,"window_minutes":10080},
-            {"name":"codex.secondary","unit":"percent","used":91.0,"window_minutes":10080,"limit":100.0,"resets_at":DateTime::from_timestamp(reset.timestamp(),0).unwrap()},
-            {"name":"codex.credits","unit":"credits","remaining":9809.4}
+            {"name":"codex.primary","unit":"percent","used":12.0,"window_minutes":300,"read_at":observed_at},
+            {"name":"other.primary","unit":"percent","used":100.0,"window_minutes":10080,"read_at":observed_at},
+            {"name":"codex.secondary","unit":"percent","used":91.0,"window_minutes":10080,"limit":100.0,"resets_at":DateTime::from_timestamp(reset.timestamp(),0).unwrap(),"read_at":observed_at},
+            {"name":"codex.credits","unit":"credits","remaining":9809.4,"read_at":observed_at}
         ])
     );
     assert!(record.get("refused").is_none());

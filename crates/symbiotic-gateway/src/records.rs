@@ -60,7 +60,7 @@ pub(crate) struct Admission {
     pub readings: Vec<Reading>,
 }
 impl Meter {
-    pub fn headers(headers: &reqwest::header::HeaderMap) -> Self {
+    pub fn headers(headers: &reqwest::header::HeaderMap, observed_at: DateTime<Utc>) -> Self {
         let provider: HashMap<String, String> = headers
             .iter()
             .filter_map(|(name, value)| {
@@ -100,6 +100,7 @@ impl Meter {
                         .and_then(|v| v.parse().ok())
                         .and_then(|s| DateTime::from_timestamp(s, 0)),
                     limit: (family == "codex" && window_minutes == Some(10080)).then_some(100.0),
+                    read_at: Some(observed_at),
                     ..Default::default()
                 });
             }
@@ -112,6 +113,7 @@ impl Meter {
                 name: "codex.credits".into(),
                 unit: "credits".into(),
                 remaining: Some(balance),
+                read_at: Some(observed_at),
                 ..Default::default()
             });
         }

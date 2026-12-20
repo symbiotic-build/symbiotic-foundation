@@ -348,9 +348,14 @@ fn validate_request(args: &Value) -> Result<()> {
         return Err(invalid("meter.provider"));
     }
     for (index, reading) in readings.iter().chain(admission_readings).enumerate() {
-        fields(
-            reading,
-            &[
+        let path = if index < readings.len() {
+            "meter.readings"
+        } else {
+            "meter.admission.readings"
+        };
+        let object = reading.as_object().ok_or_else(|| invalid(path))?;
+        for key in object.keys() {
+            if ![
                 "name",
                 "unit",
                 "used",
@@ -359,32 +364,39 @@ fn validate_request(args: &Value) -> Result<()> {
                 "window_minutes",
                 "resets_at",
                 "read_at",
-            ],
-        )?;
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(invalid(&format!("{path}.{key}")));
+            }
+        }
         for key in ["name", "unit"] {
-            string(reading, key).map_err(|_| invalid(&format!("meter.readings.{key}")))?;
+            string(reading, key).map_err(|_| invalid(&format!("{path}.{key}")))?;
         }
         for key in ["used", "remaining", "limit"] {
             if let Some(v) = reading.get(key)
                 && v.as_f64().is_none_or(|n| !n.is_finite())
             {
-                return Err(invalid(&format!("meter.readings.{key}")));
+                return Err(invalid(&format!("{path}.{key}")));
             }
         }
         if reading
             .get("limit")
             .is_some_and(|v| v.as_f64().is_none_or(|n| n <= 0.0))
         {
-            return Err(invalid("meter.readings.limit"));
+            return Err(invalid(&format!("{path}.limit")));
         }
         if let Some(v) = reading.get("window_minutes")
             && v.as_u64().is_none()
         {
-            return Err(invalid("meter.readings.window_minutes"));
+            return Err(invalid(&format!("{path}.window_minutes")));
         }
         for key in ["read_at", "resets_at"] {
             if reading.get(key).is_some() {
-                date(string(reading, key)?, key)?;
+                date(
+                    string(reading, key).map_err(|_| invalid(&format!("{path}.{key}")))?,
+                    &format!("{path}.{key}"),
+                )?;
             }
         }
         if index >= readings.len() {

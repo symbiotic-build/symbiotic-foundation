@@ -116,15 +116,15 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
     let unmetered = accounts.difference(&metered).cloned().collect::<Vec<_>>();
     let mut quotas = BTreeMap::<String, Quota>::new();
     let mut violations = vec![];
-    // Quota history comes from the events; the day's sent requests come from the
-    // `requests(time)` index with a keyed event lookup, so no other day's request is read and
-    // no request payload (raw provider usage) is decoded. Both branches replay in `seq` order.
+    // Quota history comes from events. The day's sent requests come from the
+    // `requests(time)` index; their admission comes from requests.meter. The event
+    // join supplies sequence order without decoding raw provider usage.
     let mut statement = conn.prepare(
         "SELECT seq, time, subject_id, kind, payload, NULL FROM events
          WHERE kind IN ('budget.reading', 'budget.warning', 'budget.exhausted', 'decision.answered')
          UNION ALL
          SELECT events.seq, events.time, events.subject_id, events.kind,
-                COALESCE(json_extract(events.payload, '$.meter.admission'), 'null'), requests.account
+                COALESCE(json_extract(requests.meter, '$.admission'), 'null'), requests.account
          FROM requests CROSS JOIN events
            ON events.subject_kind = 'request' AND events.subject_id = requests.request_id
           AND events.kind = 'model.request'
@@ -187,13 +187,10 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
                         let recovered = admitted_at.is_some_and(|time| {
                             p["readings"].as_array().is_some_and(|readings| {
                                 readings.iter().any(|reading| {
-                                    let name = reading["name"].as_str();
-                                    if budget
-                                        .strip_prefix(account.as_str())
-                                        .and_then(|tail| tail.strip_prefix('/'))
-                                        != name
+                                    if reading["name"] != q.reading["name"]
                                         || reading["unit"] != q.reading["unit"]
-                                        || reading["limit"] != q.reading["limit"]
+                                        || reading["limit"].as_f64() != q.reading["limit"].as_f64()
+                                        || reading["limit"].as_f64().is_none()
                                         || reading["window_minutes"] != q.reading["window_minutes"]
                                     {
                                         return false;
@@ -210,26 +207,37 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
                                     let stored_at = q.reading["read_at"]
                                         .as_str()
                                         .and_then(|at| date(at, "read_at").ok());
-                                    reset.zip(admitted_reset).is_some_and(|(reset, admitted)| {
-                                        reset == admitted && reset <= time
-                                    }) || observed_at.zip(stored_at).is_some_and(
-                                        |(observed, stored)| {
-                                            observed > stored
-                                                && observed <= time
-                                                && reading["used"]
-                                                    .as_f64()
-                                                    .or_else(|| {
-                                                        reading["remaining"]
-                                                            .as_f64()
-                                                            .zip(reading["limit"].as_f64())
-                                                            .map(|(remaining, limit)| {
-                                                                limit - remaining
-                                                            })
-                                                    })
-                                                    .zip(reading["limit"].as_f64())
-                                                    .is_some_and(|(spent, limit)| spent < limit)
-                                        },
-                                    )
+                                    if !observed_at.is_some_and(|observed| observed <= time) {
+                                        return false;
+                                    }
+                                    let elapsed_reset = admitted_reset.is_some_and(|admitted| {
+                                        admitted <= time
+                                            && (reset == Some(admitted)
+                                                || observed_at.zip(stored_at).is_some_and(
+                                                    |(observed, stored)| {
+                                                        observed > stored && observed <= time
+                                                    },
+                                                ))
+                                    });
+                                    elapsed_reset
+                                        || observed_at.zip(stored_at).is_some_and(
+                                            |(observed, stored)| {
+                                                observed > stored
+                                                    && observed <= time
+                                                    && reading["used"]
+                                                        .as_f64()
+                                                        .or_else(|| {
+                                                            reading["remaining"]
+                                                                .as_f64()
+                                                                .zip(reading["limit"].as_f64())
+                                                                .map(|(remaining, limit)| {
+                                                                    limit - remaining
+                                                                })
+                                                        })
+                                                        .zip(reading["limit"].as_f64())
+                                                        .is_some_and(|(spent, limit)| spent < limit)
+                                            },
+                                        )
                                 })
                             })
                         });

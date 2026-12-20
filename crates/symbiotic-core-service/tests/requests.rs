@@ -69,6 +69,28 @@ fn invalid_normalized_usage_and_readings_fail_without_writes() {
 }
 
 #[test]
+fn invalid_reading_names_its_containing_list() {
+    let (_dir, mut store) = store();
+    let mut response = record("bad-response", Some(10.0));
+    response["meter"]["readings"][0]["limit"] = json!(0);
+    assert_eq!(
+        call(&mut store, "request.record", response)["error"]["message"],
+        "field meter.readings.limit is missing or invalid"
+    );
+
+    let mut admission = record("bad-admission", None);
+    let admitted_at = admission["time"].clone();
+    admission["meter"]["admission"] = json!({"time":admitted_at,"readings":[{
+        "name":"weekly","unit":"percent","used":10,"limit":0,"read_at":admitted_at
+    }]});
+    assert_eq!(
+        call(&mut store, "request.record", admission)["error"]["message"],
+        "field meter.admission.readings.limit is missing or invalid"
+    );
+    assert!(events(&mut store).is_empty());
+}
+
+#[test]
 fn empty_meter_object_is_recorded_without_a_budget() {
     let (_dir, mut store) = store();
     let mut args = record("no-meter", None);
