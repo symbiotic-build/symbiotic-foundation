@@ -75,6 +75,9 @@ impl Store {
         conn.pragma_update(None, "fullfsync", true)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         migrate(&mut conn, version)?;
+        if version >= 3 {
+            budgets::repair_stale_allowances(&mut conn)?;
+        }
         Ok(Self { conn })
     }
 }

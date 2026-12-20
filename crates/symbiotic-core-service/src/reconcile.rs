@@ -59,6 +59,7 @@ struct Quota {
     reading: Value,
     warned: bool,
     allowed: bool,
+    resets_at: Option<DateTime<Utc>>,
 }
 pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
     fields(args, &["day", "warden_state"])?;
@@ -134,7 +135,8 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
     let mut events = statement.query(params![start, end])?;
     while let Some(event) = events.next()? {
         let time: String = event.get(1)?;
-        let event_day = date(&time, "event.time")?.date_naive();
+        let event_at = date(&time, "event.time")?;
+        let event_day = event_at.date_naive();
         let id: String = event.get(2)?;
         let kind: String = event.get(3)?;
         let payload: Value = serde_json::from_str(&event.get::<_, String>(4)?)?;
@@ -145,11 +147,14 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
                 let q = quotas.entry(id.clone()).or_default();
                 if budgets::window_reset(&q.reading, &p["reading"])? {
                     q.allowed = false;
-                    q.warned = false;
                 }
                 q.account = string(p, "account")?.into();
                 q.state = string(p, "state")?.into();
                 q.reading = p["reading"].clone();
+                q.resets_at = q.reading["resets_at"]
+                    .as_str()
+                    .map(|reset| date(reset, "resets_at"))
+                    .transpose()?;
                 if q.state == "open" {
                     q.allowed = false;
                     q.warned = false;
@@ -186,18 +191,14 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
                     .and_then(Value::as_str)
                     .map(|time| date(time, "meter.admission.time"))
                     .transpose()?;
-                let request_at = date(&time, "request.time")?;
                 for (budget, q) in &quotas {
-                    let allowance_expired = q.allowed
-                        && q.reading["resets_at"]
-                            .as_str()
-                            .map(|reset| date(reset, "resets_at"))
-                            .transpose()?
-                            .is_some_and(|reset| reset <= admitted_at.unwrap_or(request_at));
-                    if q.account == account
-                        && q.state == "exhausted"
-                        && (!q.allowed || allowance_expired)
-                    {
+                    if q.account == account && q.state == "exhausted" {
+                        let allowance_expired = q.allowed
+                            && q.resets_at
+                                .is_some_and(|reset| reset <= admitted_at.unwrap_or(event_at));
+                        if q.allowed && !allowance_expired {
+                            continue;
+                        }
                         let recovered = admitted_at.is_some_and(|time| {
                             p["readings"].as_array().is_some_and(|readings| {
                                 readings.iter().any(|reading| {

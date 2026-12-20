@@ -16,6 +16,53 @@ pub(crate) fn window_reset(old: &Value, new: &Value) -> Result<bool> {
             .is_some_and(|reset| reset - old_reset > chrono::Duration::seconds(60)))
 }
 
+pub(crate) fn repair_stale_allowances(conn: &mut Connection) -> Result<()> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM budgets WHERE over_limit_allowed=1)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ids = rows(
+        &tx,
+        "SELECT id,state FROM budgets WHERE over_limit_allowed=1 ORDER BY id",
+        [],
+    )?;
+    for budget in ids {
+        let id = string(&budget, "id")?;
+        let history = rows(
+            &tx,
+            "SELECT seq,kind,payload FROM events WHERE kind='budget.reading' AND subject_id=?1
+             UNION ALL SELECT seq,kind,payload FROM events WHERE kind='decision.answered'
+             AND json_extract(payload,'$.budget_id')=?1 ORDER BY seq",
+            [id],
+        )?;
+        let mut reading = Value::Null;
+        let mut allowed = false;
+        for event in history {
+            let payload = &event["payload"];
+            if event["kind"] == "budget.reading" {
+                if window_reset(&reading, &payload["reading"])? || payload["state"] == "open" {
+                    allowed = false;
+                }
+                reading = payload["reading"].clone();
+            } else if payload["option_id"] == "allow_over_limit"
+                && payload["state"] == "answered"
+                && payload["raised_by"] == "budget.exhausted"
+            {
+                allowed = true;
+            }
+        }
+        if !allowed || budget["state"] == "open" {
+            tx.execute("UPDATE budgets SET over_limit_allowed=0 WHERE id=?1", [id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn get(conn: &Connection, account: &str) -> Result<Vec<Value>> {
     let budgets = rows(
         conn,

@@ -93,6 +93,54 @@ fn exhausted_new_window_clears_allowance_and_reopens_decisions() {
         );
     }
 }
+
+#[test]
+fn opening_repairs_only_allowances_from_prior_windows() {
+    let (dir, mut store) = store();
+    let at = chrono::Utc::now();
+    let old_reset = at - chrono::Duration::minutes(1);
+    ok(
+        &mut store,
+        "request.record",
+        exhausted_reading("old", at - chrono::Duration::minutes(2), old_reset),
+    );
+    let old_decision = budget(&mut store)["open_decision_ids"][1]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    answer(&mut store, &old_decision, "allow_over_limit");
+    ok(
+        &mut store,
+        "request.record",
+        exhausted_reading("reset", at, at + chrono::Duration::days(7)),
+    );
+    let mut current = exhausted_reading("current", at, at + chrono::Duration::days(7));
+    current["account"] = json!("current");
+    ok(&mut store, "request.record", current);
+    let current_decision = ok(&mut store, "budget.get", json!({"account":"current"}))["budgets"][0]
+        ["open_decision_ids"][1]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    answer(&mut store, &current_decision, "allow_over_limit");
+    let event_count = events(&mut store).len();
+    drop(store);
+    let conn = rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE budgets SET over_limit_allowed=1 WHERE id='account/weekly'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let mut reopened = symbiotic_core_service::Store::open(dir.path()).unwrap();
+    assert_eq!(budget(&mut reopened)["over_limit_allowed"], false);
+    assert_eq!(
+        ok(&mut reopened, "budget.get", json!({"account":"current"}))["budgets"][0]["over_limit_allowed"],
+        true
+    );
+    assert_eq!(events(&mut reopened).len(), event_count);
+}
+
 #[test]
 fn thresholds_open_one_decision_each_and_reset_withdraws_open_decisions() {
     let (_dir, mut store) = store();

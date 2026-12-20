@@ -287,6 +287,44 @@ fn exhausted_window_reset_replays_warning_and_requires_new_allowance() {
 }
 
 #[test]
+fn pre_upgrade_reset_without_repeated_warning_reconciles() {
+    let (dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    let at = chrono::Utc::now();
+    let old = json!({"name":"weekly","unit":"percent","used":91.0,"limit":100.0,
+        "read_at":at - chrono::Duration::minutes(2),"resets_at":at - chrono::Duration::minutes(1)});
+    let fresh = json!({"name":"weekly","unit":"percent","used":100.0,"limit":100.0,
+        "read_at":at,"resets_at":at + chrono::Duration::days(7)});
+    let history = [
+        (
+            "budget.reading",
+            json!({"account":"account","state":"warning","reading":old}),
+        ),
+        ("budget.warning", json!({"budget_id":"account/weekly"})),
+        (
+            "budget.reading",
+            json!({"account":"account","state":"exhausted","reading":fresh}),
+        ),
+        ("budget.exhausted", json!({"budget_id":"account/weekly"})),
+        (
+            "decision.answered",
+            json!({"budget_id":"account/weekly","option_id":"allow_over_limit",
+            "state":"answered","raised_by":"budget.exhausted"}),
+        ),
+    ];
+    let conn = rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap();
+    for (index, (kind, payload)) in history.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO events(id,time,subject_kind,subject_id,kind,payload) VALUES (?1,?2,'budget','account/weekly',?3,?4)",
+            rusqlite::params![format!("legacy-{index}"), at.to_rfc3339(), kind, payload.to_string()],
+        ).unwrap();
+    }
+    let result = report(&mut store, warden.path());
+    assert_eq!(result["quota"]["violations"], json!([]), "{result}");
+    assert_eq!(result["passed"], true, "{result}");
+}
+
+#[test]
 fn expired_allowance_requires_admission_reset_evidence_before_response_reading() {
     let (_dir, mut store) = store();
     let warden = tempfile::tempdir().unwrap();
