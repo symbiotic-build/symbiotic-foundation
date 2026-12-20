@@ -19,8 +19,8 @@ formula presentation losses and Markdown rendering. No providers or live data.
 
 ## Pending
 
-Review the work-branch PR and consumer-owned exact pins/mappings. SmartOffice
-received the concrete worktree/API for its execution service. Rabbithole retains
+Review the work-branch PR and consumer-owned exact pins/mappings. Consumer app A
+received the concrete worktree/API for its execution service. Consumer app B retains
 its existing strict application JSON edit profile and presentation-only Markdown/
 CSV. Existing DOCX/XLSX/PDF product parsers retain mapping/extraction responsibility
 and must preserve original bytes and report unsupported features; this crate does

@@ -3,7 +3,7 @@
 //! Enforces a canonical `WorkspaceJail`, executes local workspace tools
 //! (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `run_command`)
 //! over JSON-RPC 2.0 payloads, and connects via HTTP/2 (`h2c`) to
-//! `POST /agent/streams/harness` (either through Spaceport's `harness.sock` or directly
+//! `POST /agent/streams/harness` (either through a sandbox relay's `harness.sock` or directly
 //! to `symbiotic-gateway`'s CLI socket).
 
 pub mod ndjson;

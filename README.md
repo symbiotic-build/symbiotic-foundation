@@ -12,8 +12,8 @@ Reusable Rust contracts for durable AI work:
   durable request records and a provider quota gate. See [its README](crates/symbiotic-gateway/README.md).
 - `symbiotic-harness` — credential-free worker-side sandbox (`WorkspaceJail`,
   reverse JSON-RPC MCP tool handler, NDJSON reader, local Hyper HTTP/2 `h2c` client
-  connecting to `symbiotic-gateway`'s CLI Unix socket directly or via Spaceport's
-  `/agent/streams/harness`), while `symbiotic-gateway`'s control-side loopback
+  connecting to `symbiotic-gateway`'s CLI Unix socket directly or via a sandbox
+  relay's `/agent/streams/harness`), while `symbiotic-gateway`'s control-side loopback
   HTTP `McpRelay` serves native CLI drivers. See [its README](crates/symbiotic-harness/README.md).
 - `symbiotic-ai-runtime` — **the entry point for model calls.** Open one
   `Runtime` (dispatch requires an explicit state directory) and get
@@ -43,24 +43,37 @@ Reusable Rust contracts for durable AI work:
 - `symbiotic-portability` — external record interchange validation and explicit
   CSV/Markdown presentations; no Memory or application mutation dependency.
 
-This repository is contract-first. It intentionally does not own Symbiotic memory, Archive,
+This repository is contract-first. It intentionally does not own memory storage, Archive,
 Gatekeeper, Vault, Matrix transport, or agent role evolution.
 Ownership follows the [boundary contract](docs/architecture/boundary.md#ownership);
 current API gaps are documented in the architecture pages.
 
 ## Why This Exists
 
-The current Symbiotic runtime and memory experiments proved the shape, but the code grew around
+Earlier runtime and memory experiments proved the shape, but the code grew around
 urgent benchmark and product needs. This workspace rebuilds the generic layer directly:
 
 ```text
-symbiotic-memory  -> foundation traits
-symbiotic-runtime -> foundation implementations + policy
-foundation        -> no dependency on memory/runtime
+memory layer  -> foundation traits
+runtime layer -> foundation implementations + policy
+foundation    -> no dependency on memory/runtime
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the current crate map.
 
+## License
+
+Dual-licensed under either of:
+
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+
 ## Working on this repository
 
-This repository uses [House Rules](https://github.com/jak-pan/house-rules) as the base rules for agentic work, and Warden, our review service, reviews its pull requests on request. If you work here, with or without an agent, follow House Rules too. This repository's own rules, including any that tighten or loosen House Rules, are in [AGENTS.md](AGENTS.md).
+This repository uses [House Rules](https://github.com/symbiotic-build/house-rules) as the base rules for agentic work, and Warden, our review service, reviews its pull requests on request. If you work here, with or without an agent, follow House Rules too. This repository's own rules, including any that tighten or loosen House Rules, are in [AGENTS.md](AGENTS.md).

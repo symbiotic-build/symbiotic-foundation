@@ -596,7 +596,7 @@ No monetary reservation is supported or hard dollar ceiling promised; see
 `"off"`. The setting belongs to the credential owner, participates in the frozen
 route revision, and applies to every capability on that route. Omitting it also
 omits it from route serialization, preserving the existing default route revision.
-This implements the lead's 2026-10-05 “Egress answer persistence for SmartOffice”
+This implements the lead's 2026-10-05 “Egress answer persistence for consumer apps”
 decision: answers derived from messages must never be written to disk; permits,
 attempt state and spend receipts remain durable.
 
@@ -851,7 +851,7 @@ OpenAI-compatible `thinking` is optional (`enabled` or `disabled`) and sends
 `{"thinking":{"type":"enabled"}}` or `{"thinking":{"type":"disabled"}}` only
 when configured. Optional typed `reasoning_effort` (`low`, `medium`, `high`) sends
 that string only when configured; combining it with disabled thinking is refused.
-Rabbithole's deployed DeepSeek profile uses enabled thinking and low effort. These
+The low-effort DeepSeek consumer profile uses enabled thinking and low effort. These
 settings participate in the existing route configuration revision and use the same
 encoder for admission byte checks and HTTP transmission.
 
@@ -890,7 +890,7 @@ it. A crash after sending and before durable completion retains unknown spend an
 refuses replay. Existing model jobs also execute classification through their shared
 runner. No new database, index, queue, cache or scheduler is introduced.
 
-The `rabbithole_*` integration tests in
+The `consumer_profile_*` integration tests in
 `crates/symbiotic-credential-process/tests/egress.rs` cover settings omission and
 exact request bodies, finish reasons and recovered output, typed Jev answers and
 once-only accounting, pre-consumption validation, and executable kill/reopen
@@ -947,10 +947,10 @@ are not a live-provider qualification or physical power-loss certification. The 
 implement the trusted publication integration and its data authorization checks.
 Memory input-authorization and guarded-commit verification belongs to Memory.
 
-The `rabbithole_usage_metadata_round_trips_in_process_and_recovery`,
-`rabbithole_classification_usage_metadata_survives_projection`,
-`rabbithole_response_identity_without_token_usage_recovers`, and
-`rabbithole_failure_classes_round_trip_in_process_and_recovery` tests cover safe
+The `consumer_profile_usage_metadata_round_trips_in_process_and_recovery`,
+`consumer_profile_classification_usage_metadata_survives_projection`,
+`consumer_profile_response_identity_without_token_usage_recovers`, and
+`consumer_profile_failure_classes_round_trip_in_process_and_recovery` tests cover safe
 usage and typed failure recovery through the in-process client. The shared HTTP
 unit tests cover numeric/date retry hints and send/body-read timeouts.
 `regression_http_connect_failure_has_per_call_zero_charge_evidence` covers a
@@ -1096,7 +1096,7 @@ Issue #162 requires Chat Completions and GET JSON listings to scrub held credent
 using the model credential encoding set. One incremental scrubber replaces matches
 with `[REDACTED]`, including matches split across network chunks.
 The corresponding Warden matching-filter removal is tracked by
-[warden#493](https://github.com/symbiotic-build/warden/issues/493).
+the private review-service issue (#493).
 `max_held_event_bytes` defaults to 67 108 864 and bounds one held Responses item's events.
 Chat Completions forwards complete SSE records progressively after scrubbing;
 the same setting bounds each record, not a complete choice.

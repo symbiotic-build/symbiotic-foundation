@@ -68,7 +68,7 @@ original record.
   never reach the caller.
 - Responses POST performs no response-body credential matching (operator decision 2026-10-26; the token is added outside the sandbox and never reaches the model).
   The corresponding Warden matching-filter removal is tracked by
-  [warden#493](https://github.com/symbiotic-build/warden/issues/493).
+  the private review-service issue (#493).
 - A handled mid-answer failure discards the partial item and continues with every
   completed output item replayed exactly, including opaque encrypted reasoning.
   Attempts join into one downstream answer. Completed interleaved items survive

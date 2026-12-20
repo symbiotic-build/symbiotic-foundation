@@ -90,7 +90,7 @@ pub enum RouteProvider {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
-    /// Low effort, as used by Rabbithole's deployed DeepSeek profile.
+    /// Low effort, as used by the deployed low-effort DeepSeek profile.
     Low,
     /// Medium effort.
     Medium,

@@ -7323,7 +7323,7 @@ mod egress_http_tests {
     }
 
     #[test]
-    fn rabbithole_retry_after_is_typed_and_survives_diagnostics() {
+    fn consumer_profile_retry_after_is_typed_and_survives_diagnostics() {
         let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:27:00 GMT")
             .unwrap()
             .with_timezone(&Utc);
@@ -7366,7 +7366,7 @@ mod egress_http_tests {
     }
 
     #[tokio::test]
-    async fn rabbithole_retry_after_absence_and_invalid_hints_remain_visible() {
+    async fn consumer_profile_retry_after_absence_and_invalid_hints_remain_visible() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             for hint in ["", "Retry-After: 7\r\n", "Retry-After: invalid\r\n"] {
@@ -7455,7 +7455,7 @@ mod egress_http_tests {
     }
 
     #[tokio::test]
-    async fn rabbithole_send_and_body_read_timeouts_keep_their_class() {
+    async fn consumer_profile_send_and_body_read_timeouts_keep_their_class() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
             for headers_first in [false, true] {

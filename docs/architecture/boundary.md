@@ -104,7 +104,7 @@ another explicit release; later input-grant changes do not recompute its reader 
 The automatic input-intersection rule applies only to outputs without an explicit
 release and carries provider restrictions into those outputs.
 Initial readers for outputs using only product-supplied inputs are defined by
-[Memory's redesign](https://github.com/symbiotic-sh/symbiotic-memory/issues/545).
+the private memory redesign issue (#545).
 Once data is returned to an agent, Memory cannot control which model that agent
 subsequently uses.
 
@@ -187,10 +187,10 @@ explicit release must change D's readers to do that. An output with the same inp
 but no explicit release loses P through the input-intersection rule.
 
 The audit trail stays global. Read authority across tenants is defined by
-[Memory's redesign](https://github.com/symbiotic-sh/symbiotic-memory/issues/545).
+the private memory redesign issue (#545).
 Changing the embedding provider triggers re-embedding. Re-embedding failure and
 search readiness across embedding generations are defined by
-[Memory's redesign](https://github.com/symbiotic-sh/symbiotic-memory/issues/545).
+the private memory redesign issue (#545).
 Products that want to regenerate
 old outputs page `derivations.list` by producer and explicitly request new runs.
 
@@ -300,19 +300,19 @@ attempts must be reconciled before retiring replay/accounting state: rebuilding 
 cache or Memory index does not authorize forgetting an uncertain provider charge.
 Invalidation of cached and recoverable output when an input is erased before its
 recovery deadline is defined by
-[Memory's redesign](https://github.com/symbiotic-sh/symbiotic-memory/issues/545).
+the private memory redesign issue (#545).
 
 ## Supported modes and trusted channels
 
 Passthrough routes and native CLI sessions (`symbiotic-gateway` `cli`) serve
-trusted same-UID hosts or authenticated Spaceport worker streams outside
+trusted same-UID hosts or authenticated sandbox worker streams outside
 Memory's data authorization. Under the two-plane spend contract above, both share
 `AccountAdmission` capacity/cooldown gates and `outbox.sqlite` ->
 `symbiotic-core-service` (`RequestRecord`) delivery without pre-dispatch spend
 reservations or same-attempt replay recovery; callers must not blindly resubmit
 interrupted or timed-out runs.
 
-When a CLI account or `[cli]` configuration specifies a Spaceport
+When a CLI account or `[cli]` configuration specifies a Unix
 `unix:///absolute/path` egress socket, `symbiotic-gateway`'s
 `cli::egress_bridge` binds an ephemeral loopback HTTP `CONNECT` listener
 (`127.0.0.1:0`) and treats local loopback peers as untrusted callers. Each
@@ -323,7 +323,7 @@ headers (`16 KiB`, `10 s`) and concurrency (`64` tunnels), strips caller
 `Proxy-Authorization`, `Proxy-Connection`, and `spaceport-egress-route` headers,
 and unconditionally injects `spaceport-egress-route` (`cli-<family>` up to 60
 chars, or 64-byte `cli-<prefix43>-<fnv1a_16hex>` for 61–64 char families) before
-forwarding over the Spaceport Unix socket.
+forwarding over the Unix egress socket.
 
 Foundation supports embedded and service use, local and remote provider bindings,
 and keyless providers. Model execution does not require end-user login. Provider
