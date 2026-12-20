@@ -1060,7 +1060,7 @@ five seconds. This CONNECT decision bypasses route `error_classes`, named
 follow the ordinary retry policy; the three-send CONNECT limit does not cap all
 provider retries.
 
-The caller may send local `x-symbiotic-request-id` with 1–64 printable ASCII bytes.
+The caller may send local `x-symbiotic-request-id` with 1–64 printable ASCII bytes. On the owner socket, a caller ID ending in a canonical retry suffix (`.2` through `.<u32::MAX>`, without leading zeros) gets HTTP 400 `request_id_invalid` before provider dispatch or receipt creation. IDs such as `ticket.02` keep their existing validation.
 Health lists identified waits with their reason and Unix-second start time.
 `x-symbiotic-queue-waited-ms` reports total waits before the first downstream byte.
 `max_queue_wait_seconds`, absent by default, bounds cooldown waiting only. Local

@@ -654,8 +654,9 @@ impl Records {
                     tracing::error!(
                         code = "request_id_conflict",
                         request_id = record["request_id"].as_str().unwrap_or(""),
-                        "core rejected conflicting record"
+                        "core rejected conflicting record; receipt remains in outbox"
                     );
+                    return Err(GatewayError::StateUnavailable);
                 } else {
                     return Err(GatewayError::StateUnavailable);
                 }

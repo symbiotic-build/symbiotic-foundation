@@ -148,7 +148,7 @@ Fields:
 
 - `budgets` lists every budget of the request's account after this record, so the gateway can update its quota gate without a second call.
 - `seq` is the `model.request` event's sequence number.
-- A repeat with the same `request_id` and the same body returns `"duplicate": true` with the original `seq`. A repeat with a different body fails with `request_id_conflict`; the gateway should log it and drop that outbox row.
+- A repeat with the same `request_id` and the same body returns `"duplicate": true` with the original `seq`. A repeat with a different body fails with `request_id_conflict`; the gateway logs it and retains that outbox row for recovery.
 
 ## `budget.get`
 

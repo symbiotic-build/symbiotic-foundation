@@ -195,7 +195,7 @@ and `local-550e8400-e29b-41d4-a716-446655440000.2` for retry 2; Gateway emits
 this `request_id` on the `model_request` span of its `info`-level `"request completed"`
 log event when `info` logging is enabled). Every attempt's `job_id` removes the base id's final hyphen and suffix
 (giving `local-550e8400-e29b-41d4-a716` in that example, or `""` when a caller id has a single leading hyphen such as `-retry`),
-or keeps the whole caller id when it has no hyphen. Callers needing a deterministic pre-dispatch lookup key should send and retain `x-symbiotic-request-id` rather than omitting it. Because a caller-supplied `.<n>` ID (such as `ticket.2` or `-retry.2`) collides syntactically with retry numbering (`ticket` retry 2 or `-retry` retry 2; tracked in [#234](https://github.com/symbiotic-build/symbiotic-foundation/issues/234)), corroborate recovered rows with caller or provider records when `.<n>` suffixes are present. A matched request that ends
+or keeps the whole caller id when it has no hyphen. Callers needing a deterministic pre-dispatch lookup key should send and retain `x-symbiotic-request-id` rather than omitting it. The owner socket refuses a caller ID ending in a canonical retry suffix (`.2` through `.<u32::MAX>`, without leading zeros) with HTTP 400 `request_id_invalid` before provider dispatch or receipt creation. This prevents `ticket.2` from colliding with retry 2 of `ticket`; IDs such as `ticket`, `ticket.02`, and Warden's `<model_job_id>-<n>` keep their existing validation. Other matched requests that end
 before dispatch produces one local record. A quota refusal before a later attempt
 uses that attempt's numbered id. Unmatched requests produce none. A job's cost in
 the core is the sum of its attempts' records, so a retried or continued answer is
@@ -242,7 +242,7 @@ observations across restarts. When `core_socket_path` is configured, one drain
 task sends records in order over `core_socket_path` using the core's
 `request.record` JSON-line protocol. It reuses its connection while draining. Each delivery uses `io_timeout_seconds`.
 Success removes the row and updates the quota gate from the returned budgets.
-`request_id_conflict` logs an error and removes the row. Other failures retain
+`request_id_conflict` logs an error and retains the row for recovery. Other failures retain
 rows and retry with delays doubling from 1 s to 30 s. New records wake the drain.
 Startup drains records retained across restarts.
 
