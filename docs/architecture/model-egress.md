@@ -673,8 +673,9 @@ The admission MAC key still requires a real secret source.
 
 There are four sources: `none`, `owner_only_file`, `vault_socket`, and an app-supplied `resolver`.
 It sends `{"version":1,"credential_id":"entry"}` as JSON after a 4-byte big-endian
-length of 1..=1024 bytes. The server replies with a 4-byte big-endian secret
-length and exact secret bytes, then closes its write side; denial is an empty close.
+length of 1..=1024 bytes, then shuts down its write side. The server replies with a
+4-byte big-endian u32 secret length of 1..=max_secret_bytes and exact secret bytes.
+The client requires EOF immediately after those bytes, rejecting truncation and trailing bytes; denial is an empty close.
 The parent directory and socket require exact `0700` and `0600` modes, no symlinks, and an owner or root UID. Peer UID must match the process or root.
 macOS, FreeBSD, OpenBSD, and NetBSD use `getpeereid`; Linux uses `SO_PEERCRED`.
 Other Unix platforms fail closed. Each socket operation has a 2-second timeout; whole-lookup stalls remain tracked under [#77](https://github.com/symbiotic-build/symbiotic-foundation/issues/77).

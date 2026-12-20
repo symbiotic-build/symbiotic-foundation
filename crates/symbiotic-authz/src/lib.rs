@@ -1,6 +1,7 @@
 //! Engine-independent authorization identity, capabilities, and approval records.
 //! Canonical tokens contain 1..=128 tenant or 1..=256 other printable ASCII bytes,
-//! without whitespace, controls, `/`, or `\`, for safe Cedar UIDs, socket/filesystem paths, and logs.
+//! without whitespace, controls, `/`, or `\`. Excluding these bytes prevents separators and
+//! whitespace/control injection; filesystem consumers must guard standalone `.` and `..` components.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -48,7 +49,7 @@ fn valid_identifier(value: &str, maximum: usize) -> bool {
 macro_rules! identifier {
     ($name:ident, $maximum:expr) => {
         #[doc = concat!("Validated ", stringify!($name), " token: 1..=", $maximum,
-            " printable ASCII bytes excluding whitespace, `/`, and `\\`; safe in Cedar UIDs, socket/filesystem paths, and logs.")]
+            " printable ASCII bytes excluding whitespace, `/`, and `\\`; filesystem consumers must guard standalone `.` and `..` components.")]
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
