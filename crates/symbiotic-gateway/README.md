@@ -195,7 +195,7 @@ and `local-550e8400-e29b-41d4-a716-446655440000.2` for retry 2; Gateway emits
 this `request_id` on the `model_request` span of its `info`-level `"request completed"`
 log event when `info` logging is enabled). Every attempt's `job_id` removes the base id's final hyphen and suffix
 (giving `local-550e8400-e29b-41d4-a716` in that example, or `""` when a caller id has a single leading hyphen such as `-retry`),
-or keeps the whole caller id when it has no hyphen. Callers needing a deterministic pre-dispatch lookup key should send and retain `x-symbiotic-request-id` rather than omitting it. The owner socket refuses a caller ID ending in a canonical retry suffix (`.2` through `.<u32::MAX>`, without leading zeros) with HTTP 400 `request_id_invalid` before provider dispatch or receipt creation. This prevents `ticket.2` from colliding with retry 2 of `ticket`; IDs such as `ticket`, `ticket.02`, and Warden's `<model_job_id>-<n>` keep their existing validation. Other matched requests that end
+or keeps the whole caller id when it has no hyphen. Callers needing a deterministic pre-dispatch lookup key should send and retain `x-symbiotic-request-id` rather than omitting it. On a matched owner-socket route, an otherwise valid caller ID of the form `<nonempty base>.<canonical attempt number>` (`.2` through `.<u32::MAX>`, without leading zeros) gets HTTP 400 `request_id_invalid` before provider dispatch or receipt creation. Its completion log uses a generated `local-<uuid>` ID. This prevents `ticket.2` from colliding with retry 2 of `ticket`. `.2` (empty base) and `ticket.02` (leading zero) keep their existing validation. An unmatched route returns 404 `route_not_found` before the suffix check and retains a valid caller ID in its completion log. IDs such as `ticket` and Warden's `<model_job_id>-<n>` keep their existing validation. Other matched requests that end
 before dispatch produces one local record. A quota refusal before a later attempt
 uses that attempt's numbered id. Unmatched requests produce none. A job's cost in
 the core is the sum of its attempts' records, so a retried or continued answer is
@@ -227,10 +227,11 @@ poll adds its currency, remaining balance and poll time. Optional
 
 When `core_socket_path` is configured, the gateway queues records to one SQLite writer as each attempt ends. Recording
 never blocks or fails the call. `state_dir/outbox.sqlite` uses WAL,
-`synchronous=FULL` and `user_version` 2. The schema creates `outbox`, which orders
-records by `seq`, makes `request_id` unique, and tracks `delivery_status`, and `gate`, which stores each
+`synchronous=FULL` and `user_version` 3. The schema creates `outbox`, which uses
+`seq` as each row's identity, orders records by `seq`, allows repeated `request_id` values, and tracks `delivery_status`, and `gate`, which stores each
 account's latest local and core observations, including `over_limit_allowed`.
-Version 1 stores migrate to version 2 with existing receipts marked `pending`.
+Version 1 stores migrate to version 3 with existing receipts marked `pending`.
+Version 2 stores migrate to version 3 while retaining each receipt's sequence and `pending` or `conflicted` status.
 The native outbox cost is one insert per attempt, an indexed pending head read and one
 delete per acknowledged delivery. A conflicting receipt gets one status update instead. Gate observations add one account upsert per
 observation update. The writer keeps disk work off the request handler.

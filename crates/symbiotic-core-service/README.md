@@ -94,7 +94,7 @@ Fields:
   An absent or invalid header leaves the generated `local-<uuid>` ID.
   On the [forwarder socket](../symbiotic-gateway/README.md#forwarder-socket), the gateway ignores that header and generates `<run identity>-<32 hexadecimal characters>` from the connection's first line.
   On both sockets, attempt n ≥ 2 carries `<request ID of attempt 1>.<n>`. The core is idempotent on it.
-  The owner socket refuses a caller ID ending in a canonical retry suffix (`.2` through `.<u32::MAX>`, without leading zeros) with HTTP 400 `request_id_invalid` before provider dispatch or record creation. For example, `ticket.2` cannot be a caller ID because it can name retry 2 of `ticket`.
+  On a matched owner-socket route, an otherwise valid caller ID of the form `<nonempty base>.<canonical attempt number>` (`.2` through `.<u32::MAX>`, without leading zeros) gets HTTP 400 `request_id_invalid` before provider dispatch or record creation. Its completion log uses a generated `local-<uuid>` ID. For example, `ticket.2` can name retry 2 of `ticket`. `.2` (empty base) and `ticket.02` (leading zero) keep their existing validation. An unmatched route returns 404 `route_not_found` before the suffix check and retains a valid caller ID in its completion log.
 - `job_id` (string, required): the same for every attempt.
   On the owner socket, it is the request ID of attempt 1 before the last `-`, or the whole ID if no `-` occurs.
   For Warden, this is the caller's job id. On the forwarder socket, it is the run identity.
@@ -102,6 +102,7 @@ Fields:
 - `account`, `route`, `model` (strings, required).
 - `status` (integer, required): that attempt's upstream HTTP status, 502 for a network failure.
   A local refusal or local error after route selection, with no upstream call, is one record with that socket's attempt-1 request ID and the status returned to the caller.
+  Exception: a matched owner-socket request refused with HTTP 400 `request_id_invalid` for the reserved retry suffix writes no record or receipt.
   Connections rejected before route selection write no record, including forwarder connections with missing, overlong or malformed first lines.
 - `account` names: the route's sharing key as `shared:<key>` when set, else `<tenant>/<account>` (deployed Warden routes: `warden/codex` and so on). Budgets and the quota gate use the same names; the core never splits an account, budget or decision id.
 - `refused` (string, optional): present only for a local refusal with no upstream call. Step 1 value: `quota_exhausted`, with `status` 402 and `usage` null.

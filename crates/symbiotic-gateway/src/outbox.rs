@@ -50,17 +50,23 @@ impl Outbox {
         match version {
             0 => {
                 let tx = conn.transaction().map_err(storage)?;
-                tx.execute_batch("CREATE TABLE outbox (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, record TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending', 'conflicted'))); CREATE INDEX outbox_pending ON outbox(delivery_status, seq); CREATE TABLE gate (account TEXT PRIMARY KEY, observations TEXT NOT NULL);").map_err(storage)?;
-                tx.pragma_update(None, "user_version", 2).map_err(storage)?;
+                tx.execute_batch("CREATE TABLE outbox (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL, record TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending', 'conflicted'))); CREATE INDEX outbox_pending ON outbox(delivery_status, seq); CREATE TABLE gate (account TEXT PRIMARY KEY, observations TEXT NOT NULL);").map_err(storage)?;
+                tx.pragma_update(None, "user_version", 3).map_err(storage)?;
                 tx.commit().map_err(storage)?;
             }
-            1 => {
+            1 | 2 => {
                 let tx = conn.transaction().map_err(storage)?;
-                tx.execute_batch("ALTER TABLE outbox ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending', 'conflicted')); CREATE INDEX outbox_pending ON outbox(delivery_status, seq);").map_err(storage)?;
-                tx.pragma_update(None, "user_version", 2).map_err(storage)?;
+                tx.execute_batch("CREATE TABLE outbox_v3 (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL, record TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending', 'conflicted')));").map_err(storage)?;
+                if version == 1 {
+                    tx.execute_batch("INSERT INTO outbox_v3(seq, request_id, record, delivery_status) SELECT seq, request_id, record, 'pending' FROM outbox;").map_err(storage)?;
+                } else {
+                    tx.execute_batch("INSERT INTO outbox_v3(seq, request_id, record, delivery_status) SELECT seq, request_id, record, delivery_status FROM outbox;").map_err(storage)?;
+                }
+                tx.execute_batch("DROP TABLE outbox; ALTER TABLE outbox_v3 RENAME TO outbox; CREATE INDEX outbox_pending ON outbox(delivery_status, seq);").map_err(storage)?;
+                tx.pragma_update(None, "user_version", 3).map_err(storage)?;
                 tx.commit().map_err(storage)?;
             }
-            2 => {}
+            3 => {}
             _ => return Err(GatewayError::StateUnavailable),
         }
         let changed = Arc::new(Notify::new());
