@@ -6973,7 +6973,8 @@ async fn consumer_profile_classification_charges_once_and_recovers_typed_answers
 
 #[tokio::test]
 async fn consumer_profile_classification_crash_never_resends_or_charges_again() {
-    let fixture = consumer_profile_jev_fixture(Some(Arc::new(tokio::sync::Semaphore::new(0)))).await;
+    let fixture =
+        consumer_profile_jev_fixture(Some(Arc::new(tokio::sync::Semaphore::new(0)))).await;
     let config = fixture.dir.path().join("config.json");
     std::fs::write(&config, serde_json::to_vec(&fixture.config).unwrap()).unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
