@@ -1,5 +1,169 @@
 use crate::*;
+use std::collections::HashSet;
 use symbiotic_core::decision::*;
+
+pub(crate) fn window_reset(old: &Value, new: &Value) -> Result<bool> {
+    let Some(old_reset) = old["resets_at"].as_str() else {
+        return Ok(false);
+    };
+    let old_reset = date(old_reset, "resets_at")?;
+    let old_read_at = date(string(old, "read_at")?, "read_at")?;
+    let new_read_at = date(string(new, "read_at")?, "read_at")?;
+    Ok((old_read_at < old_reset && old_reset <= new_read_at)
+        || new["resets_at"]
+            .as_str()
+            .map(|reset| date(reset, "resets_at"))
+            .transpose()?
+            .is_some_and(|reset| reset - old_reset > chrono::Duration::seconds(60)))
+}
+
+pub(crate) fn repair_stale_allowances(conn: &mut Connection) -> Result<()> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM budgets WHERE over_limit_allowed=1)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let budgets = rows(
+        &tx,
+        "SELECT id,account,state,spent,\"limit\" FROM budgets WHERE over_limit_allowed=1 ORDER BY id",
+        [],
+    )?;
+    for budget in budgets {
+        let id = string(&budget, "id")?;
+        let history = rows(
+            &tx,
+            "SELECT seq,id,kind,payload FROM events
+             WHERE subject_kind='budget' AND subject_id=?1
+               AND kind IN ('budget.reading','budget.warning','budget.exhausted')
+             UNION ALL
+             SELECT e.seq,e.id,e.kind,e.payload FROM decisions d INDEXED BY decisions_budget_state
+             JOIN events e INDEXED BY events_subject ON e.subject_kind='decision' AND e.subject_id=d.id
+             WHERE d.budget_id=?1 AND d.state='answered' AND d.raised_by='budget.exhausted'
+               AND e.kind='decision.answered' ORDER BY 1",
+            [&id],
+        )?;
+        let mut reading = Value::Null;
+        let mut state = String::new();
+        let mut window_warning = HashSet::new();
+        let mut last_warning = None;
+        let mut window_exhausted = HashSet::new();
+        let mut last_exhausted = None;
+        let mut allowed = false;
+        for event in history {
+            let payload = &event["payload"];
+            if event["kind"] == "budget.reading" {
+                if window_reset(&reading, &payload["reading"])? || payload["state"] == "open" {
+                    allowed = false;
+                    window_warning.clear();
+                    last_warning = None;
+                    window_exhausted.clear();
+                    last_exhausted = None;
+                }
+                reading = payload["reading"].clone();
+                state = payload["state"].as_str().unwrap_or_default().to_owned();
+            } else if event["kind"] == "budget.warning" {
+                let event_id = string(&event, "id")?.to_owned();
+                window_warning.insert(event_id.clone());
+                last_warning = Some(event_id);
+            } else if event["kind"] == "budget.exhausted" {
+                let event_id = string(&event, "id")?.to_owned();
+                window_exhausted.insert(event_id.clone());
+                last_exhausted = Some(event_id);
+            } else if state == "exhausted"
+                && payload["option_id"] == "allow_over_limit"
+                && payload["state"] == "answered"
+                && payload["raised_by"] == "budget.exhausted"
+                && payload["envelope"]["sourceEvents"]
+                    .as_array()
+                    .is_some_and(|sources| {
+                        sources
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|source| window_exhausted.contains(source))
+                    })
+            {
+                allowed = true;
+            }
+        }
+        let budget_state = string(&budget, "state")?;
+        if !allowed || budget_state == "open" {
+            tx.execute("UPDATE budgets SET over_limit_allowed=0 WHERE id=?1", [&id])?;
+            let decisions = rows(
+                &tx,
+                "SELECT * FROM decisions INDEXED BY decisions_budget_state
+                 WHERE budget_id=?1 AND state IN ('open','answered') ORDER BY rowid",
+                [&id],
+            )?;
+            let mut has_warning_decision = false;
+            let mut has_exhausted_decision = false;
+            for decision in decisions {
+                let in_window = in_current_window(&decision, &window_warning, &window_exhausted);
+                if in_window && decision["raised_by"] == "budget.warning" {
+                    has_warning_decision = true;
+                }
+                if in_window && decision["raised_by"] == "budget.exhausted" {
+                    has_exhausted_decision = true;
+                }
+                if decision["state"] == "open" && !in_window {
+                    withdraw_decision(&tx, decision)?;
+                }
+            }
+            if !allowed && budget_state != "open" {
+                let account = string(&budget, "account")?;
+                let spent = budget["spent"].as_f64().ok_or_else(|| invalid("spent"))?;
+                let limit = budget["limit"].as_f64().ok_or_else(|| invalid("limit"))?;
+                if !has_warning_decision {
+                    if let Some(event_id) = last_warning {
+                        open_decision(&tx, id, "warning", EventId(event_id))?;
+                    } else {
+                        emit_threshold_decisions(
+                            &tx, id, account, "open", "warning", spent, limit,
+                        )?;
+                    }
+                }
+                if budget_state == "exhausted" && !has_exhausted_decision {
+                    if let Some(event_id) = last_exhausted {
+                        open_decision(&tx, id, "exhausted", EventId(event_id))?;
+                    } else {
+                        emit_threshold_decisions(
+                            &tx,
+                            id,
+                            account,
+                            "warning",
+                            "exhausted",
+                            spent,
+                            limit,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn in_current_window(
+    decision: &Value,
+    warning: &HashSet<String>,
+    exhausted: &HashSet<String>,
+) -> bool {
+    let sources = decision["envelope"]["sourceEvents"].as_array();
+    let events = match decision["raised_by"].as_str() {
+        Some("budget.warning") => warning,
+        Some("budget.exhausted") => exhausted,
+        _ => return false,
+    };
+    sources.is_some_and(|sources| {
+        sources
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|id| events.contains(id))
+    })
+}
 
 pub(crate) fn get(conn: &Connection, account: &str) -> Result<Vec<Value>> {
     let budgets = rows(
@@ -63,55 +227,90 @@ pub(crate) fn apply(conn: &Connection, account: &str, reading: &Value, time: &st
     } else {
         "open"
     };
-    let allowed = state != "open" && old.as_ref().is_some_and(|v| v["over_limit_allowed"] == 1);
     let mut normalized = reading.clone();
     normalized["read_at"] = json!(read_at);
+    let reset = old
+        .as_ref()
+        .map(|v| window_reset(&v["meter"], &normalized))
+        .transpose()?
+        .unwrap_or(false);
+    let allowed =
+        state != "open" && !reset && old.as_ref().is_some_and(|v| v["over_limit_allowed"] == 1);
+    let effective_old_state = if reset { "open" } else { old_state };
     conn.execute("INSERT INTO budgets(id,account,name,unit,\"limit\",spent,meter,state,warn_at,over_limit_allowed,read_at,updated) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(id) DO UPDATE SET unit=excluded.unit,\"limit\"=excluded.\"limit\",spent=excluded.spent,meter=excluded.meter,state=excluded.state,over_limit_allowed=excluded.over_limit_allowed,read_at=excluded.read_at,updated=excluded.updated", params![id,account,name,string(reading,"unit")?,limit,spent,normalized.to_string(),state,warn_at,allowed,read_at])?;
     let payload = json!({"budget_id":id,"account":account,"reading":normalized,"spent":spent,"limit":limit,"state":state});
     append(conn, "budget", &id, "budget.reading", &payload)?;
-    if old_state == "open" && state != "open" {
+    if old_state != "open" && (state == "open" || reset) {
+        withdraw_open_decisions(conn, &id, None)?;
+    }
+    emit_threshold_decisions(conn, &id, account, effective_old_state, state, spent, limit)
+}
+fn withdraw_open_decisions(
+    conn: &Connection,
+    budget_id: &str,
+    raised_by: Option<&str>,
+) -> Result<()> {
+    let query = if raised_by.is_some() {
+        "SELECT * FROM decisions WHERE budget_id=?1 AND state='open' AND raised_by=?2 ORDER BY rowid"
+    } else {
+        "SELECT * FROM decisions WHERE budget_id=?1 AND state='open' ORDER BY rowid"
+    };
+    let decisions = rows(
+        conn,
+        query,
+        rusqlite::params_from_iter(std::iter::once(budget_id).chain(raised_by)),
+    )?;
+    for decision in decisions {
+        withdraw_decision(conn, decision)?;
+    }
+    Ok(())
+}
+fn withdraw_decision(conn: &Connection, mut decision: Value) -> Result<()> {
+    let mut envelope: DecisionEnvelope = serde_json::from_value(decision["envelope"].clone())?;
+    envelope.state = DecisionState::Withdrawn;
+    decision["state"] = json!("withdrawn");
+    decision["envelope"] = serde_json::to_value(&envelope)?;
+    conn.execute(
+        "UPDATE decisions SET state='withdrawn',envelope=?1 WHERE id=?2",
+        params![decision["envelope"].to_string(), envelope.id.0],
+    )?;
+    append(
+        conn,
+        "decision",
+        &envelope.id.0,
+        "decision.withdrawn",
+        &decision,
+    )?;
+    Ok(())
+}
+fn emit_threshold_decisions(
+    conn: &Connection,
+    id: &str,
+    account: &str,
+    effective_old_state: &str,
+    state: &str,
+    spent: f64,
+    limit: f64,
+) -> Result<()> {
+    if effective_old_state == "open" && state != "open" {
         let (_, event) = append(
             conn,
             "budget",
-            &id,
+            id,
             "budget.warning",
             &json!({"budget_id":id,"account":account,"state":"warning","spent":spent,"limit":limit}),
         )?;
-        open_decision(conn, &id, "warning", event)?;
+        open_decision(conn, id, "warning", event)?;
     }
-    if old_state != "exhausted" && state == "exhausted" {
+    if effective_old_state != "exhausted" && state == "exhausted" {
         let (_, event) = append(
             conn,
             "budget",
-            &id,
+            id,
             "budget.exhausted",
             &json!({"budget_id":id,"account":account,"state":"exhausted","spent":spent,"limit":limit}),
         )?;
-        open_decision(conn, &id, "exhausted", event)?;
-    }
-    if old_state != "open" && state == "open" {
-        for mut decision in rows(
-            conn,
-            "SELECT * FROM decisions WHERE budget_id=?1 AND state='open' ORDER BY rowid",
-            [&id],
-        )? {
-            let mut envelope: DecisionEnvelope =
-                serde_json::from_value(decision["envelope"].clone())?;
-            envelope.state = DecisionState::Withdrawn;
-            decision["state"] = json!("withdrawn");
-            decision["envelope"] = serde_json::to_value(&envelope)?;
-            conn.execute(
-                "UPDATE decisions SET state='withdrawn',envelope=?1 WHERE id=?2",
-                params![decision["envelope"].to_string(), envelope.id.0],
-            )?;
-            append(
-                conn,
-                "decision",
-                &envelope.id.0,
-                "decision.withdrawn",
-                &decision,
-            )?;
-        }
+        open_decision(conn, id, "exhausted", event)?;
     }
     Ok(())
 }

@@ -213,6 +213,182 @@ fn allowance_is_replayed_and_reset_clears_it() {
         json!([{"budget_id":"account/weekly","request_id":"violation","problem":"request sent while exhausted without an answered allow_over_limit decision"}])
     );
 }
+
+#[test]
+fn exhausted_window_reset_replays_warning_and_requires_new_allowance() {
+    for scheduled in [true, false] {
+        let (_dir, mut store) = store();
+        let warden = tempfile::tempdir().unwrap();
+        create(&mut store, "job");
+        let at = chrono::Utc::now();
+        let old_at = at - chrono::Duration::minutes(2);
+        let old_reset = if scheduled {
+            at - chrono::Duration::minutes(1)
+        } else {
+            at + chrono::Duration::hours(1)
+        };
+        let mut old = record("old", Some(100.0));
+        old["time"] = json!(old_at);
+        old["meter"]["readings"][0]["read_at"] = json!(old_at);
+        old["meter"]["readings"][0]["resets_at"] = json!(old_reset);
+        old["meter"]["readings"][0]["window_minutes"] = json!(10080);
+        ok(&mut store, "request.record", old);
+        let id = budget(&mut store)["open_decision_ids"][1]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        answer(&mut store, &id, "allow_over_limit");
+
+        if !scheduled {
+            let jitter_at = at - chrono::Duration::seconds(1);
+            let mut jitter = record("jitter", Some(100.0));
+            jitter["time"] = json!(jitter_at);
+            jitter["meter"]["readings"][0]["read_at"] = json!(jitter_at);
+            jitter["meter"]["readings"][0]["resets_at"] =
+                json!(old_reset + chrono::Duration::seconds(60));
+            jitter["meter"]["readings"][0]["window_minutes"] = json!(10080);
+            ok(&mut store, "request.record", jitter);
+            let mut allowed = record("allowed", None);
+            allowed["time"] = json!(at - chrono::Duration::milliseconds(500));
+            ok(&mut store, "request.record", allowed);
+        }
+
+        let new_reset = if scheduled {
+            old_reset
+        } else {
+            old_reset + chrono::Duration::seconds(121)
+        };
+        let mut fresh = record("fresh", Some(100.0));
+        fresh["time"] = json!(at);
+        fresh["meter"]["readings"][0]["read_at"] = json!(at);
+        fresh["meter"]["readings"][0]["resets_at"] = json!(new_reset);
+        fresh["meter"]["readings"][0]["window_minutes"] = json!(10080);
+        if scheduled {
+            fresh["meter"]["admission"] = json!({"time":at,"readings":[{
+                "name":"weekly","unit":"percent","used":100.0,"limit":100.0,
+                "window_minutes":10080,"read_at":at,"resets_at":old_reset
+            }]});
+        }
+        ok(&mut store, "request.record", fresh);
+        assert_eq!(budget(&mut store)["over_limit_allowed"], false);
+        let mut after = record("after", None);
+        after["time"] = json!(at + chrono::Duration::milliseconds(1));
+        ok(&mut store, "request.record", after);
+        let result = report(&mut store, warden.path());
+        assert_eq!(
+            result["quota"]["violations"],
+            json!([{
+                "budget_id":"account/weekly","request_id":"after",
+                "problem":"request sent while exhausted without an answered allow_over_limit decision"
+            }]),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn pre_upgrade_reset_without_repeated_warning_reconciles() {
+    let (dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    let at = chrono::Utc::now();
+    let old = json!({"name":"weekly","unit":"percent","used":91.0,"limit":100.0,
+        "read_at":at - chrono::Duration::minutes(2),"resets_at":at - chrono::Duration::minutes(1)});
+    let fresh = json!({"name":"weekly","unit":"percent","used":100.0,"limit":100.0,
+        "read_at":at,"resets_at":at + chrono::Duration::days(7)});
+    let history = [
+        (
+            "budget.reading",
+            json!({"account":"account","state":"warning","reading":old}),
+        ),
+        ("budget.warning", json!({"budget_id":"account/weekly"})),
+        (
+            "budget.reading",
+            json!({"account":"account","state":"exhausted","reading":fresh}),
+        ),
+        ("budget.exhausted", json!({"budget_id":"account/weekly"})),
+        (
+            "decision.answered",
+            json!({"budget_id":"account/weekly","option_id":"allow_over_limit",
+            "state":"answered","raised_by":"budget.exhausted"}),
+        ),
+    ];
+    let conn = rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap();
+    for (index, (kind, payload)) in history.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO events(id,time,subject_kind,subject_id,kind,payload) VALUES (?1,?2,'budget','account/weekly',?3,?4)",
+            rusqlite::params![format!("legacy-{index}"), at.to_rfc3339(), kind, payload.to_string()],
+        ).unwrap();
+    }
+    let result = report(&mut store, warden.path());
+    assert_eq!(result["quota"]["violations"], json!([]), "{result}");
+    assert_eq!(result["passed"], true, "{result}");
+}
+
+#[test]
+fn repair_warning_after_exhausted_reading_preserves_admission_and_answer_order() {
+    let (dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    create(&mut store, "job");
+    ok(&mut store, "request.record", record("full", Some(100.0)));
+    let decision = budget(&mut store)["open_decision_ids"][1]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sql = "INSERT INTO events(id,time,subject_kind,subject_id,kind,payload) VALUES ('rw',?1,'budget','account/weekly','budget.warning','{}')";
+    rusqlite::Connection::open(dir.path().join("core.sqlite"))
+        .unwrap()
+        .execute(sql, [time()])
+        .unwrap();
+    ok(&mut store, "request.record", record("before", None));
+    answer(&mut store, &decision, "allow_over_limit");
+    ok(&mut store, "request.record", record("after", None));
+    let result = report(&mut store, warden.path());
+    assert_eq!(
+        result["quota"]["violations"].as_array().unwrap().len(),
+        1,
+        "{result}"
+    );
+    assert_eq!(result["quota"]["violations"][0]["request_id"], "before");
+}
+
+#[test]
+fn expired_allowance_requires_admission_reset_evidence_before_response_reading() {
+    let (_dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    create(&mut store, "job");
+    let at = chrono::Utc::now();
+    let old_at = at - chrono::Duration::minutes(2);
+    let reset = at - chrono::Duration::minutes(1);
+    let mut old = record("old", Some(100.0));
+    old["time"] = json!(old_at);
+    old["meter"]["readings"][0]["read_at"] = json!(old_at);
+    old["meter"]["readings"][0]["resets_at"] = json!(reset);
+    old["meter"]["readings"][0]["window_minutes"] = json!(10080);
+    ok(&mut store, "request.record", old);
+    let id = budget(&mut store)["open_decision_ids"][1]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    answer(&mut store, &id, "allow_over_limit");
+
+    let mut recovered = record("recovered", None);
+    recovered["time"] = json!(at);
+    recovered["meter"]["admission"] = json!({"time":at,"readings":[{
+        "name":"weekly","unit":"percent","used":100.0,"limit":100.0,
+        "window_minutes":10080,"read_at":at,"resets_at":reset
+    }]});
+    ok(&mut store, "request.record", recovered);
+    let mut unauthorized = record("unauthorized", None);
+    unauthorized["time"] = json!(at + chrono::Duration::milliseconds(1));
+    ok(&mut store, "request.record", unauthorized);
+    assert_eq!(
+        report(&mut store, warden.path())["quota"]["violations"],
+        json!([{
+            "budget_id":"account/weekly","request_id":"unauthorized",
+            "problem":"request sent while exhausted without an answered allow_over_limit decision"
+        }])
+    );
+}
 #[test]
 fn stored_reset_admits_request_before_its_response_reading() {
     for revised in [false, true] {

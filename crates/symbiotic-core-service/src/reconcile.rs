@@ -59,6 +59,7 @@ struct Quota {
     reading: Value,
     warned: bool,
     allowed: bool,
+    resets_at: Option<DateTime<Utc>>,
 }
 pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
     fields(args, &["day", "warden_state"])?;
@@ -123,7 +124,7 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
         "SELECT seq, time, subject_id, kind, payload, NULL FROM events
          WHERE kind IN ('budget.reading', 'budget.warning', 'budget.exhausted', 'decision.answered')
          UNION ALL
-         SELECT events.seq, events.time, events.subject_id, events.kind,
+         SELECT events.seq, requests.time, events.subject_id, events.kind,
                 COALESCE(json_extract(requests.meter, '$.admission'), 'null'), requests.account
          FROM requests CROSS JOIN events
            ON events.subject_kind = 'request' AND events.subject_id = requests.request_id
@@ -134,7 +135,8 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
     let mut events = statement.query(params![start, end])?;
     while let Some(event) = events.next()? {
         let time: String = event.get(1)?;
-        let event_day = date(&time, "event.time")?.date_naive();
+        let event_at = date(&time, "event.time")?;
+        let event_day = event_at.date_naive();
         let id: String = event.get(2)?;
         let kind: String = event.get(3)?;
         let payload: Value = serde_json::from_str(&event.get::<_, String>(4)?)?;
@@ -143,9 +145,16 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
         match kind.as_str() {
             "budget.reading" => {
                 let q = quotas.entry(id.clone()).or_default();
+                if budgets::window_reset(&q.reading, &p["reading"])? {
+                    q.allowed = false;
+                }
                 q.account = string(p, "account")?.into();
                 q.state = string(p, "state")?.into();
                 q.reading = p["reading"].clone();
+                q.resets_at = q.reading["resets_at"]
+                    .as_str()
+                    .map(|reset| date(reset, "resets_at"))
+                    .transpose()?;
                 if q.state == "open" {
                     q.allowed = false;
                     q.warned = false;
@@ -154,14 +163,12 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
             "budget.warning" => {
                 let q = quotas.entry(id.clone()).or_default();
                 q.warned = true;
-                q.state = "warning".into();
             }
             "budget.exhausted" => {
                 let q = quotas.entry(id.clone()).or_default();
                 if event_day == day && !q.warned {
                     violations.push(json!({"budget_id":id,"problem":"budget exhausted without a preceding warning since its last return to open"}));
                 }
-                q.state = "exhausted".into();
             }
             "decision.answered"
                 if p["option_id"] == "allow_over_limit"
@@ -183,7 +190,13 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
                     .map(|time| date(time, "meter.admission.time"))
                     .transpose()?;
                 for (budget, q) in &quotas {
-                    if q.account == account && q.state == "exhausted" && !q.allowed {
+                    if q.account == account && q.state == "exhausted" {
+                        let allowance_expired = q.allowed
+                            && q.resets_at
+                                .is_some_and(|reset| reset <= admitted_at.unwrap_or(event_at));
+                        if q.allowed && !allowance_expired {
+                            continue;
+                        }
                         let recovered = admitted_at.is_some_and(|time| {
                             p["readings"].as_array().is_some_and(|readings| {
                                 readings.iter().any(|reading| {

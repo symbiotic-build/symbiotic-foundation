@@ -1,6 +1,303 @@
 mod common;
 use common::*;
 use serde_json::json;
+
+fn exhausted_reading(
+    id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    reset: chrono::DateTime<chrono::Utc>,
+) -> serde_json::Value {
+    let mut request = record(id, Some(100.0));
+    request["time"] = json!(at);
+    request["meter"]["readings"][0]["read_at"] = json!(at);
+    request["meter"]["readings"][0]["resets_at"] = json!(reset);
+    request["meter"]["readings"][0]["window_minutes"] = json!(10080);
+    request
+}
+
+#[test]
+fn exhausted_new_window_clears_allowance_and_reopens_decisions() {
+    for scheduled in [true, false] {
+        let (dir, mut store) = store();
+        let at = chrono::Utc::now();
+        let old_at = at - chrono::Duration::minutes(2);
+        let old_reset = if scheduled {
+            at - chrono::Duration::minutes(1)
+        } else {
+            at + chrono::Duration::hours(1)
+        };
+        ok(
+            &mut store,
+            "request.record",
+            exhausted_reading("old", old_at, old_reset),
+        );
+        let old_decisions = budget(&mut store)["open_decision_ids"].clone();
+        answer(
+            &mut store,
+            old_decisions[1].as_str().unwrap(),
+            "allow_over_limit",
+        );
+
+        if !scheduled {
+            ok(
+                &mut store,
+                "request.record",
+                exhausted_reading(
+                    "jitter",
+                    at - chrono::Duration::seconds(1),
+                    old_reset + chrono::Duration::seconds(60),
+                ),
+            );
+            let unchanged = budget(&mut store);
+            assert_eq!(unchanged["over_limit_allowed"], true);
+            assert_eq!(unchanged["open_decision_ids"], json!([old_decisions[0]]));
+        }
+
+        let new_reset = if scheduled {
+            old_reset
+        } else {
+            old_reset + chrono::Duration::seconds(121)
+        };
+        ok(
+            &mut store,
+            "request.record",
+            exhausted_reading("new", at, new_reset),
+        );
+        let fresh = budget(&mut store);
+        assert_eq!(fresh["state"], "exhausted");
+        assert_eq!(fresh["over_limit_allowed"], false);
+        assert_eq!(fresh["open_decision_ids"].as_array().unwrap().len(), 2);
+        assert_ne!(fresh["open_decision_ids"][0], old_decisions[0]);
+        assert_ne!(fresh["open_decision_ids"][1], old_decisions[1]);
+        let kinds = events(&mut store)
+            .into_iter()
+            .map(|e| e["kind"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &kinds[kinds.len() - 6..],
+            [
+                "budget.reading",
+                "decision.withdrawn",
+                "budget.warning",
+                "decision.opened",
+                "budget.exhausted",
+                "decision.opened",
+            ]
+        );
+        drop(store);
+        let mut reopened = symbiotic_core_service::Store::open(dir.path()).unwrap();
+        assert_eq!(budget(&mut reopened)["over_limit_allowed"], false);
+        assert_eq!(
+            budget(&mut reopened)["open_decision_ids"],
+            fresh["open_decision_ids"]
+        );
+    }
+}
+
+fn exhausted_decision(store: &mut symbiotic_core_service::Store) -> String {
+    budget(store)["open_decision_ids"][1]
+        .as_str()
+        .unwrap()
+        .into()
+}
+fn db_open(dir: &tempfile::TempDir) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap()
+}
+fn sql_text(dir: &tempfile::TempDir, sql: &str, id: &str) -> String {
+    db_open(dir).query_row(sql, [id], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn opening_repairs_only_allowances_from_prior_windows() {
+    let (dir, mut store) = store();
+    let (at, min, day) = (
+        chrono::Utc::now(),
+        chrono::Duration::minutes(1),
+        chrono::Duration::days(7),
+    );
+    ok(
+        &mut store,
+        "request.record",
+        exhausted_reading("old", at - min * 2, at - min),
+    );
+    let old = exhausted_decision(&mut store);
+    answer(&mut store, &old, "allow_over_limit");
+    ok(
+        &mut store,
+        "request.record",
+        exhausted_reading("reset", at, at + day),
+    );
+    let mut current = exhausted_reading("current", at, at + day);
+    current["account"] = json!("current");
+    ok(&mut store, "request.record", current);
+    let current_decision = ok(&mut store, "budget.get", json!({"account":"current"}))["budgets"][0]
+        ["open_decision_ids"][1]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    answer(&mut store, &current_decision, "allow_over_limit");
+    let event_count = events(&mut store).len();
+    drop(store);
+    db_open(&dir)
+        .execute(
+            "UPDATE budgets SET over_limit_allowed=1 WHERE id='account/weekly'",
+            [],
+        )
+        .unwrap();
+    let mut reopened = symbiotic_core_service::Store::open(dir.path()).unwrap();
+    assert_eq!(budget(&mut reopened)["over_limit_allowed"], false);
+    assert_eq!(
+        ok(&mut reopened, "budget.get", json!({"account":"current"}))["budgets"][0]["over_limit_allowed"],
+        true
+    );
+    assert_eq!(events(&mut reopened).len(), event_count);
+}
+
+#[test]
+fn opening_repairs_missing_thresholds_and_rejects_old_answers() {
+    let (at, min) = (chrono::Utc::now(), chrono::Duration::minutes(1));
+    for case in ["missing", "late", "warning"] {
+        let (dir, mut store) = store();
+        ok(
+            &mut store,
+            "request.record",
+            exhausted_reading("old", at - min * 2, at - min),
+        );
+        let old = exhausted_decision(&mut store);
+        if case == "missing" {
+            answer(&mut store, &old, "allow_over_limit");
+        }
+        let mut next = exhausted_reading("new", at, at - min);
+        if case == "warning" {
+            next["meter"]["readings"][0]["used"] = json!(95.0);
+        }
+        ok(&mut store, "request.record", next);
+        if case != "missing" {
+            db_open(&dir).execute("UPDATE decisions SET state='open', envelope=json_set(envelope,'$.state','open') WHERE id=?1", [&old]).unwrap();
+            answer(&mut store, &old, "allow_over_limit");
+            if case == "warning" {
+                ok(
+                    &mut store,
+                    "request.record",
+                    exhausted_reading("full", at + chrono::Duration::seconds(1), at - min),
+                );
+            }
+        }
+        let conn = db_open(&dir);
+        if case == "missing" {
+            conn.execute_batch("DROP TRIGGER events_no_delete;
+                DELETE FROM events WHERE seq > (SELECT seq FROM events WHERE kind='decision.answered' ORDER BY seq LIMIT 1)
+                  AND kind IN ('budget.warning','budget.exhausted','decision.opened','decision.withdrawn');
+                DELETE FROM decisions WHERE state='open';").unwrap();
+        }
+        conn.execute(
+            "UPDATE budgets SET over_limit_allowed=1 WHERE id='account/weekly'",
+            [],
+        )
+        .unwrap();
+        let mut reopened = symbiotic_core_service::Store::open(dir.path()).unwrap();
+        let repaired = budget(&mut reopened);
+        assert_eq!(repaired["over_limit_allowed"], false, "{case}");
+        if case == "missing" {
+            assert_eq!(repaired["open_decision_ids"].as_array().unwrap().len(), 2);
+            let fresh = repaired["open_decision_ids"][1].as_str().unwrap();
+            assert_ne!(fresh, old);
+            answer(&mut reopened, fresh, "allow_over_limit");
+            assert_eq!(budget(&mut reopened)["over_limit_allowed"], true);
+            assert_eq!(
+                budget(&mut symbiotic_core_service::Store::open(dir.path()).unwrap())["over_limit_allowed"],
+                true
+            );
+        }
+    }
+}
+fn seed_prior_window(
+    dir: &tempfile::TempDir,
+    s: &mut symbiotic_core_service::Store,
+    warn_only: bool,
+) -> String {
+    let at = chrono::Utc::now();
+    ok(
+        s,
+        "request.record",
+        exhausted_reading(
+            "old",
+            at - chrono::Duration::minutes(2),
+            at - chrono::Duration::minutes(1),
+        ),
+    );
+    let old = exhausted_decision(s);
+    let mut r = exhausted_reading("new", at, at + chrono::Duration::days(7));
+    if warn_only {
+        answer(s, &old, "allow_over_limit");
+        r["meter"]["readings"][0]["used"] = json!(95.0);
+    }
+    ok(s, "request.record", r);
+    let db = db_open(dir);
+    db.execute("UPDATE decisions SET state='open',envelope=json_set(envelope,'$.state','open') WHERE id=?1", [&old]).unwrap();
+    if warn_only {
+        db.execute(
+            "UPDATE budgets SET over_limit_allowed=1 WHERE id='account/weekly'",
+            [],
+        )
+        .unwrap();
+    } else {
+        db.execute(
+            "DELETE FROM decisions WHERE id!=?1 AND raised_by='budget.exhausted'",
+            [&old],
+        )
+        .unwrap();
+    }
+    old
+}
+
+#[test]
+fn opening_reuses_retained_exhaustion_event_for_missing_current_decision() {
+    let (dir, mut s) = store();
+    let old = seed_prior_window(&dir, &mut s, false);
+    answer(&mut s, &old, "allow_over_limit");
+    let exh = events(&mut s)
+        .into_iter()
+        .rev()
+        .find(|e| e["kind"] == "budget.exhausted")
+        .unwrap();
+    drop(s);
+    let q_exh = "SELECT CAST(count(*) AS TEXT) FROM events WHERE kind=?1";
+    let count = sql_text(&dir, q_exh, "budget.exhausted");
+    let mut reopened = symbiotic_core_service::Store::open(dir.path()).unwrap();
+    assert_eq!(budget(&mut reopened)["over_limit_allowed"], false);
+    let fresh = exhausted_decision(&mut reopened);
+    assert_ne!(fresh, old);
+    let q_src = "SELECT json_extract(envelope,'$.sourceEvents[0]') FROM decisions WHERE id=?1";
+    assert_eq!(sql_text(&dir, q_src, &fresh), exh["id"]);
+    assert_eq!(sql_text(&dir, q_exh, "budget.exhausted"), count);
+    answer(&mut reopened, &fresh, "allow_over_limit");
+    assert_eq!(budget(&mut reopened)["over_limit_allowed"], true);
+    let mut again = symbiotic_core_service::Store::open(dir.path()).unwrap();
+    assert_eq!(budget(&mut again)["over_limit_allowed"], true);
+}
+
+#[test]
+fn opening_withdraws_prior_window_exhaustion_at_warning() {
+    let (dir, mut s) = store();
+    let old = seed_prior_window(&dir, &mut s, true);
+    drop(s);
+    let mut reopened = symbiotic_core_service::Store::open(dir.path()).unwrap();
+    assert_eq!(budget(&mut reopened)["over_limit_allowed"], false);
+    assert_eq!(
+        sql_text(&dir, "SELECT state FROM decisions WHERE id=?1", &old),
+        "withdrawn"
+    );
+    let at = chrono::Utc::now();
+    let next = exhausted_reading(
+        "next",
+        at + chrono::Duration::seconds(1),
+        at + chrono::Duration::days(7),
+    );
+    ok(&mut reopened, "request.record", next);
+    assert_ne!(exhausted_decision(&mut reopened), old);
+}
+
 #[test]
 fn thresholds_open_one_decision_each_and_reset_withdraws_open_decisions() {
     let (_dir, mut store) = store();
