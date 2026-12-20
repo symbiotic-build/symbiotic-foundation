@@ -325,6 +325,33 @@ fn pre_upgrade_reset_without_repeated_warning_reconciles() {
 }
 
 #[test]
+fn repair_warning_after_exhausted_reading_preserves_admission_and_answer_order() {
+    let (dir, mut store) = store();
+    let warden = tempfile::tempdir().unwrap();
+    create(&mut store, "job");
+    ok(&mut store, "request.record", record("full", Some(100.0)));
+    let decision = budget(&mut store)["open_decision_ids"][1]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sql = "INSERT INTO events(id,time,subject_kind,subject_id,kind,payload) VALUES ('rw',?1,'budget','account/weekly','budget.warning','{}')";
+    rusqlite::Connection::open(dir.path().join("core.sqlite"))
+        .unwrap()
+        .execute(sql, [time()])
+        .unwrap();
+    ok(&mut store, "request.record", record("before", None));
+    answer(&mut store, &decision, "allow_over_limit");
+    ok(&mut store, "request.record", record("after", None));
+    let result = report(&mut store, warden.path());
+    assert_eq!(
+        result["quota"]["violations"].as_array().unwrap().len(),
+        1,
+        "{result}"
+    );
+    assert_eq!(result["quota"]["violations"][0]["request_id"], "before");
+}
+
+#[test]
 fn expired_allowance_requires_admission_reset_evidence_before_response_reading() {
     let (_dir, mut store) = store();
     let warden = tempfile::tempdir().unwrap();

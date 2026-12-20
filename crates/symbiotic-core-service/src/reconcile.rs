@@ -163,14 +163,12 @@ pub(crate) fn run(conn: &Connection, args: &Value) -> Result<Value> {
             "budget.warning" => {
                 let q = quotas.entry(id.clone()).or_default();
                 q.warned = true;
-                q.state = "warning".into();
             }
             "budget.exhausted" => {
                 let q = quotas.entry(id.clone()).or_default();
                 if event_day == day && !q.warned {
                     violations.push(json!({"budget_id":id,"problem":"budget exhausted without a preceding warning since its last return to open"}));
                 }
-                q.state = "exhausted".into();
             }
             "decision.answered"
                 if p["option_id"] == "allow_over_limit"
