@@ -3061,6 +3061,42 @@ async fn request_records(harness: &Harness) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn owner_socket_retry_receipt_cannot_be_reused_as_a_caller_id() {
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, |_| {}).await;
+
+    let caller = harness
+        .connect("/v1/responses", b"{}", "x-symbiotic-request-id: ticket\r\n")
+        .await;
+    let first = provider.next().await;
+    first.reply.send(Reply::rate(0)).ok().unwrap();
+    let retry = provider.next().await;
+    retry.reply.send(Reply::json()).ok().unwrap();
+    assert_eq!(decoded(&read(caller).await).0, 200);
+
+    let records = request_records(&harness).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["request_id"], "ticket");
+    assert_eq!(records[1]["request_id"], "ticket.2");
+
+    let caller = harness
+        .connect(
+            "/v1/responses",
+            b"{}",
+            "x-symbiotic-request-id: ticket.2\r\n",
+        )
+        .await;
+    let (status, _, body) = decoded(&read(caller).await);
+    assert_eq!(status, 400);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"error":{"code":"request_id_invalid"}})
+    );
+    assert!(provider.incoming.try_recv().is_err());
+    assert_eq!(request_records(&harness).await.len(), 2);
+}
+
+#[tokio::test]
 async fn chat_completions_static_key_stream_and_json_preserve_wire_and_record_reported_usage() {
     for stream in [false, true] {
         for usage in [false, true] {

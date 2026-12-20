@@ -37,7 +37,7 @@ impl FakeCore {
                                 if stream.read_line(&mut line).await.unwrap() == 0 { break; }
                                 let call: Value = serde_json::from_str(&line).unwrap();
                                 let record = call["call"] == "request.record";
-                                let reply = if record && conflict { json!({"error":{"reason":"request_id_conflict","message":"synthetic conflict"}}) }
+                                let reply = if record && conflict && call["args"]["request_id"] == "job-1" { json!({"error":{"reason":"request_id_conflict","message":"synthetic conflict"}}) }
                                 else { json!({"ok":{"duplicate":false,"seq":1,"budgets":budgets.lock().unwrap().clone()}}) };
                                 if !record { assert_eq!(call["call"], "budget.get"); gets.fetch_add(1, Ordering::SeqCst); }
                                 if stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.is_err() { break; }
@@ -397,7 +397,7 @@ async fn request_records_passed_weekly_reset_opens_the_gate_without_core() {
 }
 
 #[tokio::test]
-async fn request_records_conflict_is_deleted_without_blocking_the_next_row() {
+async fn request_records_conflict_is_retained_without_blocking_the_next_row() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = FakeCore::start(&dir.path().join("core.sock"), true).await;
     let mut provider = Fixture::start().await;
@@ -405,25 +405,83 @@ async fn request_records_conflict_is_deleted_without_blocking_the_next_row() {
         c.core_socket_path = Some(dir.path().join("core.sock"))
     })
     .await;
-    for id in ["job-1", "job-2"] {
+    let state_dir = &harness.process.config().state_dir;
+    let mut rejected = Vec::new();
+    for (id, request_model, response_model, input_tokens) in [
+        ("job-1", "first-request", "first-response", 1),
+        ("job-2", "accepted-request", "accepted-response", 2),
+        ("job-1", "second-request", "second-response", 3),
+        ("job-3", "later-request", "later-response", 4),
+    ] {
+        let request = json!({"model": request_model}).to_string();
         let caller = harness
             .connect(
                 "/v1/responses",
-                b"{}",
+                request.as_bytes(),
                 &format!("x-symbiotic-request-id: {id}\r\n"),
             )
             .await;
-        provider
-            .next()
-            .await
+        let upstream = provider.next().await;
+        assert_eq!(upstream.body.as_slice(), request.as_bytes());
+        upstream
             .reply
-            .send(Reply::json())
+            .send(Reply {
+                body: json!({"model": response_model, "usage": {"input_tokens": input_tokens}})
+                    .to_string()
+                    .into_bytes(),
+                ..Reply::json()
+            })
             .ok()
             .unwrap();
         assert_eq!(decoded(&read(caller).await).0, 200);
-        assert_eq!(core.next().await["request_id"], id);
+        let received = core.next().await;
+        assert_eq!(received["request_id"], id);
+        assert_eq!(received["model"], response_model);
+        assert_eq!(
+            received["usage"]["normalized"]["input_tokens"],
+            input_tokens
+        );
+        if id == "job-1" {
+            rejected.push(received);
+        }
+        empty_outbox(&harness.process).await;
+        let conn = rusqlite::Connection::open(state_dir.join("outbox.sqlite")).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE delivery_status='conflicted'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, rejected.len() as i64);
     }
-    empty_outbox(&harness.process).await;
+    let conn = rusqlite::Connection::open(state_dir.join("outbox.sqlite")).unwrap();
+    let mut rows = conn
+        .prepare("SELECT seq, request_id, record, delivery_status FROM outbox ORDER BY seq")
+        .unwrap();
+    let retained = rows
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .unwrap();
+    let retained = retained.collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    drop(rows);
+    assert_eq!(retained.len(), 2);
+    assert_ne!(rejected[0], rejected[1]);
+    assert!(retained[0].0 < retained[1].0);
+    for ((_, request_id, body, status), received) in retained.iter().zip(&rejected) {
+        assert_eq!(request_id, "job-1");
+        assert_eq!(status, "conflicted");
+        assert_eq!(&serde_json::from_str::<Value>(body).unwrap(), received);
+    }
+    drop(conn);
+    let reopened = crate::outbox::Outbox::open(state_dir).unwrap();
+    assert!(reopened.first().await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -518,7 +576,7 @@ async fn request_records_core_outage_survives_restart_and_drains_in_order() {
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        1
+        3
     );
     assert_eq!(
         conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))

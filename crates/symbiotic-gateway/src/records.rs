@@ -696,11 +696,13 @@ impl Records {
                         );
                     }
                 } else if reply["error"]["reason"] == "request_id_conflict" {
+                    self.outbox.mark_conflicted(seq).await?;
                     tracing::error!(
                         code = "request_id_conflict",
                         request_id = record["request_id"].as_str().unwrap_or(""),
-                        "core rejected conflicting record"
+                        "core rejected conflicting record; receipt retained in outbox"
                     );
+                    return Ok(());
                 } else {
                     return Err(GatewayError::StateUnavailable);
                 }
@@ -827,7 +829,7 @@ mod tests {
             connection
                 .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            1
+            3
         );
         assert_eq!(
             connection
@@ -835,5 +837,120 @@ mod tests {
                 .unwrap(),
             "wal"
         );
+    }
+
+    #[tokio::test]
+    async fn request_records_state_outbox_migrates_pending_receipts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("outbox.sqlite");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE outbox (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, record TEXT NOT NULL);
+                 CREATE TABLE gate (account TEXT PRIMARY KEY, observations TEXT NOT NULL);
+                 INSERT INTO outbox(request_id, record) VALUES ('job-1', '{\"request_id\":\"job-1\"}');
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+        drop(connection);
+        std::fs::set_permissions(
+            &path,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
+
+        let outbox = Outbox::open(directory.path()).unwrap();
+        assert_eq!(
+            outbox.first().await.unwrap().unwrap().1,
+            r#"{"request_id":"job-1"}"#
+        );
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let status: String = connection
+            .query_row("SELECT delivery_status FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn request_records_state_outbox_migrates_conflicts_and_allows_repeated_request_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("outbox.sqlite");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE outbox (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, record TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending', 'conflicted')));
+                 CREATE INDEX outbox_pending ON outbox(delivery_status, seq);
+                 CREATE TABLE gate (account TEXT PRIMARY KEY, observations TEXT NOT NULL);
+                 INSERT INTO outbox(seq, request_id, record, delivery_status) VALUES (7, 'job-1', '{\"request_id\":\"job-1\",\"receipt\":\"first\"}', 'conflicted');
+                 INSERT INTO outbox(seq, request_id, record, delivery_status) VALUES (11, 'job-2', '{\"request_id\":\"job-2\",\"receipt\":\"second\"}', 'pending');
+                 PRAGMA user_version=2;",
+            )
+            .unwrap();
+        drop(connection);
+        std::fs::set_permissions(
+            &path,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
+
+        let outbox = Outbox::open(directory.path()).unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            3
+        );
+        let repeated = r#"{"request_id":"job-1","receipt":"third"}"#;
+        outbox
+            .insert_durable("job-1".into(), repeated.into())
+            .await
+            .unwrap();
+        let rows: Vec<_> = connection
+            .prepare("SELECT seq, request_id, record, delivery_status FROM outbox ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    7,
+                    "job-1".into(),
+                    r#"{"request_id":"job-1","receipt":"first"}"#.into(),
+                    "conflicted".into()
+                ),
+                (
+                    11,
+                    "job-2".into(),
+                    r#"{"request_id":"job-2","receipt":"second"}"#.into(),
+                    "pending".into()
+                ),
+                (12, "job-1".into(), repeated.into(), "pending".into()),
+            ]
+        );
+        assert_eq!(
+            outbox.first().await.unwrap(),
+            Some((11, r#"{"request_id":"job-2","receipt":"second"}"#.into()))
+        );
+        outbox.delete(11).await.unwrap();
+        assert_eq!(outbox.first().await.unwrap(), Some((12, repeated.into())));
+        outbox.delete(12).await.unwrap();
+        assert_eq!(outbox.first().await.unwrap(), None);
     }
 }

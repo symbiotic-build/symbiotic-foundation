@@ -958,6 +958,14 @@ async fn connection(process: &Gateway, mut socket: UnixStream, forwarded: bool) 
     .instrument(span)
     .await
 }
+fn overlaps_retry_receipt(id: &str) -> bool {
+    id.rsplit_once('.').is_some_and(|(base, suffix)| {
+        !base.is_empty()
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            && !suffix.starts_with('0')
+            && suffix.parse::<u32>().is_ok_and(|attempt| attempt >= 2)
+    })
+}
 async fn connection_request(
     process: &Gateway,
     mut socket: UnixStream,
@@ -1009,16 +1017,24 @@ async fn connection_request(
     let id = request_id
         .filter(|_| !invalid_id)
         .and_then(|value| std::str::from_utf8(value).ok());
-    if let Some(id) = id {
-        wait.span.record("request_id", id);
-        wait.request_id = id.to_owned();
-    }
     let Some(route) = route else {
+        if let Some(id) = id {
+            wait.span.record("request_id", id);
+            wait.request_id = id.to_owned();
+        }
         return refuse(process, socket, 404, "route_not_found", wait).await;
     };
     wait.route = Some(route.config.name.clone());
     wait.account = route.config.record_account();
     wait.record_route = route.config.name.clone();
+    // A caller's first-attempt key must not name another request's retry receipt.
+    if id.is_some_and(overlaps_retry_receipt) {
+        return refuse(process, socket, 400, "request_id_invalid", wait).await;
+    }
+    if let Some(id) = id {
+        wait.span.record("request_id", id);
+        wait.request_id = id.to_owned();
+    }
     wait.records = Some(pass.records.clone());
     if request.length > route.config.max_request_bytes {
         return refuse(process, socket, 413, "request_too_large", wait).await;

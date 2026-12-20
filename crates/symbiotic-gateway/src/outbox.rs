@@ -21,6 +21,7 @@ enum Command {
     LoadGates(mpsc::Sender<Result<Vec<(String, String)>>>),
     First(oneshot::Sender<Result<Row>>),
     Delete(i64, oneshot::Sender<Result<()>>),
+    MarkConflicted(i64, oneshot::Sender<Result<()>>),
     Flush(oneshot::Sender<()>),
     Stop,
 }
@@ -49,11 +50,23 @@ impl Outbox {
         match version {
             0 => {
                 let tx = conn.transaction().map_err(storage)?;
-                tx.execute_batch("CREATE TABLE outbox (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, record TEXT NOT NULL); CREATE TABLE gate (account TEXT PRIMARY KEY, observations TEXT NOT NULL);").map_err(storage)?;
-                tx.pragma_update(None, "user_version", 1).map_err(storage)?;
+                tx.execute_batch("CREATE TABLE outbox (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL, record TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending', 'conflicted'))); CREATE INDEX outbox_pending ON outbox(delivery_status, seq); CREATE TABLE gate (account TEXT PRIMARY KEY, observations TEXT NOT NULL);").map_err(storage)?;
+                tx.pragma_update(None, "user_version", 3).map_err(storage)?;
                 tx.commit().map_err(storage)?;
             }
-            1 => {}
+            1 | 2 => {
+                let tx = conn.transaction().map_err(storage)?;
+                tx.execute_batch("CREATE TABLE outbox_v3 (seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL, record TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending', 'conflicted')));").map_err(storage)?;
+                if version == 1 {
+                    tx.execute_batch("INSERT INTO outbox_v3(seq, request_id, record, delivery_status) SELECT seq, request_id, record, 'pending' FROM outbox;").map_err(storage)?;
+                } else {
+                    tx.execute_batch("INSERT INTO outbox_v3(seq, request_id, record, delivery_status) SELECT seq, request_id, record, delivery_status FROM outbox;").map_err(storage)?;
+                }
+                tx.execute_batch("DROP TABLE outbox; ALTER TABLE outbox_v3 RENAME TO outbox; CREATE INDEX outbox_pending ON outbox(delivery_status, seq);").map_err(storage)?;
+                tx.pragma_update(None, "user_version", 3).map_err(storage)?;
+                tx.commit().map_err(storage)?;
+            }
+            3 => {}
             _ => return Err(GatewayError::StateUnavailable),
         }
         let changed = Arc::new(Notify::new());
@@ -92,7 +105,7 @@ impl Outbox {
                         Command::First(reply) => {
                             let result = conn
                                 .query_row(
-                                    "SELECT seq, record FROM outbox ORDER BY seq LIMIT 1",
+                                    "SELECT seq, record FROM outbox WHERE delivery_status='pending' ORDER BY seq LIMIT 1",
                                     [],
                                     |r| Ok((r.get(0)?, r.get(1)?)),
                                 )
@@ -105,6 +118,16 @@ impl Outbox {
                                 conn.execute("DELETE FROM outbox WHERE seq=?1", [seq])
                                     .map(|_| ())
                                     .map_err(storage),
+                            );
+                        }
+                        Command::MarkConflicted(seq, reply) => {
+                            let _ = reply.send(
+                                conn.execute(
+                                    "UPDATE outbox SET delivery_status='conflicted' WHERE seq=?1",
+                                    [seq],
+                                )
+                                .map(|_| ())
+                                .map_err(storage),
                             );
                         }
                         Command::Flush(reply) => {
@@ -188,6 +211,13 @@ impl Outbox {
         let (send, receive) = oneshot::channel();
         self.commands
             .send(Command::Delete(seq, send))
+            .map_err(storage)?;
+        receive.await.map_err(storage)?
+    }
+    pub async fn mark_conflicted(&self, seq: i64) -> Result<()> {
+        let (send, receive) = oneshot::channel();
+        self.commands
+            .send(Command::MarkConflicted(seq, send))
             .map_err(storage)?;
         receive.await.map_err(storage)?
     }

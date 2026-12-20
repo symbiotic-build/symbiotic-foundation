@@ -1060,7 +1060,7 @@ five seconds. This CONNECT decision bypasses route `error_classes`, named
 follow the ordinary retry policy; the three-send CONNECT limit does not cap all
 provider retries.
 
-The caller may send local `x-symbiotic-request-id` with 1–64 printable ASCII bytes.
+The caller may send local `x-symbiotic-request-id` with 1–64 printable ASCII bytes. On a matched owner-socket route, an otherwise valid caller ID of the form `<nonempty base>.<canonical attempt number>` (`.2` through `.<u32::MAX>`, without leading zeros) gets HTTP 400 `request_id_invalid` before provider dispatch or receipt creation. Its completion log uses a generated `local-<uuid>` ID. `.2` (empty base) and `ticket.02` (leading zero) keep their existing validation. An unmatched route returns 404 `route_not_found` before the suffix check and retains a valid caller ID in its completion log.
 Health lists identified waits with their reason and Unix-second start time.
 `x-symbiotic-queue-waited-ms` reports total waits before the first downstream byte.
 `max_queue_wait_seconds`, absent by default, bounds cooldown waiting only. Local
@@ -1303,7 +1303,7 @@ files, timestamps older than 30 s, stopping processes and unusable login states.
 There is no socket health endpoint.
 
 Every matched Responses, Chat Completions or GET request creates one request
-record. Passthrough adds no usage trailers. Typed-route admission, accounting
+record, except an owner-socket request refused with HTTP 400 `request_id_invalid` for the reserved retry suffix; that refusal writes no record or receipt. Passthrough adds no usage trailers. Typed-route admission, accounting
 and recovery retain their existing protocol.
 Provider fixtures use a test-only mapping to loopback HTTP; production routes
 always require HTTPS. Tests cover real Unix sockets and executable shutdown in
@@ -1337,6 +1337,7 @@ completion still counts a send already started and the wait in progress.
 Malformed heads, unknown routes and oversized bodies also emit one completion
 with zero attempts. Disconnects during body receipt emit `cancelled` without a status.
 For owner-socket requests, the request span uses the validated `x-symbiotic-request-id` header.
+On a matched route, an otherwise valid caller ID of the form `<nonempty base>.<canonical attempt number>` (`.2` through `.<u32::MAX>`, without leading zeros) gets HTTP 400 `request_id_invalid` before provider dispatch or receipt creation. That refusal's completion log uses `local-` plus a generated UUID v4. `.2` (empty base) and `ticket.02` (leading zero) keep their existing validation. An unmatched route returns 404 `route_not_found` before the suffix check and retains a valid caller ID in the completion log.
 Without a valid caller ID, owner-socket requests use `local-` plus a generated UUID v4.
 Forwarder requests derive `<run_id>-<32-hex>` from the `run <id>` line and ignore the workload's request ID header.
 When the gateway generates an ID, any persisted request record uses that ID, with retry suffixes for later attempts.
