@@ -596,9 +596,11 @@ No monetary reservation is supported or hard dollar ceiling promised; see
 `"off"`. The setting belongs to the credential owner, participates in the frozen
 route revision, and applies to every capability on that route. Omitting it also
 omits it from route serialization, preserving the existing default route revision.
-This implements the lead's 2026-10-05 “Egress answer persistence for consumer apps”
-decision: answers derived from messages must never be written to disk; permits,
-attempt state and spend receipts remain durable.
+This implements the lead's 2026-10-05 egress answer-persistence decision for an
+application whose routes opt into `answer_recovery: "off"`: on those routes,
+answers derived from messages are never written to disk while permits, attempt
+state and spend receipts remain durable; routes that omit the field keep
+`"retain"` as the default.
 
 With `off`, direct dispatch returns the paid answer in memory, including its live
 usage and static diagnostics. Its completion transaction stores no `DispatchResult`
