@@ -1,4 +1,5 @@
 use crate::*;
+use std::collections::HashSet;
 use symbiotic_core::decision::*;
 
 pub(crate) fn window_reset(old: &Value, new: &Value) -> Result<bool> {
@@ -25,38 +26,84 @@ pub(crate) fn repair_stale_allowances(conn: &mut Connection) -> Result<()> {
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let ids = rows(
+    let budgets = rows(
         &tx,
-        "SELECT id,state FROM budgets WHERE over_limit_allowed=1 ORDER BY id",
+        "SELECT id,account,state,spent,\"limit\" FROM budgets WHERE over_limit_allowed=1 ORDER BY id",
         [],
     )?;
-    for budget in ids {
+    for budget in budgets {
         let id = string(&budget, "id")?;
         let history = rows(
             &tx,
-            "SELECT seq,kind,payload FROM events WHERE kind='budget.reading' AND subject_id=?1
-             UNION ALL SELECT seq,kind,payload FROM events WHERE kind='decision.answered'
-             AND json_extract(payload,'$.budget_id')=?1 ORDER BY seq",
-            [id],
+            "SELECT seq,id,kind,payload FROM events
+             WHERE subject_kind='budget' AND subject_id=?1
+               AND kind IN ('budget.reading','budget.warning','budget.exhausted')
+             UNION ALL
+             SELECT e.seq,e.id,e.kind,e.payload FROM decisions d INDEXED BY decisions_budget_state
+             JOIN events e INDEXED BY events_subject ON e.subject_kind='decision' AND e.subject_id=d.id
+             WHERE d.budget_id=?1 AND d.state='answered' AND d.raised_by='budget.exhausted'
+               AND e.kind='decision.answered' ORDER BY 1",
+            [&id],
         )?;
         let mut reading = Value::Null;
+        let mut state = String::new();
+        let mut window_warned = false;
+        let mut window_exhausted = HashSet::new();
         let mut allowed = false;
         for event in history {
             let payload = &event["payload"];
             if event["kind"] == "budget.reading" {
                 if window_reset(&reading, &payload["reading"])? || payload["state"] == "open" {
                     allowed = false;
+                    window_warned = false;
+                    window_exhausted.clear();
                 }
                 reading = payload["reading"].clone();
-            } else if payload["option_id"] == "allow_over_limit"
+                state = payload["state"].as_str().unwrap_or_default().to_owned();
+            } else if event["kind"] == "budget.warning" {
+                window_warned = true;
+            } else if event["kind"] == "budget.exhausted" {
+                window_exhausted.insert(string(&event, "id")?.to_owned());
+            } else if state == "exhausted"
+                && payload["option_id"] == "allow_over_limit"
                 && payload["state"] == "answered"
                 && payload["raised_by"] == "budget.exhausted"
+                && payload["envelope"]["sourceEvents"]
+                    .as_array()
+                    .is_some_and(|sources| {
+                        sources
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|source| window_exhausted.contains(source))
+                    })
             {
                 allowed = true;
             }
         }
-        if !allowed || budget["state"] == "open" {
-            tx.execute("UPDATE budgets SET over_limit_allowed=0 WHERE id=?1", [id])?;
+        let budget_state = string(&budget, "state")?;
+        if !allowed || budget_state == "open" {
+            tx.execute("UPDATE budgets SET over_limit_allowed=0 WHERE id=?1", [&id])?;
+            if !allowed && budget_state != "open" {
+                let account = string(&budget, "account")?;
+                let spent = budget["spent"].as_f64().ok_or_else(|| invalid("spent"))?;
+                let limit = budget["limit"].as_f64().ok_or_else(|| invalid("limit"))?;
+                if !window_warned {
+                    withdraw_open_decisions(&tx, id, Some("budget.warning"))?;
+                    emit_threshold_decisions(&tx, id, account, "open", "warning", spent, limit)?;
+                }
+                if budget_state == "exhausted" && window_exhausted.is_empty() {
+                    withdraw_open_decisions(&tx, id, Some("budget.exhausted"))?;
+                    emit_threshold_decisions(
+                        &tx,
+                        id,
+                        account,
+                        "warning",
+                        "exhausted",
+                        spent,
+                        limit,
+                    )?;
+                }
+            }
         }
     }
     tx.commit()?;
@@ -139,48 +186,72 @@ pub(crate) fn apply(conn: &Connection, account: &str, reading: &Value, time: &st
     let payload = json!({"budget_id":id,"account":account,"reading":normalized,"spent":spent,"limit":limit,"state":state});
     append(conn, "budget", &id, "budget.reading", &payload)?;
     if old_state != "open" && (state == "open" || reset) {
-        for mut decision in rows(
-            conn,
-            "SELECT * FROM decisions WHERE budget_id=?1 AND state='open' ORDER BY rowid",
-            [&id],
-        )? {
-            let mut envelope: DecisionEnvelope =
-                serde_json::from_value(decision["envelope"].clone())?;
-            envelope.state = DecisionState::Withdrawn;
-            decision["state"] = json!("withdrawn");
-            decision["envelope"] = serde_json::to_value(&envelope)?;
-            conn.execute(
-                "UPDATE decisions SET state='withdrawn',envelope=?1 WHERE id=?2",
-                params![decision["envelope"].to_string(), envelope.id.0],
-            )?;
-            append(
-                conn,
-                "decision",
-                &envelope.id.0,
-                "decision.withdrawn",
-                &decision,
-            )?;
-        }
+        withdraw_open_decisions(conn, &id, None)?;
     }
+    emit_threshold_decisions(conn, &id, account, effective_old_state, state, spent, limit)
+}
+fn withdraw_open_decisions(
+    conn: &Connection,
+    budget_id: &str,
+    raised_by: Option<&str>,
+) -> Result<()> {
+    let query = if raised_by.is_some() {
+        "SELECT * FROM decisions WHERE budget_id=?1 AND state='open' AND raised_by=?2 ORDER BY rowid"
+    } else {
+        "SELECT * FROM decisions WHERE budget_id=?1 AND state='open' ORDER BY rowid"
+    };
+    let decisions = rows(
+        conn,
+        query,
+        rusqlite::params_from_iter(std::iter::once(budget_id).chain(raised_by)),
+    )?;
+    for mut decision in decisions {
+        let mut envelope: DecisionEnvelope = serde_json::from_value(decision["envelope"].clone())?;
+        envelope.state = DecisionState::Withdrawn;
+        decision["state"] = json!("withdrawn");
+        decision["envelope"] = serde_json::to_value(&envelope)?;
+        conn.execute(
+            "UPDATE decisions SET state='withdrawn',envelope=?1 WHERE id=?2",
+            params![decision["envelope"].to_string(), envelope.id.0],
+        )?;
+        append(
+            conn,
+            "decision",
+            &envelope.id.0,
+            "decision.withdrawn",
+            &decision,
+        )?;
+    }
+    Ok(())
+}
+fn emit_threshold_decisions(
+    conn: &Connection,
+    id: &str,
+    account: &str,
+    effective_old_state: &str,
+    state: &str,
+    spent: f64,
+    limit: f64,
+) -> Result<()> {
     if effective_old_state == "open" && state != "open" {
         let (_, event) = append(
             conn,
             "budget",
-            &id,
+            id,
             "budget.warning",
             &json!({"budget_id":id,"account":account,"state":"warning","spent":spent,"limit":limit}),
         )?;
-        open_decision(conn, &id, "warning", event)?;
+        open_decision(conn, id, "warning", event)?;
     }
     if effective_old_state != "exhausted" && state == "exhausted" {
         let (_, event) = append(
             conn,
             "budget",
-            &id,
+            id,
             "budget.exhausted",
             &json!({"budget_id":id,"account":account,"state":"exhausted","spent":spent,"limit":limit}),
         )?;
-        open_decision(conn, &id, "exhausted", event)?;
+        open_decision(conn, id, "exhausted", event)?;
     }
     Ok(())
 }

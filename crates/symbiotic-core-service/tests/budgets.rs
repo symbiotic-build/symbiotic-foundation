@@ -142,6 +142,76 @@ fn opening_repairs_only_allowances_from_prior_windows() {
 }
 
 #[test]
+fn opening_repairs_missing_thresholds_and_rejects_old_answers() {
+    for case in ["missing", "late", "warning"] {
+        let (dir, mut store) = store();
+        let at = chrono::Utc::now();
+        ok(
+            &mut store,
+            "request.record",
+            exhausted_reading(
+                "old",
+                at - chrono::Duration::minutes(2),
+                at - chrono::Duration::minutes(1),
+            ),
+        );
+        let old = budget(&mut store)["open_decision_ids"][1]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if case == "missing" {
+            answer(&mut store, &old, "allow_over_limit");
+        }
+        let mut next = exhausted_reading("new", at, at - chrono::Duration::minutes(1));
+        if case == "warning" {
+            next["meter"]["readings"][0]["used"] = json!(95.0);
+        }
+        ok(&mut store, "request.record", next);
+        if case != "missing" {
+            rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap().execute("UPDATE decisions SET state='open', envelope=json_set(envelope,'$.state','open') WHERE id=?1", [&old]).unwrap();
+            answer(&mut store, &old, "allow_over_limit");
+            if case == "warning" {
+                ok(
+                    &mut store,
+                    "request.record",
+                    exhausted_reading(
+                        "full",
+                        at + chrono::Duration::seconds(1),
+                        at - chrono::Duration::minutes(1),
+                    ),
+                );
+            }
+        }
+        let conn = rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap();
+        if case == "missing" {
+            conn.execute_batch("DROP TRIGGER events_no_delete;
+                DELETE FROM events WHERE seq > (SELECT seq FROM events WHERE kind='decision.answered' ORDER BY seq LIMIT 1)
+                  AND kind IN ('budget.warning','budget.exhausted','decision.opened','decision.withdrawn');
+                DELETE FROM decisions WHERE state='open';").unwrap();
+        }
+        conn.execute(
+            "UPDATE budgets SET over_limit_allowed=1 WHERE id='account/weekly'",
+            [],
+        )
+        .unwrap();
+        let mut reopened = symbiotic_core_service::Store::open(dir.path()).unwrap();
+        let repaired = budget(&mut reopened);
+        assert_eq!(repaired["over_limit_allowed"], false, "{case}");
+        if case == "missing" {
+            assert_eq!(repaired["open_decision_ids"].as_array().unwrap().len(), 2);
+            let fresh = repaired["open_decision_ids"][1].as_str().unwrap();
+            assert_ne!(fresh, old);
+            answer(&mut reopened, fresh, "allow_over_limit");
+            assert_eq!(budget(&mut reopened)["over_limit_allowed"], true);
+            assert_eq!(
+                budget(&mut symbiotic_core_service::Store::open(dir.path()).unwrap())["over_limit_allowed"],
+                true
+            );
+        }
+    }
+}
+
+#[test]
 fn thresholds_open_one_decision_each_and_reset_withdraws_open_decisions() {
     let (_dir, mut store) = store();
     for (id, used, state, count) in [
