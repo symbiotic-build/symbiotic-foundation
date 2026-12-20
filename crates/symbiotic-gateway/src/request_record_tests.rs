@@ -1111,6 +1111,31 @@ async fn request_records_exhausted_deepseek_budget_still_dispatches() {
 }
 
 #[tokio::test]
+async fn newer_deepseek_poll_does_not_store_lapsed_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(&cfg.state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    let now = Utc::now();
+    records.budgets(&json!([{"account":"tenant/account","name":"deepseek.balance","limit":50.0,"spent":51.0,"state":"exhausted","over_limit_allowed":true,"reading":{"name":"deepseek.balance","unit":"CNY","remaining":0.0,"read_at":now},"updated":now}])).unwrap();
+    records.observe(
+        "tenant/account",
+        &[crate::records::Reading {
+            name: "deepseek.balance".into(),
+            unit: "CNY".into(),
+            remaining: Some(1.0),
+            read_at: Some(now + chrono::Duration::seconds(1)),
+            ..Default::default()
+        }],
+        now,
+    );
+    records.outbox.flush().await.unwrap();
+    let gate: Value = serde_json::from_str(&records.outbox.load_gates().unwrap()[0].1).unwrap();
+    assert!(gate["deepseek.balance"].get("lapsed_allowance").is_none());
+}
+
+#[tokio::test]
 async fn request_records_allowance_lapses_and_new_window_exhaustion_refuses() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = FakeCore::start(&dir.path().join("core.sock"), false).await;

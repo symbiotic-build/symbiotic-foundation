@@ -265,6 +265,9 @@ fn allowance_lapsed_by(core: &Observation, newer: &Observation) -> bool {
             || matches!((newer.reading.resets_at, core.reading.resets_at),
                 (Some(new), Some(old)) if new.signed_duration_since(old) > chrono::Duration::seconds(60)))
 }
+fn is_gated_reading(name: &str) -> bool {
+    name.starts_with("codex.")
+}
 #[derive(Default, Serialize, Deserialize)]
 struct Sources {
     local: Option<Observation>,
@@ -332,7 +335,7 @@ impl AccountGate {
         // warn through the core. Evaluate every gated reading so every transition is logged.
         self.readings
             .iter_mut()
-            .filter(|(name, _)| name.starts_with("codex."))
+            .filter(|(name, _)| is_gated_reading(name))
             .fold(false, |closed, (name, sources)| {
                 sources.closed(account, name, now) || closed
             })
@@ -432,6 +435,7 @@ impl Records {
                 .is_none_or(|old| observation.at() >= old.at());
             if accept && sources.local.as_ref() != Some(&observation) {
                 if let Some(core) = sources.core.as_ref().filter(|core| core.allowed)
+                    && is_gated_reading(&reading.name)
                     && allowance_lapsed_by(core, &observation)
                 {
                     sources.lapsed_allowance = Some((core.at(), core.time));
@@ -545,6 +549,7 @@ impl Records {
                 .is_none_or(|old| (observation.at(), observation.time) >= (old.at(), old.time));
             let mut changed = accept && sources.core.as_ref() != Some(&observation);
             if accept
+                && is_gated_reading(&budget.name)
                 && (changed || (sources.lapsed_allowance.is_none() && sources.local.is_some()))
             {
                 if sources

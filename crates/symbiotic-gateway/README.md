@@ -274,11 +274,15 @@ also reads `GET <route-origin>/backend-api/wham/usage`. The destination must use
 HTTPS, host `chatgpt.com` and port 443. The read uses the route's HTTP client and
 login headers, including `chatgpt-account-id`. It sends no body or model name.
 On HTTP 401, it renews the login token and retries the usage GET once.
+If the retry also returns 401, renewal fails and sets the durable refusal fence;
+a fresh login import is required. The initiating request still passes through
+the quota gate and remains refused while that gate is closed.
 It calls only the usage path, never a path that lists or consumes reset credits.
 This read reports quota state and runs no model, so it cannot spend credits.
 
-The cost is at most one usage refresh per closed account per 300 s, including failed
-reads (one refresh sends one usage GET, or two GETs and one token renewal on HTTP 401).
+The 300 s interval counts refresh attempts per closed account, including failures.
+Each attempt sends zero to two usage GETs. Near-expiry header retrieval and a first
+HTTP 401 can each trigger a separate token exchange.
 There are no usage reads while the gate is open or without an arriving request.
 Requests for the account wait for an in-flight read before the gate
 judges them. Login's 30 s exchange deadline governs token renewal during header
