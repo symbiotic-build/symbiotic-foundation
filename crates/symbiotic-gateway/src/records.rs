@@ -862,47 +862,27 @@ mod tests {
                 .unwrap(),
             3
         );
-        let rows = || {
-            connection
-                .prepare("SELECT seq, request_id, record, delivery_status FROM outbox ORDER BY seq")
-                .unwrap()
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        assert_eq!(
-            rows(),
-            vec![
-                (
-                    7,
-                    "job-1".into(),
-                    r#"{"request_id":"job-1","receipt":"first"}"#.into(),
-                    "conflicted".into()
-                ),
-                (
-                    11,
-                    "job-2".into(),
-                    r#"{"request_id":"job-2","receipt":"second"}"#.into(),
-                    "pending".into()
-                ),
-            ]
-        );
-
         let repeated = r#"{"request_id":"job-1","receipt":"third"}"#;
         outbox
             .insert_durable("job-1".into(), repeated.into())
             .await
             .unwrap();
+        let rows: Vec<_> = connection
+            .prepare("SELECT seq, request_id, record, delivery_status FROM outbox ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
         assert_eq!(
-            rows(),
+            rows,
             vec![
                 (
                     7,
