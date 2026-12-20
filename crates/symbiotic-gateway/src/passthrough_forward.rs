@@ -626,12 +626,7 @@ impl Passthrough {
         let mut fallback = initial.config.fallback_routes.iter();
         let mut started = false;
         let mut join = ItemJoin::new(route.config.max_held_event_bytes);
-        let mut buffered = reqwest::Request::new(
-            reqwest::Method::POST,
-            reqwest::Url::parse("https://provider.invalid")
-                .map_err(|_| GatewayError::InvalidRequest)?,
-        );
-        *buffered.body_mut() = Some(original.clone().into());
+        let mut body = bytes::Bytes::from(original.clone());
         let mut slot = None;
         let mut concurrency = None;
         let mut authentication: Option<(HeaderMap, Option<LoginRequest>)> = None;
@@ -827,13 +822,7 @@ impl Passthrough {
                         destination,
                     )
                     .headers(headers)
-                    .body(
-                        buffered
-                            .try_clone()
-                            .and_then(|mut request| request.body_mut().take())
-                            .and_then(|body| body.as_bytes().map(bytes::Bytes::copy_from_slice))
-                            .ok_or(GatewayError::StateUnavailable)?,
-                    )
+                    .body(body.clone())
                     .build()
                     .map_err(|_| GatewayError::InvalidRequest)?;
                 Ok::<_, GatewayError>(route.client.execute(request).await)
@@ -1269,11 +1258,10 @@ impl Passthrough {
                 slot = None;
             }
             if join.has_completed_items() {
-                *buffered.body_mut() = Some(
-                    join.continuation(&original)
-                        .map_err(|_| GatewayError::InvalidProviderJson)?
-                        .into(),
-                );
+                body = join
+                    .continuation(&original)
+                    .map_err(|_| GatewayError::InvalidProviderJson)?
+                    .into();
             }
             join.next_attempt();
         }

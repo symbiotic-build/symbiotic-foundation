@@ -345,16 +345,20 @@ async fn handle_connect(
     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
 }
 
+#[cfg(test)]
 pub(crate) fn parse_connect_failure(head: &[u8]) -> Option<ConnectFailure> {
     let mut headers = [httparse::EMPTY_HEADER; 100];
     let mut response = httparse::Response::new(&mut headers);
     if !matches!(response.parse(head).ok()?, httparse::Status::Complete(_)) {
         return None;
     }
+    connect_failure_from_response(&response).filter(|f| matches!(f.status, 429 | 503))
+}
+
+pub(crate) fn connect_failure_from_response(
+    response: &httparse::Response<'_, '_>,
+) -> Option<ConnectFailure> {
     let status = response.code?;
-    if !matches!(status, 429 | 503) {
-        return None;
-    }
     let mut retry_after = response
         .headers
         .iter()

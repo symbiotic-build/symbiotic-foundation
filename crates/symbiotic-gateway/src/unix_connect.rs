@@ -1,5 +1,5 @@
 //! Route-owned HTTP/1.1 tunnels over a Unix CONNECT socket.
-use crate::cli::egress_bridge::{ConnectFailure, parse_connect_failure};
+use crate::cli::egress_bridge::{ConnectFailure, connect_failure_from_response};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Uri, body::Incoming, header::HeaderMap};
@@ -236,7 +236,7 @@ impl UnixConnectConnector {
                     let valid = matches!(response.parse(&head[..end]), Ok(httparse::Status::Complete(_)));
                     if !valid { return Err(UnixConnectError::ProxyRejected(None)); }
                     if !(200..300).contains(&response.code.unwrap_or(0)) {
-                        return Err(UnixConnectError::ProxyRejected(parse_connect_failure(&head[..end])));
+                        return Err(UnixConnectError::ProxyRejected(connect_failure_from_response(&response)));
                     }
                     return Ok((stream, head[end..].to_vec()));
                 }
@@ -584,15 +584,17 @@ pub(crate) mod tests {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let server = tokio::spawn(async move {
             let mut tasks = Vec::new();
-            for response in [
-                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 4\r\n\r\n".as_slice(),
-                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\n\r\n".as_slice(),
-            ] {
+            for _ in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let barrier = barrier.clone();
                 tasks.push(tokio::spawn(async move {
                     let head = read_head(&mut stream).await;
-                    assert!(head.starts_with(b"CONNECT provider.invalid:443"));
+                    let response = if head.starts_with(b"CONNECT provider.invalid:443") {
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 4\r\n\r\n".as_slice()
+                    } else {
+                        assert!(head.starts_with(b"CONNECT other.invalid:443"));
+                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\n\r\n".as_slice()
+                    };
                     barrier.wait().await;
                     stream.write_all(response).await.unwrap();
                 }));
@@ -602,22 +604,66 @@ pub(crate) mod tests {
             }
         });
         let client = RouteClient::Proxied(client(path));
-        let (a, b) = tokio::join!(
-            client.get("https://provider.invalid/a").send(),
-            client.get("https://provider.invalid/b").send()
+        let (provider, other) = tokio::join!(
+            client.get("https://provider.invalid/answer").send(),
+            client.get("https://other.invalid/answer").send()
         );
-        let mut seen: Vec<_> = [a, b]
-            .into_iter()
-            .map(|r| match r.unwrap_err() {
-                UnixConnectError::ProxyRejected(Some(f)) => (
-                    f.status,
-                    f.retry_after.unwrap().to_str().unwrap().to_owned(),
-                ),
-                error => panic!("unexpected error: {error:?}"),
-            })
-            .collect();
-        seen.sort();
-        assert_eq!(seen, [(429, "4".into()), (503, "2".into())]);
+        let metadata = |result: Result<_, _>| match result.unwrap_err() {
+            UnixConnectError::ProxyRejected(Some(f)) => (
+                f.status,
+                f.retry_after.unwrap().to_str().unwrap().to_owned(),
+            ),
+            error => panic!("unexpected error: {error:?}"),
+        };
+        assert_eq!(metadata(provider), (429, "4".into()));
+        assert_eq!(metadata(other), (503, "2".into()));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_rejections_preserve_status_and_malformed_replies_have_no_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("egress.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let replies: &[&[u8]] = &[
+            b"HTTP/1.1 403 Forbidden\r\nRetry-After: 9\r\n\r\n",
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+            b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+            b"HTTP/1.1 403 Forbidden\r\nBad Header\r\n\r\n",
+            b"HTTP/1.1 403 Forbidden\r\nRetry-After: 9\r\n",
+        ];
+        let server = tokio::spawn(async move {
+            for &reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_head(&mut stream).await;
+                stream.write_all(reply).await.unwrap();
+            }
+        });
+        let client = RouteClient::Proxied(client(path));
+        for expected in [
+            Some((403, Some("9"))),
+            Some((407, None)),
+            Some((502, None)),
+            None,
+            None,
+        ] {
+            let error = client
+                .get("https://provider.invalid/answer")
+                .send()
+                .await
+                .unwrap_err();
+            match (error, expected) {
+                (UnixConnectError::ProxyRejected(Some(f)), Some((status, retry_after))) => {
+                    assert_eq!(f.status, status);
+                    assert_eq!(
+                        f.retry_after.as_ref().map(|v| v.to_str().unwrap()),
+                        retry_after
+                    );
+                }
+                (UnixConnectError::ProxyRejected(None), None) => {}
+                (error, expected) => panic!("unexpected {error:?} for {expected:?}"),
+            }
+        }
         server.await.unwrap();
     }
 
