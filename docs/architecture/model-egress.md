@@ -706,9 +706,12 @@ test-controlled release and a callback hang guard.
 
 Run `symbiotic-credential-process /absolute/path/config.json`. The JSON configuration
 must be an owner-only regular file. Before reading configuration or secrets, the executable
-sets both core resource limits to zero and, on Linux, clears dumpability with
-`PR_SET_DUMPABLE` (piped core collectors ignore the resource limit). Either failure
-refuses startup. Hosts embedding the library must establish equivalent process protection. Socket and runtime directories must be owner-only; socket peers must match the
+clears dumpability with `PR_SET_DUMPABLE` on Linux (piped core collectors ignore the
+core resource limit), then sets both core limits to zero. A failed protection step
+refuses startup, except when a pre-confined Linux sandbox denies the limit change
+with `EPERM`: startup accepts only a successful readback of exactly `(1, 1)` and
+`PR_GET_DUMPABLE == 0`. Other Unix hosts require `(0, 0)`. Hosts embedding the
+library must establish equivalent process protection. Socket and runtime directories must be owner-only; socket peers must match the
 process UID. A failed peer-credential lookup refuses only that connection, so a
 client disconnect cannot terminate the recovery service. No credential is passed in argv, an environment fallback, protocol reply,
 provider prompt, routine log or raw diagnostic. This local IPC boundary trusts the

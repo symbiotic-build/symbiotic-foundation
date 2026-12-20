@@ -333,10 +333,9 @@ while IFS= read -r line; do
   printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
   ;;
 *'"method":"session/prompt"'*)
-  RESP=$(curl -sS -X POST "$MCP_URL" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d '{"jsonrpc":"2.0","id":"mcp-1","method":"tools/call","params":{"name":"read_file","arguments":{"path":"note.txt"}}}')
+  RESP=$(python3 -c 'import sys,urllib.request
+req=urllib.request.Request(sys.argv[1], data=sys.argv[2].encode(), headers={"Authorization":"Bearer "+sys.argv[3],"Content-Type":"application/json"}, method="POST")
+print(urllib.request.urlopen(req).read().decode(), end="")' "$MCP_URL" '{"jsonrpc":"2.0","id":"mcp-1","method":"tools/call","params":{"name":"read_file","arguments":{"path":"note.txt"}}}' "$TOKEN")
   TEXT=$(printf '%s' "$RESP" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
   printf '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","response":"%s","usage":{"inputTokens":9,"outputTokens":4,"totalTokens":13}}}\n' "$TEXT"
   ;;
@@ -588,10 +587,10 @@ while IFS= read -r line; do
   printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
   ;;
 *'"method":"session/prompt"'*)
-  RESP=$(curl -sS -X POST "$MCP_URL" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    --data-binary @"{payload}")
+  RESP=$(python3 -c 'import sys,urllib.request
+with open(sys.argv[3],"rb") as f: data=f.read()
+req=urllib.request.Request(sys.argv[1], data=data, headers={{"Authorization":"Bearer "+sys.argv[2],"Content-Type":"application/json"}}, method="POST")
+print(urllib.request.urlopen(req).read().decode(), end="")' "$MCP_URL" "$TOKEN" "{payload}")
   IS_ERR=$(printf '%s' "$RESP" | sed -n 's/.*"isError":\([a-z]*\).*/\1/p')
   TEXT=$(printf '%s' "$RESP" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
   printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","response":"isError=%s text=%s","usage":{{"inputTokens":1,"outputTokens":1,"totalTokens":2}}}}}}\n' "$IS_ERR" "$TEXT"
@@ -712,12 +711,15 @@ while IFS= read -r line; do
   printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
   ;;
 *'"method":"session/prompt"'*)
-  curl -sS -X POST "$MCP_URL" \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -o "{capture}" \
-    -w '%{{http_code}}' \
-    --data-binary @"{payload}" > "{status_capture}"
+  python3 -c 'import sys,urllib.error,urllib.request
+with open(sys.argv[3],"rb") as f: data=f.read()
+req=urllib.request.Request(sys.argv[1], data=data, headers={{"Authorization":"Bearer "+sys.argv[2],"Content-Type":"application/json"}}, method="POST")
+try:
+ r=urllib.request.urlopen(req); code=r.status; body=r.read()
+except urllib.error.HTTPError as e:
+ code=e.code; body=e.read()
+with open(sys.argv[4],"wb") as f: f.write(body)
+with open(sys.argv[5],"w") as f: f.write(str(code))' "$MCP_URL" "$TOKEN" "{payload}" "{capture}" "{status_capture}"
   printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","response":"captured-compact-error","usage":{{"inputTokens":1,"outputTokens":1,"totalTokens":2}}}}}}\n'
   ;;
   esac
@@ -4407,7 +4409,18 @@ async fn dispatch_unix_egress_bridge_maps_64_char_family_to_bounded_route_header
     fs::write(
         &fake_agy,
         r#"#!/bin/sh
-OUT=$(curl -sS --proxytunnel --proxy "$HTTPS_PROXY" http://api.example.com:443/ping)
+OUT=$(python3 -c 'import base64,http.client,os,sys,urllib.parse
+p=urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+hdrs={}
+if p.username is not None:
+ cred=(urllib.parse.unquote(p.username)+":"+urllib.parse.unquote(p.password or "")).encode()
+ hdrs["Proxy-Authorization"]="Basic "+base64.b64encode(cred).decode()
+conn=http.client.HTTPConnection(p.hostname, p.port)
+conn.set_tunnel("api.example.com", 443, headers=hdrs)
+conn.request("GET", "/ping")
+resp=conn.getresponse()
+if resp.status!=200: sys.exit(2)
+print(resp.read().decode(), end="")')
 [ "$OUT" = "ok" ] || exit 2
 printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"egress-64-ok","duration_seconds":0.1,"num_turns":1}}'
 "#,

@@ -1,6 +1,38 @@
 //! Process-wide crash protection, established before any secret reads.
+fn core_limit_protected(limit: &libc::rlimit) -> bool {
+    (limit.rlim_cur, limit.rlim_max) == (0, 0)
+        || (cfg!(target_os = "linux") && inherited_core_limit(limit))
+}
+
+fn inherited_core_limit(limit: &libc::rlimit) -> bool {
+    (limit.rlim_cur, limit.rlim_max) == (1, 1)
+}
+
+fn read_core_limit() -> std::io::Result<libc::rlimit> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the initialized struct and retains no pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(limit)
+}
+
+#[cfg(target_os = "linux")]
+fn dumpability_clear() -> std::io::Result<bool> {
+    // SAFETY: PR_GET_DUMPABLE accepts only integer arguments.
+    let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+    if dumpable < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(dumpable == 0)
+}
+
 /// Disable core dumps and Linux dumpability before reading configuration or secrets.
-/// Any OS refusal must abort startup; this protection applies to the whole process.
+/// An OS refusal aborts startup unless Linux confirms the narrow inherited core limit.
+/// This protection applies to the whole process.
 pub fn protect_process() -> std::io::Result<()> {
     // Linux piped core collectors ignore RLIMIT_CORE. Disable dumpability as well,
     // before reading configuration or secrets; failure refuses startup.
@@ -25,30 +57,29 @@ pub fn protect_process() -> std::io::Result<()> {
     };
     // SAFETY: setrlimit reads the initialized rlimit and retains no pointer.
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        #[cfg(target_os = "linux")]
+        if error.raw_os_error() == Some(libc::EPERM) {
+            let actual = read_core_limit()?;
+            if inherited_core_limit(&actual) && dumpability_clear()? {
+                return Ok(());
+            }
+        }
+        return Err(error);
     }
     Ok(())
 }
 
 /// Check the OS state rather than retaining a second protection flag.
 pub(crate) fn require_protection() -> std::io::Result<()> {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes the initialized struct and retains no pointer.
-    if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let protected = limit.rlim_cur == 0 && limit.rlim_max == 0;
+    let limit = read_core_limit()?;
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: PR_GET_DUMPABLE accepts only integer arguments.
-        if unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        if !dumpability_clear()? {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
     }
-    if protected {
+    if core_limit_protected(&limit) {
         Ok(())
     } else {
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
@@ -58,6 +89,25 @@ pub(crate) fn require_protection() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    #[test]
+    fn core_limit_boundaries() {
+        for (current, maximum) in [(0, 0), (1, 1), (0, 1), (1, 2), (2, 2)] {
+            let limit = libc::rlimit {
+                rlim_cur: current,
+                rlim_max: maximum,
+            };
+            assert_eq!(
+                super::core_limit_protected(&limit),
+                (current, maximum) == (0, 0)
+                    || (cfg!(target_os = "linux") && (current, maximum) == (1, 1))
+            );
+            assert_eq!(
+                super::inherited_core_limit(&limit),
+                (current, maximum) == (1, 1)
+            );
+        }
+    }
 
     #[test]
     fn guard_child() {
@@ -72,6 +122,8 @@ mod tests {
         };
         // SAFETY: getrlimit writes the initialized struct and retains no pointer.
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+        assert!(super::core_limit_protected(&limit));
+        #[cfg(not(target_os = "linux"))]
         assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
         #[cfg(target_os = "linux")]
         // SAFETY: PR_GET_DUMPABLE accepts only integer arguments.
