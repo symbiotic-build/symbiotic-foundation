@@ -339,6 +339,18 @@ fn note_exhausted_scope(
     }
 }
 
+async fn closed_native_account(
+    records: &Records,
+    scope: &str,
+    passthrough: Option<&crate::passthrough::Passthrough>,
+) -> Result<bool, GatewayError> {
+    if let Some(reader) = passthrough.and_then(|p| p.usage_reader_for_account(scope)) {
+        records.closed_native_with(scope, Some(reader)).await
+    } else {
+        records.closed_native(scope).await
+    }
+}
+
 impl CliPool {
     /// Register every CLI account with the gateway's shared `Runtime`.
     pub fn open(accounts: &[CliAccountConfig], runtime: &Runtime) -> Result<Self, GatewayError> {
@@ -369,6 +381,7 @@ impl CliPool {
         &self,
         req: &InvokeRequest,
         records: &Records,
+        passthrough: Option<&crate::passthrough::Passthrough>,
     ) -> Result<CliLease, (&'static str, String, Option<QuotaRefusalScope>)> {
         let len = self.slots.len();
         if len == 0 {
@@ -423,7 +436,10 @@ impl CliPool {
                 let scope = acc.record_account();
                 if records.is_closed(&scope).unwrap_or(true) {
                     refreshed_in_rank = true;
-                    if records.closed_native(&scope).await.unwrap_or(true) {
+                    if closed_native_account(records, &scope, passthrough)
+                        .await
+                        .unwrap_or(true)
+                    {
                         note_exhausted_scope(&mut exhausted_account, scope, &acc.default_model);
                         continue;
                     }
@@ -468,7 +484,10 @@ impl CliPool {
             };
             if requires_quota_gate(&slot.config) && !refreshed_in_rank {
                 let scope = slot.config.record_account();
-                if records.closed_native(&scope).await.unwrap_or(true) {
+                if closed_native_account(records, &scope, passthrough)
+                    .await
+                    .unwrap_or(true)
+                {
                     note_exhausted_scope(&mut exhausted_account, scope, &slot.config.default_model);
                     drop(permit);
                     continue;
@@ -822,7 +841,7 @@ pub(crate) async fn serve_until_with_flush_hook(
                 let (stream, permit) = accepted?;
                 let conn_state = state.clone();
                 let conn_shutdown = state.shutdown_tx.subscribe();
-                connections.spawn(serve_connection(stream, conn_state, permit, conn_shutdown));
+                connections.spawn(serve_connection(stream, conn_state, process.clone(), permit, conn_shutdown));
             }
         }
     }
@@ -846,6 +865,7 @@ impl Drop for ActiveStreamGuard {
 async fn serve_connection(
     stream: UnixStream,
     state: Arc<CliState>,
+    process: Gateway,
     _permit: OwnedSemaphorePermit,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -858,6 +878,7 @@ async fn serve_connection(
         handle_request(
             req,
             state.clone(),
+            process.clone(),
             active_tx.clone(),
             svc_drain_close.clone(),
         )
@@ -908,6 +929,7 @@ async fn serve_connection(
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<CliState>,
+    process: Gateway,
     active_tx: watch::Sender<usize>,
     drain_close_tx: watch::Sender<bool>,
 ) -> std::result::Result<Response<NdjsonBody>, std::convert::Infallible> {
@@ -986,6 +1008,7 @@ async fn handle_request(
             match run_invocation_stream(
                 incoming,
                 inv_state,
+                Some(&process.inner.passthrough),
                 machine,
                 run_header,
                 tx.clone(),
@@ -1169,6 +1192,7 @@ async fn persist_quota_refusal(
 async fn run_invocation_stream(
     incoming: Incoming,
     state: Arc<CliState>,
+    passthrough: Option<&crate::passthrough::Passthrough>,
     machine: String,
     run_header: Option<String>,
     tx: FrameSender,
@@ -1230,7 +1254,11 @@ async fn run_invocation_stream(
     let run_id = run_header.clone().unwrap_or_else(|| request_id.clone());
     let job_id = run_header.clone().unwrap_or_else(|| machine.clone());
 
-    let lease = match state.pool.acquire(&invoke, &state.records).await {
+    let lease = match state
+        .pool
+        .acquire(&invoke, &state.records, passthrough)
+        .await
+    {
         Ok(lease) => lease,
         Err((code, msg, scope)) => {
             if code == "quota_exhausted" {

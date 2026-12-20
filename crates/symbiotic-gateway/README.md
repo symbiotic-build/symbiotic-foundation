@@ -256,8 +256,9 @@ marked `exhausted`, closes the gate unless the core's latest budget permits
 `over_limit_allowed`. Only Codex readings gate requests (operator decision 5,
 2026-11-01); a DeepSeek budget at its allowance warns through the core and does
 not refuse. A passed reset time opens the gate, and an `over_limit_allowed`
-answer lapses with the reset of the window it answered, so a later window at
-100 % refuses again even while the core is unreachable. Closed gates return local
+answer lapses when a newer reading falls below the limit or its reset advances
+by more than 60 s into a new exhausted window. An early reset can therefore
+refuse again while the core is unreachable. Closed gates return local
 HTTP 402 with `quota_exhausted`; when `core_socket_path` is configured, every quota refusal also records
 `refused: "quota_exhausted"` and null usage. Every gate transition logs the
 account, reading name and reason.
@@ -272,13 +273,15 @@ When a request reaches a closed Codex gate, a route with a ChatGPT Codex login
 also reads `GET <route-origin>/backend-api/wham/usage`. The destination must use
 HTTPS, host `chatgpt.com` and port 443. The read uses the route's HTTP client and
 login headers, including `chatgpt-account-id`. It sends no body or model name.
+On HTTP 401, it renews the login token and retries the usage GET once.
 It calls only the usage path, never a path that lists or consumes reset credits.
 This read reports quota state and runs no model, so it cannot spend credits.
 
 The cost is at most one usage read per closed account per 300 s, including failed
 reads. There are no usage reads while the gate is open or without an arriving
 request. Requests for the account wait for an in-flight read before the gate
-judges them. The read times out after 2 s and uses the route's `max_response_bytes`
+judges them. Header retrieval, each GET and the response body read each have a 2 s
+limit; token renewal can finish without that cancellation. The read uses the route's `max_response_bytes`
 bound. Failure preserves observations and logs one static diagnostic code without
 provider text.
 
@@ -306,5 +309,5 @@ An optional `cli` section on `GatewayConfig` serves `/agent/streams/harness` (`P
 - **Unix egress CONNECT bridge (`cli::egress_bridge`):** When the effective `egress_proxy` is `unix:///absolute/path`, each invocation spawns an ephemeral loopback HTTP `CONNECT` listener (`http://sp:<32-hex>@127.0.0.1:<port>`, `NO_PROXY=127.0.0.1,localhost`). Untrusted local loopback callers are authenticated per request against the ephemeral Basic credential in constant time (`407` before dialing the Unix socket on mismatch, `16 KiB` header cap, `10 s` header deadline, `64` concurrent tunnel cap; parser fuzzed in `harness_protocol`). Valid `CONNECT` headers are forwarded with `Proxy-Authorization`, `Proxy-Connection`, and caller `spaceport-egress-route` stripped, and `spaceport-egress-route` unconditionally injected as `cli-<family>` (or 64-byte `cli-<prefix43>-<fnv1a_16hex>` when `family` is `61..=64` chars). See [docs/architecture/boundary.md](../../docs/architecture/boundary.md#supported-modes-and-trusted-channels) for the authoritative trust boundary.
 - **Reverse MCP relay (`cli::mcp_relay`):** Multiplexes loopback HTTP JSON-RPC (`tools/list`, `tools/call`) over the active `/agent/streams/harness` NDJSON stream with per-invocation Bearer auth, `16 MiB` request/frame bounds, `120 s` per-call reply timeout (`504 worker_mcp_timeout`), and provisional `32` TCP connection / `16` admitted call caps (`429 mcp_too_many_pending_calls`).
 - **Headers & admission:** Optional `x-symbiotic-machine` (fallback `local-worker`) and `x-symbiotic-run` are validated as bounded ASCII tokens (`400` on invalid headers). Before launching a child, Gateway checks `AccountAdmission::send_gate` (quota + cooldown TOCTOU recheck) and caller channel liveness; pre-launch errors (except `quota_exhausted`) return without writing a `RequestRecord`.
-- **Quota, cooldowns & receipts:** Native `codex-exec` accounts participate in Core weekly quota gating driven by shared-account `codex.*` meter producers (`passthrough`). Every dispatched invocation and `quota_exhausted` refusal commits a durable `RequestRecord` (`route: "cli:<family>"`) to `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord.usage: null` when provider usage is empty); cooldown persistence failures halt admission for the affected account and mark `health_path` (`admission_error`) while keeping listeners live.
+- **Quota, cooldowns & receipts:** Native `codex-exec` accounts participate in Core weekly quota gating driven by shared-account `codex.*` meter producers (`passthrough`). A closed native account sharing a ChatGPT Codex login route uses that route's bounded usage read before admission. Every dispatched invocation and `quota_exhausted` refusal commits a durable `RequestRecord` (`route: "cli:<family>"`) to `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord.usage: null` when provider usage is empty); cooldown persistence failures halt admission for the affected account and mark `health_path` (`admission_error`) while keeping listeners live.
 - **Reconciliation & shutdown:** Native CLI sessions never perform automatic same-attempt replay. For interrupted or timed-out runs, inspect pending rows in `<gateway_state_dir>/outbox.sqlite` and delivered `model.request` events in Core (`symbiotic-core --state <core_state_dir> events.since`) by `job_id` (caller `--run-id` or forwarded `x-symbiotic-run`) or `request_id` (`cli-<uuid>`). Clean shutdown waits up to the drain grace window for active invocations and flushes `outbox.sqlite` before exiting.

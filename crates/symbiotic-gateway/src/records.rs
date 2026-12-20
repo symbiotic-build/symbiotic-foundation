@@ -276,12 +276,25 @@ impl Sources {
     }
     fn closed(&mut self, account: &str, name: &str, now: DateTime<Utc>) -> bool {
         let newest = self.newest();
+        let newer_than_core = self.core.as_ref().and_then(|core| {
+            newest
+                .filter(|reading| reading.at() > core.at())
+                .map(|reading| (core, reading))
+        });
         // An allowance answers one window; it lapses with that window's reset.
-        let reason = if self
+        let allowance_current = self
             .core
             .as_ref()
-            .is_some_and(|s| s.allowed && s.reading.resets_at.is_none_or(|t| t > now))
-        {
+            .is_some_and(|s| {
+                s.allowed
+                    && s.reading.resets_at.is_none_or(|t| t > now)
+                    && !newer_than_core.is_some_and(|(_, n)| {
+                        !n.exhausted
+                            || matches!((n.reading.resets_at, s.reading.resets_at),
+                                (Some(new), Some(old)) if new.signed_duration_since(old) > chrono::Duration::seconds(60))
+                    })
+            });
+        let reason = if allowance_current {
             "over_limit_allowed"
         } else if newest.is_some_and(|s| s.reading.resets_at.is_some_and(|t| t <= now)) {
             "window_reset"
@@ -543,7 +556,15 @@ impl Records {
     }
 
     pub(crate) async fn closed_native(&self, name: &str) -> Result<bool> {
-        self.closed_with_policy(name, None, true).await
+        self.closed_native_with(name, None).await
+    }
+
+    pub(crate) async fn closed_native_with(
+        &self,
+        name: &str,
+        usage_reader: Option<UsageRead<'_>>,
+    ) -> Result<bool> {
+        self.closed_with_policy(name, usage_reader, true).await
     }
 
     async fn closed_with_policy(

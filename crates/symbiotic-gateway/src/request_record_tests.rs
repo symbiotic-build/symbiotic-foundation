@@ -80,6 +80,104 @@ fn responses_reply(used: u32, resets_at: i64) -> Reply {
 fn budget(allowed: bool, at: DateTime<Utc>, reset: DateTime<Utc>) -> Value {
     json!({"id":"account/codex.secondary","account":"tenant/account","name":"codex.secondary","unit":"percent","limit":100.0,"spent":100.0,"warn_at":0.9,"state":"exhausted","over_limit_allowed":allowed,"open_decision_ids":[],"reading":{"name":"codex.secondary","unit":"percent","used":100.0,"limit":100.0,"window_minutes":10080,"read_at":at,"resets_at":reset},"updated":at})
 }
+
+#[tokio::test]
+async fn old_window_allowance_lapses_on_early_reset() {
+    let (capture, _subscriber) = LogCapture::install("info");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    let now = (test_clock::clock())();
+    let old_reset = now + chrono::Duration::hours(1);
+    records
+        .budgets(&json!([budget(true, now, old_reset)]))
+        .unwrap();
+    assert!(!records.is_closed("tenant/account").unwrap());
+    let reading = |used, reset| crate::records::Reading {
+        name: "codex.secondary".into(),
+        unit: "percent".into(),
+        used: Some(used),
+        limit: Some(100.0),
+        window_minutes: Some(10080),
+        resets_at: Some(reset),
+        read_at: Some(now + chrono::Duration::seconds(1)),
+        ..Default::default()
+    };
+    records.observe("tenant/account", &[reading(20.0, old_reset)], now);
+    assert!(!records.is_closed("tenant/account").unwrap());
+    records.observe(
+        "tenant/account",
+        &[reading(100.0, old_reset + chrono::Duration::seconds(60))],
+        now,
+    );
+    assert!(!records.is_closed("tenant/account").unwrap());
+    records.observe(
+        "tenant/account",
+        &[reading(100.0, old_reset + chrono::Duration::seconds(61))],
+        now,
+    );
+    assert!(records.is_closed("tenant/account").unwrap());
+    assert!(capture.lines().iter().any(|line| {
+        line["message"] == "quota gate changed"
+            && line["reason"] == "quota_exhausted"
+            && line["closed"] == true
+    }));
+}
+
+#[tokio::test]
+async fn closed_native_with_uses_a_new_usage_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    std::fs::set_permissions(
+        &cfg.state_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let records = crate::records::Records::open(&cfg, test_clock::clock()).unwrap();
+    let now = (test_clock::clock())();
+    let reset = now + chrono::Duration::days(1);
+    records.observe(
+        "tenant/account",
+        &[crate::records::Reading {
+            name: "codex.secondary".into(),
+            unit: "percent".into(),
+            used: Some(100.0),
+            limit: Some(100.0),
+            window_minutes: Some(10080),
+            resets_at: Some(reset),
+            read_at: Some(now),
+            ..Default::default()
+        }],
+        now,
+    );
+    assert!(records.is_closed("tenant/account").unwrap());
+    let reader: crate::records::UsageRead<'_> = Box::pin(async move {
+        Ok(vec![(
+            crate::records::Reading {
+                name: "codex.secondary".into(),
+                unit: "percent".into(),
+                used: Some(99.5),
+                resets_at: Some(reset),
+                read_at: Some(now + chrono::Duration::seconds(1)),
+                ..Default::default()
+            },
+            604800,
+        )])
+    });
+    assert!(
+        !records
+            .closed_native_with("tenant/account", Some(reader))
+            .await
+            .unwrap()
+    );
+}
 async fn empty_outbox(process: &Gateway) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while process

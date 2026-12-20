@@ -6,7 +6,8 @@ fn usage_config(config: &mut GatewayConfig) {
     config.passthrough.routes[0].destination =
         "https://chatgpt.com/backend-api/codex/responses".into();
 }
-fn usage_reply(used: u32, reset: i64, seconds: u64) -> Reply {
+fn usage_reply(used: impl Into<f64>, reset: i64, seconds: u64) -> Reply {
+    let used = used.into();
     Reply {
         body: serde_json::to_vec(&json!({"rate_limit":{
             "primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":reset},
@@ -15,6 +16,206 @@ fn usage_reply(used: u32, reset: i64, seconds: u64) -> Reply {
         .unwrap(),
         ..Reply::json()
     }
+}
+
+#[tokio::test]
+async fn fractional_usage_reopens_gate_and_null_rate_limit_is_rejected() {
+    let reset = ((test_clock::clock())() + chrono::Duration::days(1)).timestamp();
+    for (rate_limit, opens) in [
+        (json!(null), false),
+        (
+            json!({
+                "secondary_window": {"used_percent": -0.5, "limit_window_seconds": 604800,
+                    "reset_at": reset}
+            }),
+            false,
+        ),
+        (
+            json!({
+                "secondary_window": {"used_percent": 99.5, "limit_window_seconds": 604800,
+                    "reset_at": reset}
+            }),
+            true,
+        ),
+    ] {
+        let mut provider = Fixture::start().await;
+        let harness = Harness::start(&provider, usage_config).await;
+        exhaust(&harness, &mut provider).await;
+        let caller = harness.connect("/v1/responses", b"{}", "").await;
+        let usage = provider.next().await;
+        assert_usage(&usage);
+        usage
+            .reply
+            .send(Reply {
+                body: serde_json::to_vec(&json!({"rate_limit": rate_limit})).unwrap(),
+                ..Reply::json()
+            })
+            .ok()
+            .unwrap();
+        if opens {
+            provider
+                .next()
+                .await
+                .reply
+                .send(responses_reply(10, reset))
+                .ok()
+                .unwrap();
+            assert_eq!(decoded(&read(caller).await).0, 200);
+        } else {
+            assert_quota_refusal(caller).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn usage_unauthorized_renews_and_retries_once() {
+    let mut provider = Fixture::start().await;
+    provider.idle_timeout = Some(Duration::from_secs(30));
+    let harness = Harness::start(&provider, usage_config).await;
+    let reset = exhaust(&harness, &mut provider).await;
+    let caller = harness.connect("/v1/responses", b"{}", "").await;
+    let first = provider.next().await;
+    assert_usage(&first);
+    first.reply.send(Reply::status(401)).ok().unwrap();
+    let renewal = provider.next().await;
+    assert!(renewal.head.starts_with("POST /oauth/token HTTP/1.1"));
+    advance_clock(Duration::from_secs(3)).await;
+    renewal.reply.send(super::renewal()).ok().unwrap();
+    let retry = provider.next().await;
+    assert!(
+        retry
+            .head
+            .starts_with("GET /backend-api/wham/usage HTTP/1.1")
+    );
+    assert!(
+        retry
+            .head
+            .contains("authorization: Bearer synthetic-new-access\r\n")
+    );
+    retry
+        .reply
+        .send(usage_reply(20.0, reset, 604800))
+        .ok()
+        .unwrap();
+    provider
+        .next()
+        .await
+        .reply
+        .send(responses_reply(10, reset))
+        .ok()
+        .unwrap();
+    assert_eq!(decoded(&read(caller).await).0, 200);
+}
+
+#[tokio::test]
+async fn shared_native_reader_requires_matching_account_and_valid_route() {
+    let provider = Fixture::start().await;
+    let matching = Harness::start(&provider, usage_config).await;
+    assert!(
+        matching
+            .process
+            .inner
+            .passthrough
+            .usage_reader_for_account("tenant/account")
+            .is_some()
+    );
+    assert!(
+        matching
+            .process
+            .inner
+            .passthrough
+            .usage_reader_for_account("tenant/other")
+            .is_none()
+    );
+
+    let invalid = Harness::start(&provider, |config| {
+        usage_config(config);
+        config.passthrough.routes[0].destination = "https://quota.example.test/v1/responses".into();
+    })
+    .await;
+    assert!(
+        invalid
+            .process
+            .inner
+            .passthrough
+            .usage_reader_for_account("tenant/account")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn shared_native_cli_reopens_from_passthrough_usage() {
+    use symbiotic_harness::{HarnessClient, protocol::InvokeRequest};
+
+    let mut provider = Fixture::start().await;
+    let harness = Harness::start(&provider, |config| {
+        usage_config(config);
+        let dir = config.state_dir.parent().unwrap();
+        let binary = dir.join("synthetic-codex.sh");
+        fs::write(&binary, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"opened\"}}' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        config.cli = Some(serde_json::from_value(json!({
+            "socket_path": dir.join("cli.sock"), "runtime_root": dir.join("runtime"),
+            "accounts": [{"tenant":"tenant", "id":"account", "family":"codex",
+                "driver":"codex-exec", "binary":binary, "max_in_flight":2}]
+        })).unwrap());
+    }).await;
+    let reset = exhaust(&harness, &mut provider).await;
+    let listener = crate::cli::bind(&harness.process).unwrap().unwrap();
+    let socket = harness
+        .process
+        .config()
+        .cli
+        .as_ref()
+        .unwrap()
+        .socket_path
+        .clone();
+    let (stop, stopped) = oneshot::channel();
+    let process = harness.process.clone();
+    let server = tokio::spawn(async move {
+        crate::cli::serve_until(
+            process,
+            listener,
+            async move {
+                let _ = stopped.await;
+                Ok(())
+            },
+            false,
+        )
+        .await
+    });
+    let workspace = harness._dir.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let invocation = tokio::spawn(async move {
+        HarnessClient::invoke(
+            &socket,
+            &workspace,
+            Some("synthetic-run"),
+            InvokeRequest {
+                family: "codex".into(),
+                model: None,
+                mode: symbiotic_harness::protocol::Mode::Stateless,
+                prompt: "hello".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: Some(5),
+                mcp_tools: vec![],
+            },
+        )
+        .await
+    });
+    let usage = provider.next().await;
+    assert_usage(&usage);
+    usage
+        .reply
+        .send(usage_reply(20.0, reset, 604800))
+        .ok()
+        .unwrap();
+    let result = invocation.await.unwrap().unwrap();
+    assert_eq!(result.response, "opened");
+    assert_no_provider_request(&mut provider);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
 }
 async fn exhaust(harness: &Harness, provider: &mut Fixture) -> i64 {
     let reset = (harness.process.inner.passthrough.now() + chrono::Duration::days(1)).timestamp();
