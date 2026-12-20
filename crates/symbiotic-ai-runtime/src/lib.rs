@@ -55,9 +55,13 @@ use symbiotic_queue::QueueBackend;
 use symbiotic_queue_sqlite::SqliteQueue;
 use symbiotic_trace::TraceSink;
 
+pub mod authz;
 mod execution;
 mod maintained;
-pub use execution::{ExecutionAttemptStatus, ExecutionError, ExecutionResult};
+pub mod vault_socket;
+pub use execution::{
+    AuthorizedExecutionError, ExecutionAttemptStatus, ExecutionError, ExecutionResult,
+};
 pub mod jobs;
 pub mod spend;
 #[cfg(test)]
