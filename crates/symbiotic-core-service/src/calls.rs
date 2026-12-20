@@ -406,7 +406,8 @@ fn validate_request(args: &Value) -> Result<()> {
                 return Err(invalid("meter.admission.readings"));
             }
             if date(
-                string(reading, "read_at")?,
+                string(reading, "read_at")
+                    .map_err(|_| invalid("meter.admission.readings.read_at"))?,
                 "meter.admission.readings.read_at",
             )? > admitted_at.ok_or_else(|| invalid("meter.admission.time"))?
             {

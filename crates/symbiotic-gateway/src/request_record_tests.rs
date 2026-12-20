@@ -104,9 +104,21 @@ async fn request_records_responses_stream_keeps_both_usage_parts_and_weekly_mete
     let dir = tempfile::tempdir().unwrap();
     let mut core = FakeCore::start(&dir.path().join("core.sock"), false).await;
     let mut provider = Fixture::start().await;
-    let harness = Harness::start(&provider, |c| {
-        c.core_socket_path = Some(dir.path().join("core.sock"))
-    })
+    let header_at = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let completed_at = header_at + chrono::Duration::seconds(5);
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(
+        header_at.timestamp_millis(),
+    ));
+    let clock = {
+        let now = now.clone();
+        Arc::new(move || DateTime::from_timestamp_millis(now.load(Ordering::SeqCst)).unwrap())
+    };
+    let harness = Harness::with_clock(
+        &provider,
+        |c| c.core_socket_path = Some(dir.path().join("core.sock")),
+        None,
+        Some(clock),
+    )
     .await;
     let caller = harness
         .connect(
@@ -115,7 +127,7 @@ async fn request_records_responses_stream_keeps_both_usage_parts_and_weekly_mete
             "x-symbiotic-request-id: audit-day-7\r\n",
         )
         .await;
-    let reset = Utc::now() + chrono::Duration::days(1);
+    let reset = header_at + chrono::Duration::days(1);
     let reply = responses_reply(91, reset.timestamp());
     let raw_headers: HashMap<_, _> = reply
         .headers
@@ -123,7 +135,13 @@ async fn request_records_responses_stream_keeps_both_usage_parts_and_weekly_mete
         .filter(|(k, _)| rate_header(k))
         .cloned()
         .collect();
+    let release_body = provider.hold_next_body();
     provider.next().await.reply.send(reply).ok().unwrap();
+    harness
+        .health_where(|h| !h["routes"][0]["rate_limits_seen_at"].is_null())
+        .await;
+    now.store(completed_at.timestamp_millis(), Ordering::SeqCst);
+    release_body.send(()).unwrap();
     assert_eq!(decoded(&read(caller).await).0, 200);
     let record = core.next().await;
     assert_eq!(
@@ -156,17 +174,18 @@ async fn request_records_responses_stream_keeps_both_usage_parts_and_weekly_mete
         record["meter"]["provider"],
         serde_json::to_value(raw_headers).unwrap()
     );
-    let observed_at =
-        DateTime::parse_from_rfc3339(record["meter"]["readings"][0]["read_at"].as_str().unwrap())
-            .unwrap();
-    assert!(observed_at <= DateTime::parse_from_rfc3339(record["time"].as_str().unwrap()).unwrap());
+    assert_eq!(record["time"], json!(completed_at));
+    assert!(header_at < completed_at);
+    for reading in record["meter"]["readings"].as_array().unwrap() {
+        assert_eq!(reading["read_at"], json!(header_at));
+    }
     assert_eq!(
         record["meter"]["readings"],
         json!([
-            {"name":"codex.primary","unit":"percent","used":12.0,"window_minutes":300,"read_at":observed_at},
-            {"name":"other.primary","unit":"percent","used":100.0,"window_minutes":10080,"read_at":observed_at},
-            {"name":"codex.secondary","unit":"percent","used":91.0,"window_minutes":10080,"limit":100.0,"resets_at":DateTime::from_timestamp(reset.timestamp(),0).unwrap(),"read_at":observed_at},
-            {"name":"codex.credits","unit":"credits","remaining":9809.4,"read_at":observed_at}
+            {"name":"codex.primary","unit":"percent","used":12.0,"window_minutes":300,"read_at":header_at},
+            {"name":"other.primary","unit":"percent","used":100.0,"window_minutes":10080,"read_at":header_at},
+            {"name":"codex.secondary","unit":"percent","used":91.0,"window_minutes":10080,"limit":100.0,"resets_at":DateTime::from_timestamp(reset.timestamp(),0).unwrap(),"read_at":header_at},
+            {"name":"codex.credits","unit":"credits","remaining":9809.4,"read_at":header_at}
         ])
     );
     assert!(record.get("refused").is_none());

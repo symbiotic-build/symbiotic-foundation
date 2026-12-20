@@ -87,6 +87,16 @@ fn invalid_reading_names_its_containing_list() {
         call(&mut store, "request.record", admission)["error"]["message"],
         "field meter.admission.readings.limit is missing or invalid"
     );
+
+    let mut missing_read_at = record("missing-admission-read-at", None);
+    let admitted_at = missing_read_at["time"].clone();
+    missing_read_at["meter"]["admission"] = json!({"time":admitted_at,"readings":[{
+        "name":"weekly","unit":"percent","used":10,"limit":100
+    }]});
+    assert_eq!(
+        call(&mut store, "request.record", missing_read_at)["error"]["message"],
+        "field meter.admission.readings.read_at is missing or invalid"
+    );
     assert!(events(&mut store).is_empty());
 }
 

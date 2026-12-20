@@ -140,6 +140,7 @@ struct Fixture {
     idle_timeout: Option<Duration>,
     base: String,
     incoming: mpsc::Receiver<Upstream>,
+    body_hold: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Fixture {
@@ -154,6 +155,7 @@ impl Fixture {
             idle_timeout: None,
             base: "http://127.0.0.1:1".into(),
             incoming,
+            body_hold: Arc::new(Mutex::new(None)),
             task: tokio::spawn(async move {
                 let _send = send;
                 std::future::pending::<()>().await;
@@ -167,6 +169,8 @@ impl Fixture {
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (send, incoming) = mpsc::channel(32);
+        let body_hold = Arc::new(Mutex::new(None::<oneshot::Receiver<()>>));
+        let pending_hold = body_hold.clone();
         let task = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             loop {
@@ -175,6 +179,7 @@ impl Fixture {
                         let (mut stream, _) = accepted.unwrap();
                         stream.set_nodelay(true).unwrap();
                         let send = send.clone();
+                        let pending_hold = pending_hold.clone();
                         tasks.spawn(async move {
                             let mut bytes = Vec::new();
                             while !bytes.ends_with(b"\r\n\r\n") { bytes.push(stream.read_u8().await.unwrap()); }
@@ -189,6 +194,11 @@ impl Fixture {
                             for (name, value) in reply.headers { head.push_str(&format!("{name}: {value}\r\n")); }
                             head.push_str("\r\n");
                             let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            let hold = pending_hold.lock().unwrap().take();
+                            if let Some(hold) = hold {
+                                let _ = hold.await;
+                            }
                             let _ = stream.write_all(&reply.body).await;
                         });
                     }
@@ -200,8 +210,14 @@ impl Fixture {
             idle_timeout: None,
             base,
             incoming,
+            body_hold,
             task,
         }
+    }
+    fn hold_next_body(&self) -> oneshot::Sender<()> {
+        let (release, hold) = oneshot::channel();
+        assert!(self.body_hold.lock().unwrap().replace(hold).is_none());
+        release
     }
     async fn next(&mut self) -> Upstream {
         tokio::time::timeout(Duration::from_secs(3), self.incoming.recv())
@@ -1189,6 +1205,7 @@ async fn stream_progress_can_exceed_the_idle_timeout_without_a_total_deadline() 
         idle_timeout: None,
         base,
         incoming,
+        body_hold: Arc::new(Mutex::new(None)),
         task,
     };
     let harness = Harness::start(&fixture, |_| {}).await;
@@ -1277,6 +1294,7 @@ async fn account_slot_stays_held_after_response_headers_until_the_stream_finishe
         idle_timeout: None,
         base,
         incoming,
+        body_hold: Arc::new(Mutex::new(None)),
         task,
     };
     let harness = Harness::start(&fixture, |c| c.passthrough.routes[0].max_in_flight = 1).await;
@@ -3313,6 +3331,7 @@ async fn chat_stream_fixture() -> (Fixture, mpsc::Sender<Vec<u8>>) {
             idle_timeout: None,
             base,
             incoming,
+            body_hold: Arc::new(Mutex::new(None)),
             task,
         },
         progress,
