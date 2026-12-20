@@ -1,7 +1,7 @@
 //! Native CLI session server and reverse MCP bridge for `symbiotic-gateway`.
 //!
 //! Accepts duplex HTTP/2 (`h2c`) `/agent/streams/harness` requests from `symbiotic-harness`
-//! (direct or tunneled through Spaceport control), delegates account concurrency and durable
+//! (direct or tunneled through a control relay), delegates account concurrency and durable
 //! cooldowns to `symbiotic-ai-runtime` (`AccountAdmission`), runs unmodified native CLIs
 //! (`agy acp`, `agy -p`, `claude -p`, `codex exec`), tunnels workspace tool calls via `McpRelay`,
 //! and records token/usage telemetry into `symbiotic-gateway`'s durable `outbox.sqlite` (`RequestRecord`).
@@ -77,7 +77,7 @@ pub struct CliConfig {
     pub max_connections: usize,
     /// Root directory for ephemeral `0700` per-run CLI working directories and temp files.
     pub runtime_root: PathBuf,
-    /// Optional outbound proxy (`http://`, `https://`, or Spaceport `unix:///abs/path`) inherited by CLI accounts unless overridden.
+    /// Optional outbound proxy (`http://`, `https://`, or `unix:///abs/path` Unix socket) inherited by CLI accounts unless overridden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy: Option<String>,
     /// Configured native CLI account pool entries.

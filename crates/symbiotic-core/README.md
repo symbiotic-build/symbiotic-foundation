@@ -27,8 +27,8 @@ severity, a safe default, the cost of delay and its escalation trail.
 - Text fields follow the House Rules question format: the prompt is the question
   heading, and each context sentence starts with `fact` or `assessment`.
 
-Producers: the Symbiotic runtime's question groups, and Mission Control's policy
-runner for the `ask` action. Consumer: Mission Control, which stores and delivers
+Producers: the runtime's question groups, and the operator decision inbox's policy
+runner for the `ask` action. Consumer: the decision inbox service, which stores and delivers
 decisions and wakes the sessions in `wakes` with the answer.
 
 `QuestionSeverity` (trivial, informational, decision, critical) rates a question.
@@ -42,14 +42,14 @@ or more than 64 characters fails to parse, so prompt and transcript text cannot
 ride in an event.
 
 Producers: source adapters for Warden, the Foundation model proxy, GitHub,
-session hooks, hosts and the build queue. Consumer: Mission Control's event
+session hooks, hosts and the build queue. Consumer: the decision inbox's event
 endpoint and policy runner.
 
 ## Naming conventions
 
 - Types are upper camel case nouns: `SystemEvent`, `DecisionEnvelope`.
 - Rust fields are lower snake case. Wire fields are lower camel case through
-  `#[serde(rename_all = "camelCase")]`, because Mission Control is TypeScript:
+  `#[serde(rename_all = "camelCase")]`, because the decision inbox consumer is TypeScript:
   `observed_at` is `observedAt`.
 - Enumeration values on the wire are lower snake case: `more_context`,
   `attached_repo`.

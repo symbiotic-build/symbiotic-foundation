@@ -1,10 +1,10 @@
 # Symbiotic Harness
 
-`symbiotic-harness` is the thin, credential-free worker CLI and library executed inside isolated Spaceport sandboxes (`POST /agent/streams/harness` over Unix socket HTTP/2 `h2c`). It carries zero outbound provider HTTP clients, TLS stacks, credentials, or SQLite state.
+`symbiotic-harness` is the thin, credential-free worker CLI and library executed inside isolated VM/container sandboxes (`POST /agent/streams/harness` over Unix socket HTTP/2 `h2c`). It carries zero outbound provider HTTP clients, TLS stacks, credentials, or SQLite state.
 
 ## Security & Workspace Boundary
 
-- **`--allow-shell` isolation:** OS-level containment depends on the outer Spaceport VM/container sandbox. Enable `--allow-shell` only inside isolated sandboxes; when omitted, `run_command` is disabled.
+- **`--allow-shell` isolation:** OS-level containment depends on the outer VM/container sandbox. Enable `--allow-shell` only inside isolated sandboxes; when omitted, `run_command` is disabled.
 - **`WorkspaceJail` (`--workspace`):** Canonicalizes the workspace root, blocks `..` traversal, NUL bytes, outside absolute paths, and symlink/dangling-symlink escapes.
 - **Worker MCP tools:**
   - `read_file` (2 MiB cap, optional 1-based `start_line`/`end_line`).
@@ -28,7 +28,7 @@ symbiotic-harness run \
   --prompt "Read hello.txt and summarize"
 ```
 
-Inside a Spaceport sandbox (where `control-host` overrides `x-symbiotic-run`):
+Inside a managed sandbox (where the control plane overrides `x-symbiotic-run`):
 
 ```sh
 symbiotic-harness run \

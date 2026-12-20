@@ -1,7 +1,7 @@
 //! Decision envelope: the one object that asks a person for anything.
 //!
 //! It merges the runtime's question group (recommendation, confidence and
-//! severity per question; unblock key) with Mission Control's question envelope
+//! severity per question; unblock key) with the decision inbox's question envelope
 //! (kind, why-now, evidence, options, safe default, cost of delay, audience,
 //! state). Text fields follow the House Rules question format.
 

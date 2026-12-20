@@ -1,6 +1,6 @@
 # Shared OpenAI-compatible chat transport
 
-RabbitHole needs thinking/effort settings and complete usage metadata while using
+A consumer application needs thinking/effort settings and complete usage metadata while using
 Memory's supported provider boundary. The existing Foundation adapter lacks those
 settings; Memory currently has a second HTTP encoder and decoder. That prevents
 one shared implementation from retaining response metadata consistently.

@@ -44,7 +44,7 @@ CSV formula-like cells receive a reported apostrophe prefix for spreadsheet use.
 Markdown cells are escaped; no Markdown parser or reversible conversion is claimed.
 
 For DOCX/XLSX/PDF, preserve original bytes first. Existing external parsers (for
-example SmartOffice's calamine worksheet mapping and PDF/document extraction)
+example an office app's calamine worksheet mapping and PDF/document extraction)
 remain format-specific: map selected sheets/paragraphs/text into the owning schema
 and declare formulas, layout, annotations, macros or other unsupported features
 as losses. No generic bundle decoder turns extracted text into lossless document

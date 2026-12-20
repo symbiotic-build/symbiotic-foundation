@@ -8,7 +8,6 @@
   "subject": { "provider": "deepseek" },
   "detail": { "status": 402, "reason": "insufficient_balance" },
   "evidenceRefs": [
-    "https://github.com/symbiotic-build/symbiotic-foundation/issues/195",
-    "https://github.com/symbiotic-build/warden/issues/662"
+    "https://github.com/symbiotic-build/symbiotic-foundation/issues/195"
   ]
 }

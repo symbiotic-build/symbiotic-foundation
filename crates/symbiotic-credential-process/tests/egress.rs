@@ -1804,7 +1804,7 @@ async fn regression_http_connect_failure_releases_spend_and_allows_bounded_retry
     tokio::time::timeout(Duration::from_secs(5), async {
         for classifier in [false, true] {
             let mut fixture = if classifier {
-                rabbithole_jev_fixture(None).await
+                consumer_profile_jev_fixture(None).await
             } else {
                 Fixture::new(200, "unused".into(), Duration::ZERO).await
             };
@@ -1816,7 +1816,7 @@ async fn regression_http_connect_failure_releases_spend_and_allows_bounded_retry
             fixture.config.routes[0].timeout_seconds = 1;
             let process = fixture.process().await;
             let (first, payload) = if classifier {
-                rabbithole_classify_attempt(&fixture)
+                consumer_profile_classify_attempt(&fixture)
             } else {
                 fixture.attempt("connect-failure", 1, 1)
             };
@@ -6432,7 +6432,7 @@ async fn jobs_finished_worker_failure_remains_visible_after_acknowledgement() {
 }
 
 #[tokio::test]
-async fn rabbithole_unset_settings_preserve_route_identity_and_job_reattachment() {
+async fn consumer_profile_unset_settings_preserve_route_identity_and_job_reattachment() {
     let fixture = Fixture::new(200, "reattached answer".into(), Duration::ZERO).await;
     let route = &fixture.config.routes[0];
     // This is the provider encoding before optional OpenAI settings existed.
@@ -6678,10 +6678,10 @@ async fn unset_thinking_retry_preserves_prechange_spend_binding_after_reopen() {
 }
 
 #[tokio::test]
-async fn rabbithole_jobs_preserve_canonical_completion_shapes() {
+async fn consumer_profile_jobs_preserve_canonical_completion_shapes() {
     for classify in [false, true] {
         let mut fixture = if classify {
-            rabbithole_jev_fixture(None).await
+            consumer_profile_jev_fixture(None).await
         } else {
             Fixture::with_http_response(
                 200,
@@ -6699,7 +6699,7 @@ async fn rabbithole_jobs_preserve_canonical_completion_shapes() {
         fixture.config.routes[0].provider_request_limit = None;
         let process = fixture.process().await;
         let (admission, payload) = if classify {
-            rabbithole_classify_attempt(&fixture)
+            consumer_profile_classify_attempt(&fixture)
         } else {
             fixture.attempt("direct-shape", 1, 1)
         };
@@ -6759,7 +6759,7 @@ async fn rabbithole_jobs_preserve_canonical_completion_shapes() {
 }
 
 #[tokio::test]
-async fn rabbithole_deepseek_settings_reach_wire_only_when_configured() {
+async fn consumer_profile_deepseek_settings_reach_wire_only_when_configured() {
     for configured in [false, true] {
         let mut fixture = Fixture::new(200, "answer".into(), Duration::ZERO).await;
         if configured {
@@ -6791,7 +6791,7 @@ async fn rabbithole_deepseek_settings_reach_wire_only_when_configured() {
 }
 
 #[tokio::test]
-async fn rabbithole_chat_finish_reasons_survive_in_process_and_recovery() {
+async fn consumer_profile_chat_finish_reasons_survive_in_process_and_recovery() {
     for (anthropic, reason, expected) in [
         (false, "stop", "stop"),
         (false, "length", "length"),
@@ -6865,7 +6865,7 @@ async fn rabbithole_chat_finish_reasons_survive_in_process_and_recovery() {
     }
 }
 
-async fn rabbithole_jev_fixture(gate: Option<Arc<tokio::sync::Semaphore>>) -> Fixture {
+async fn consumer_profile_jev_fixture(gate: Option<Arc<tokio::sync::Semaphore>>) -> Fixture {
     let body = serde_json::json!({"model":"test-model", "id":"classification-fixture", "created":1789603200, "answers":{
         "continue":{"type":"noul","noul":0.1200},
         "parent":{"type":"choice","choice":"none","probabilities":{"previous":0.25,"none":0.75}},
@@ -6889,7 +6889,7 @@ async fn rabbithole_jev_fixture(gate: Option<Arc<tokio::sync::Semaphore>>) -> Fi
     fixture
 }
 
-fn rabbithole_classify_attempt(fixture: &Fixture) -> (SignedAttempt, ProviderPayload) {
+fn consumer_profile_classify_attempt(fixture: &Fixture) -> (SignedAttempt, ProviderPayload) {
     let request = ClassifyRequest::new(
         serde_json::from_value(serde_json::json!({"lines":{"m000":{"text":"hello","seconds_since_previous":12,"weight":0.25}}})).unwrap(),
         vec![
@@ -6917,10 +6917,10 @@ fn rabbithole_classify_attempt(fixture: &Fixture) -> (SignedAttempt, ProviderPay
 }
 
 #[tokio::test]
-async fn rabbithole_classification_charges_once_and_recovers_typed_answers() {
-    let fixture = rabbithole_jev_fixture(None).await;
+async fn consumer_profile_classification_charges_once_and_recovers_typed_answers() {
+    let fixture = consumer_profile_jev_fixture(None).await;
     let process = fixture.process().await;
-    let (admission, payload) = rabbithole_classify_attempt(&fixture);
+    let (admission, payload) = consumer_profile_classify_attempt(&fixture);
     let granted = permit(&process, &admission).await;
     let result = dispatched(
         exchange(
@@ -6972,8 +6972,9 @@ async fn rabbithole_classification_charges_once_and_recovers_typed_answers() {
 }
 
 #[tokio::test]
-async fn rabbithole_classification_crash_never_resends_or_charges_again() {
-    let fixture = rabbithole_jev_fixture(Some(Arc::new(tokio::sync::Semaphore::new(0)))).await;
+async fn consumer_profile_classification_crash_never_resends_or_charges_again() {
+    let fixture =
+        consumer_profile_jev_fixture(Some(Arc::new(tokio::sync::Semaphore::new(0)))).await;
     let config = fixture.dir.path().join("config.json");
     std::fs::write(&config, serde_json::to_vec(&fixture.config).unwrap()).unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -7002,7 +7003,7 @@ async fn rabbithole_classification_crash_never_resends_or_charges_again() {
         wait_for_child_startup(&mut child, || exchange_client(&client, publish_revision(1))).await,
         Reply::GrantRevisionPublished
     ));
-    let (admission, payload) = rabbithole_classify_attempt(&fixture);
+    let (admission, payload) = consumer_profile_classify_attempt(&fixture);
     let Reply::Permit(grant) =
         exchange_client(&client, Operation::IssuePermit(admission.clone().into()))
             .await
@@ -7042,8 +7043,8 @@ async fn rabbithole_classification_crash_never_resends_or_charges_again() {
 }
 
 #[tokio::test]
-async fn rabbithole_classification_validation_precedes_consumption() {
-    let fixture = rabbithole_jev_fixture(None).await;
+async fn consumer_profile_classification_validation_precedes_consumption() {
+    let fixture = consumer_profile_jev_fixture(None).await;
     let process = fixture.process().await;
     for (invocation, questions) in [
         ("empty", vec![]),
@@ -7082,10 +7083,10 @@ async fn rabbithole_classification_validation_precedes_consumption() {
 }
 
 #[tokio::test]
-async fn rabbithole_classification_jobs_reuse_runner_and_strip_raw_response() {
-    let fixture = rabbithole_jev_fixture(None).await;
+async fn consumer_profile_classification_jobs_reuse_runner_and_strip_raw_response() {
+    let fixture = consumer_profile_jev_fixture(None).await;
     let client = InProcessEgressClient::new(fixture.process().await);
-    let (signed, payload) = rabbithole_classify_attempt(&fixture);
+    let (signed, payload) = consumer_profile_classify_attempt(&fixture);
     let mut attempt = signed.attempt;
     attempt.job_queue = Some(jobs_scope().queue);
     let input = EnqueueJob {
@@ -7207,7 +7208,7 @@ async fn route_byte_defaults_and_overrides_work_in_process() {
 }
 
 #[tokio::test]
-async fn rabbithole_usage_metadata_round_trips_in_process_and_recovery() {
+async fn consumer_profile_usage_metadata_round_trips_in_process_and_recovery() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for anthropic in [false, true] {
             let body = if anthropic {
@@ -7255,7 +7256,7 @@ async fn rabbithole_usage_metadata_round_trips_in_process_and_recovery() {
 }
 
 #[tokio::test]
-async fn rabbithole_failure_classes_round_trip_in_process_and_recovery() {
+async fn consumer_profile_failure_classes_round_trip_in_process_and_recovery() {
     tokio::time::timeout(Duration::from_secs(30), async {
         for anthropic in [false, true] {
             for (http_status, delay, expected) in [
@@ -7314,12 +7315,12 @@ async fn rabbithole_failure_classes_round_trip_in_process_and_recovery() {
 }
 
 #[tokio::test]
-async fn rabbithole_classification_usage_metadata_survives_projection() {
+async fn consumer_profile_classification_usage_metadata_survives_projection() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let fixture = rabbithole_jev_fixture(None).await;
+        let fixture = consumer_profile_jev_fixture(None).await;
         let process = fixture.process().await;
         let client = InProcessEgressClient::new(process.clone());
-        let (admission, payload) = rabbithole_classify_attempt(&fixture);
+        let (admission, payload) = consumer_profile_classify_attempt(&fixture);
         let granted = permit(&process, &admission).await;
         let result = dispatched(
             exchange_client(&client, inject(admission, payload, granted))
@@ -7346,7 +7347,7 @@ async fn rabbithole_classification_usage_metadata_survives_projection() {
 }
 
 #[tokio::test]
-async fn rabbithole_response_identity_without_token_usage_recovers() {
+async fn consumer_profile_response_identity_without_token_usage_recovers() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let body = serde_json::json!({"id":"response-fixture","model":"test-model","created":1789603200,
             "choices":[{"message":{"content":"answer"},"finish_reason":"stop"}]});
@@ -7493,7 +7494,7 @@ async fn regression_egress_classification_rejects_cache_contradictions() {
         let mut fixture = Fixture::with_http_response(200,body.to_string(),Duration::ZERO,"0",true,false).await;
         fixture.config.routes[0].provider = RouteProvider::JevClassifier {operator:"test".into()};
         let process = fixture.process().await;
-        let (admission,payload) = rabbithole_classify_attempt(&fixture);
+        let (admission,payload) = consumer_profile_classify_attempt(&fixture);
         let granted = permit(&process,&admission).await;
         let result = dispatched(exchange(&process,inject(admission,payload,granted)).await.unwrap());
         assert_eq!(result.error,Some(EgressError::Provider {status:None}));
@@ -7719,7 +7720,7 @@ async fn regression_answer_recovery_direct_never_writes_answers_or_usage_text() 
                 }
                 let process = fixture.process().await;
                 let (mut admission, payload) = if classify {
-                    rabbithole_classify_attempt(&fixture)
+                    consumer_profile_classify_attempt(&fixture)
                 } else {
                     fixture.attempt("answer-recovery", 1, 1)
                 };
@@ -7822,7 +7823,7 @@ async fn regression_answer_recovery_jobs_never_write_paid_results() {
             let client = InProcessEgressClient::new(fixture.process().await);
             let mut input = queued(&fixture, "no-answer-job");
             if classify {
-                let (_, payload) = rabbithole_classify_attempt(&fixture);
+                let (_, payload) = consumer_profile_classify_attempt(&fixture);
                 input.payload = payload;
                 input.admission.attempt.input_digest = input.payload.digest().unwrap();
                 input.admission = AdmissionKey::new(KEY.to_vec())
@@ -7927,7 +7928,7 @@ async fn regression_answer_recovery_crash_after_answer_before_consumption() {
             Reply::GrantRevisionPublished
         ));
         let (admission, payload) = if classify {
-            rabbithole_classify_attempt(&fixture)
+            consumer_profile_classify_attempt(&fixture)
         } else {
             fixture.attempt("lost-answer", 1, 1)
         };
@@ -8009,7 +8010,7 @@ async fn request_budget_call(
     different_input: bool,
 ) -> DispatchResult {
     let (signed, mut payload) = if classify {
-        rabbithole_classify_attempt(fixture)
+        consumer_profile_classify_attempt(fixture)
     } else {
         fixture.attempt(invocation, 1, 1)
     };

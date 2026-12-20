@@ -70,7 +70,7 @@ type Result<T> = std::result::Result<T, GatewayError>;
 pub struct PassthroughConfig {
     /// Socket in a provisioned owner-only directory.
     pub socket_path: PathBuf,
-    /// Optional Spaceport Unix HTTP CONNECT socket for all routes.
+    /// Optional Unix HTTP CONNECT egress socket for all routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy: Option<String>,
     /// Optional separate socket for a forwarder with trusted run identities.

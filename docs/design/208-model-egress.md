@@ -3,7 +3,7 @@ status: implemented
 ---
 # WP14 credential dispatch
 
-Implemented locally for symbiotic-sh/symbiotic-memory#208 from the operator-authorized
+Implemented locally for the private memory repository issue #208 from the operator-authorized
 Memory design 137 revision 8 §§7.2 and 12. The current schema, integration order,
 security boundary, deployment and evidence are in
 [model egress architecture](../architecture/model-egress.md).
@@ -19,4 +19,4 @@ No additional model scheduler or persistent response cache was added.
 The [v2 recovery protocol](../architecture/model-egress.md#same-attempt-recovery-v2)
 supports same-attempt attachment and status lookup after lost replies. It replaces
 v1 without aliases. Memory client adoption is tracked by
-[symbiotic-memory#208](https://github.com/symbiotic-sh/symbiotic-memory/issues/208).
+the private memory repository issue #208.

@@ -2794,7 +2794,7 @@ mod tests {
     }
 
     #[test]
-    fn rabbithole_jev_encoder_enforces_exact_wire_bound_and_excludes_local_metadata() {
+    fn consumer_profile_jev_encoder_enforces_exact_wire_bound_and_excludes_local_metadata() {
         let request = request(vec![route_question(), goal_question()]);
         let body = jev_classify_body("test-model", &request, None).unwrap();
         assert_eq!(

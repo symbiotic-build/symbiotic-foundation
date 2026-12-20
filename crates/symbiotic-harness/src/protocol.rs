@@ -1,6 +1,6 @@
 //! Duplex HTTP/2 NDJSON wire contract between `symbiotic-harness` and
 //! `symbiotic-gateway` CLI sessions over `/agent/streams/harness`.
-//! Wire-compatible with `spaceport-core::http::harness`.
+//! Wire-compatible with the host harness HTTP/2 endpoint.
 
 use crate::{HarnessError, Result};
 use serde::{Deserialize, Serialize};
@@ -162,7 +162,7 @@ pub fn validate_model_id(model: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate Spaceport machine or run identity header value (`1..=64` `[A-Za-z0-9._-]`).
+/// Validate machine or run identity header value (`1..=64` `[A-Za-z0-9._-]`).
 pub fn valid_identity(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value

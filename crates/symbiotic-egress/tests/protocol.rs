@@ -526,7 +526,7 @@ mod clients {
 }
 
 #[test]
-fn rabbithole_outputs_round_trip_finish_reasons_and_classification_numbers() {
+fn consumer_profile_outputs_round_trip_finish_reasons_and_classification_numbers() {
     for output in [
         serde_json::json!({"kind":"chat", "text":"partial", "finish_reason":"length"}),
         serde_json::json!({"kind":"chat", "text":"answer", "finish_reason":"stop"}),
@@ -545,7 +545,7 @@ fn rabbithole_outputs_round_trip_finish_reasons_and_classification_numbers() {
 }
 
 #[test]
-fn rabbithole_classification_payload_preserves_numeric_state_and_digest() {
+fn consumer_profile_classification_payload_preserves_numeric_state_and_digest() {
     let state = serde_json::from_str(r#"{"count":12,"fraction":0.1200,"nested":[{"value":0.25}]}"#)
         .unwrap();
     let payload = ProviderPayload::Classify(ClassifyRequest::new(

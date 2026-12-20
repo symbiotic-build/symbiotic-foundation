@@ -58,7 +58,7 @@ retains `credential-process.lock` so a gateway and typed credential process cann
 open the same state directory concurrently. Provision owner-only socket parent
 directories (`0700`) for `passthrough.socket_path` and direct single-user
 `cli.socket_path` (`group_readable: false`); for cross-user listeners
-(`passthrough.forwarder.socket_path` and Spaceport-forwarded `cli.socket_path`
+(`passthrough.forwarder.socket_path` and relay-forwarded `cli.socket_path`
 with `group_readable: true`), provision a `0750` (or Linux setgid `02750` when
 directory and process groups differ) group-accessible directory as documented in
 [Forwarder socket](#forwarder-socket) and

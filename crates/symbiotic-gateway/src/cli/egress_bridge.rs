@@ -1,4 +1,4 @@
-//! Loopback HTTP CONNECT bridge translating `HTTPS_PROXY` into a Spaceport per-exit Unix socket.
+//! Loopback HTTP CONNECT bridge translating `HTTPS_PROXY` into a per-exit Unix egress socket.
 
 use base64::Engine as _;
 use std::{
@@ -21,7 +21,7 @@ const MAX_TUNNELS: usize = 64;
 const EGRESS_ROUTE_HEADER: &str = "spaceport-egress-route";
 
 /// Parse an `egress_proxy` string as either an HTTP(S) proxy URL (`Ok(None)`)
-/// or a `unix:///abs/path` Spaceport egress socket (`Ok(Some(path))`).
+/// or a `unix:///abs/path` Unix egress socket (`Ok(Some(path))`).
 pub fn parse_unix_proxy_url(raw: &str) -> Result<Option<PathBuf>, String> {
     if let Some(path) = raw.strip_prefix("unix://") {
         if !path.starts_with('/')
@@ -61,10 +61,10 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Format a Spaceport `spaceport-egress-route` header (`<= 64` bytes) for a valid CLI family.
+/// Format a `spaceport-egress-route` header (`<= 64` bytes) for a valid CLI family.
 ///
 /// Families up to 60 bytes preserve `cli-<family>` verbatim; 61–64 byte families map
-/// deterministically to a 64-byte `cli-<prefix43>-<fnv1a_16hex>` route token so Spaceport's
+/// deterministically to a 64-byte `cli-<prefix43>-<fnv1a_16hex>` route token so the egress proxy's
 /// 64-byte limit never rejects valid 64-character families.
 pub(crate) fn format_cli_route_label(family: &str) -> Result<String, String> {
     if !symbiotic_harness::protocol::valid_family(family) {
