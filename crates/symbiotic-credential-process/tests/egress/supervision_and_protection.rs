@@ -215,7 +215,7 @@ async fn regression_supervised_credential_parent_exits_on_child_startup_failure(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "supervised_credential_parent_entrypoint",
+                "supervision_and_protection::supervised_credential_parent_entrypoint",
                 "--nocapture",
             ])
             .env(
@@ -258,7 +258,7 @@ async fn supervision_credential_child_exits_when_app_is_killed() {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "supervised_credential_parent_entrypoint",
+                "supervision_and_protection::supervised_credential_parent_entrypoint",
                 "--nocapture",
             ])
             .env("CREDENTIAL_PARENT_CONFIG", &config)
@@ -389,7 +389,11 @@ async fn supervision_engine_restart_consumes_saved_completion_without_second_pay
         move || {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
-                .args(["--exact", "supervised_engine_entrypoint", "--nocapture"])
+                .args([
+                    "--exact",
+                    "supervision_and_protection::supervised_engine_entrypoint",
+                    "--nocapture",
+                ])
                 .env("SUPERVISED_ENGINE_DIR", &dir)
                 .stdout(std::process::Stdio::null());
             command
@@ -583,7 +587,7 @@ async fn protection_refusal_aborts_embedded_and_executable_startup_before_protec
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "protection_refusal_embedded_entrypoint",
+                "supervision_and_protection::protection_refusal_embedded_entrypoint",
                 "--nocapture",
             ])
             .env("PROTECTED_READ_PROBE", &config_path)
@@ -605,7 +609,7 @@ async fn protection_refusal_aborts_embedded_and_executable_startup_before_protec
                 command
                     .args([
                         "--exact",
-                        "protection_refusal_embedded_entrypoint",
+                        "supervision_and_protection::protection_refusal_embedded_entrypoint",
                         "--nocapture",
                     ])
                     .env("REFUSED_PROCESS_CONFIG", &config_json);

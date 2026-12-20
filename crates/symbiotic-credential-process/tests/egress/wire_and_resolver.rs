@@ -716,7 +716,11 @@ async fn resolver_panic_child() {
 
 fn assert_resolver_panic_is_redacted(mode: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "resolver_panic_child", "--nocapture"])
+        .args([
+            "--exact",
+            "wire_and_resolver::resolver_panic_child",
+            "--nocapture",
+        ])
         .env("RESOLVER_PANIC_TEST", mode)
         .env("RUST_BACKTRACE", "1")
         .output()
