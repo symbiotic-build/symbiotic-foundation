@@ -552,3 +552,70 @@ async fn waiting_ids(harness: &Harness, ids: &[&str]) {
         })
         .await;
 }
+
+#[test]
+fn vault_socket_source_validates_and_loads() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let socket_dir = dir.path().join("vault");
+    fs::create_dir(&socket_dir).unwrap();
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket_path = socket_dir.join("entry.sock");
+    let source = SecretSource::VaultSocket {
+        socket_path: socket_path.clone(),
+        credential_name: "entry".into(),
+    };
+    let encoded = serde_json::to_value(&source).unwrap();
+    assert_eq!(encoded["backend"], "vault_socket");
+    assert_eq!(format!("{source:?}"), "VaultSocket { .. }");
+    let decoded: SecretSource = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+    let mut unexpected = encoded;
+    unexpected["extra"] = json!(true);
+    assert!(serde_json::from_value::<SecretSource>(unexpected).is_err());
+
+    let mut conf = config(dir.path());
+    conf.passthrough.routes[0].secret = source.clone();
+    assert!(super::validate(&conf).is_ok());
+    for name in [".", "..", "bad/name", "bad name"] {
+        conf.passthrough.routes[0].secret = SecretSource::VaultSocket {
+            socket_path: socket_path.clone(),
+            credential_name: name.into(),
+        };
+        assert!(super::validate(&conf).is_err());
+    }
+    conf.passthrough.routes[0].secret = source.clone();
+    conf.passthrough.health_path = Some(socket_path.clone());
+    assert!(super::validate(&conf).is_err());
+    conf.passthrough.health_path = Some(dir.path().join("health.json"));
+    conf.passthrough.forwarder = Some(ForwarderConfig {
+        socket_path: socket_path.clone(),
+        peer_uid: 1,
+        tenant: "tenant".into(),
+    });
+    assert!(super::validate(&conf).is_err());
+    conf.passthrough.forwarder = None;
+    conf.passthrough.routes[0].secret = SecretSource::VaultSocket {
+        socket_path: "relative.sock".into(),
+        credential_name: "entry".into(),
+    };
+    assert!(super::validate(&conf).is_err());
+
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut body = vec![0; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut body).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request, json!({"version":1,"credential_id":"entry"}));
+        stream.write_all(&9u32.to_be_bytes()).unwrap();
+        stream.write_all(b"fake-key!").unwrap();
+    });
+    crate::protect_process().unwrap();
+    assert_eq!(&*source.load(64).unwrap(), b"fake-key!");
+    server.join().unwrap();
+}

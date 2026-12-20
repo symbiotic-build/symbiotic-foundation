@@ -825,7 +825,7 @@ Child-process admission keys and authenticated provider routes use:
 {"backend":"owner_only_file","path":"/private/egress/provider-key"}
 ```
 
-Vault socket routes and admission keys use `{"backend":"vault_socket","socket_path":"/private/egress/vault.sock","credential_name":"entry"}`.
+Vault socket routes (including gateway passthrough static routes) and admission keys use `{"backend":"vault_socket","socket_path":"/private/egress/vault.sock","credential_name":"entry"}`; credential names follow `symbiotic_authz::Identifier` and exclude standalone `.` and `..`.
 
 Keyless provider routes use:
 

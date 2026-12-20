@@ -1583,15 +1583,18 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
+ "symbiotic-authz",
  "symbiotic-core",
  "symbiotic-model",
  "symbiotic-queue",
  "symbiotic-queue-sqlite",
  "symbiotic-trace",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
 ]

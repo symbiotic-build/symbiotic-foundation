@@ -47,7 +47,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let bytes = SecretSource::OwnerOnlyFile { path: path.into() }.load(1024 * 1024)?;
     let config: GatewayConfig = serde_json::from_slice(&bytes).map_err(
-        |_| "invalid configuration: supported secret backends are `owner_only_file` and `login_file`",
+        |_| "invalid configuration: supported secret backends are `owner_only_file`, `login_file`, and `vault_socket`",
     )?;
     symbiotic_core::logging::init(config.log.as_deref())?;
     let process = Gateway::open(config)?;

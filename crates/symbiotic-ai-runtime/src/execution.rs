@@ -1,10 +1,12 @@
 //! Explicit invocation execution and durable recovery, independent of telemetry.
+use crate::authz::{AuthzDenial, InvocationAuthorization, authorize_invocation};
 use crate::{
     AccountSharingKey, BindingIdentity, ChatProvider, ChatRequest, ChatResponse,
     ClassifierProvider, ClassifyRequest, ClassifyResponse, EmbeddingProvider, EmbeddingRequest,
     EmbeddingResponse, ModelBinding, ModelError, RerankProvider, RerankRequest, RerankResponse,
     Runtime, SpendReceipt, SpendReceiptRef, SpendState, account_scope,
 };
+use symbiotic_authz::Capability;
 use symbiotic_core::DiagnosticCode;
 
 /// Durable status of one accepted provider attempt.
@@ -60,6 +62,17 @@ impl std::error::Error for ExecutionError {
     }
 }
 
+/// Authorization refusal or a subsequent runtime execution failure.
+#[derive(Debug, thiserror::Error)]
+pub enum AuthorizedExecutionError {
+    /// Admission refused before provider or spend work.
+    #[error("{0}")]
+    Denied(#[source] AuthzDenial),
+    /// Execution failed after successful admission.
+    #[error("{0}")]
+    Execution(#[source] ExecutionError),
+}
+
 macro_rules! execute {
     ($name:ident, $bind:ident, $call:ident, $trait:ident, $request:ty, $response:ty, $doc:literal) => {
         #[doc = $doc]
@@ -102,6 +115,40 @@ macro_rules! execute {
 }
 
 impl Runtime {
+    /// Authorize a tenant-bound chat invocation before any provider or spend work.
+    pub async fn execute_chat_authorized<P>(
+        &self,
+        auth: InvocationAuthorization<'_>,
+        binding: ModelBinding<P>,
+        invocation: impl Into<String>,
+        request: ChatRequest,
+    ) -> Result<ExecutionResult<ChatResponse>, AuthorizedExecutionError>
+    where
+        P: ChatProvider + Clone + 'static,
+    {
+        authorize_invocation(auth).map_err(AuthorizedExecutionError::Denied)?;
+        if auth.required != Capability::ModelInvoke {
+            return Err(AuthorizedExecutionError::Denied(
+                AuthzDenial::MissingCapability,
+            ));
+        }
+        let identity = binding
+            .identity
+            .as_ref()
+            .filter(|identity| identity.is_valid())
+            .ok_or(AuthorizedExecutionError::Denied(
+                AuthzDenial::InvalidBindingIdentity,
+            ))?;
+        if identity.tenant.0 != auth.expected_tenant.as_str() {
+            return Err(AuthorizedExecutionError::Denied(
+                AuthzDenial::TenantMismatch,
+            ));
+        }
+        self.execute_chat(binding, invocation, request)
+            .await
+            .map_err(AuthorizedExecutionError::Execution)
+    }
+
     /// Discover an accepted attempt by its explicit logical invocation after a
     /// lost reply or process restart. Identity and sharing must match the binding
     /// used for execution. The host supplies authenticated account authority.

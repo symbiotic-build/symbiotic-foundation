@@ -22,6 +22,11 @@ pub enum LoginFamily {
 pub enum SecretSource {
     /// Exact owner-only file, opened without following its final symlink.
     OwnerOnlyFile { path: PathBuf },
+    /// Owner-only Unix socket serving one named credential.
+    VaultSocket {
+        socket_path: PathBuf,
+        credential_name: String,
+    },
     /// Renewable subscription store.
     LoginFile {
         /// Owner-only versioned store.
@@ -35,6 +40,7 @@ impl fmt::Debug for SecretSource {
         match self {
             Self::OwnerOnlyFile { .. } => f.write_str("OwnerOnlyFile { .. }"),
             Self::LoginFile { .. } => f.write_str("LoginFile { .. }"),
+            Self::VaultSocket { .. } => f.write_str("VaultSocket { .. }"),
         }
     }
 }
@@ -47,6 +53,15 @@ impl SecretSource {
         let bytes = match self {
             Self::OwnerOnlyFile { path } => read_private_file(path, max_bytes)?,
             Self::LoginFile { .. } => return Err(GatewayError::CredentialUnavailable),
+            Self::VaultSocket {
+                socket_path,
+                credential_name,
+            } => symbiotic_ai_runtime::vault_socket::read_vault_socket(
+                socket_path,
+                credential_name,
+                max_bytes,
+            )
+            .map_err(|_| GatewayError::CredentialUnavailable)?,
         };
         if bytes.is_empty() || bytes.len() > max_bytes {
             return Err(GatewayError::CredentialUnavailable);

@@ -13,6 +13,7 @@ chrono.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 rusqlite.workspace = true
+symbiotic-authz = { path = "../symbiotic-authz" }
 symbiotic-core = { path = "../symbiotic-core" }
 symbiotic-model = { path = "../symbiotic-model" }
 symbiotic-queue = { path = "../symbiotic-queue" }
@@ -20,8 +21,12 @@ symbiotic-queue = { path = "../symbiotic-queue" }
 # `symbiotic-credential-process` link SQLite; the model/queue contracts do not.
 symbiotic-queue-sqlite = { path = "../symbiotic-queue-sqlite" }
 symbiotic-trace = { path = "../symbiotic-trace" }
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

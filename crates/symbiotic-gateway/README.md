@@ -49,7 +49,9 @@ may be empty only when `passthrough.health_path` is unset, e.g. when `cli` is th
 active listener). Routes retain their
 method/path bindings, destinations, secret sources, stream dialects, header
 allowlists, byte limits, account policies, retry settings, balance polling and new-session settings. Secret backends are
-`owner_only_file` and `login_file`. See the
+`owner_only_file`, `login_file`, and opt-in `vault_socket`. The vault socket
+requires an absolute path, an owner-only socket and directory, and a validated
+credential name. See the
 [passthrough contract](../../docs/architecture/model-egress.md#passthrough-routes-and-login-accounts)
 for the route fields and validation rules.
 

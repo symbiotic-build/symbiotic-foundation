@@ -149,7 +149,7 @@ pub struct PassthroughRoute {
     /// Optional override of `passthrough.egress_proxy` for this route and login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy: Option<String>,
-    /// Renewable login or exact static key file.
+    /// Renewable login, exact static key file, or vault socket.
     pub secret: SecretSource,
     /// Supported response event dialect.
     pub stream: StreamDialect,
@@ -298,6 +298,7 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
                     SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } => {
                         path
                     }
+                    SecretSource::VaultSocket { socket_path, .. } => socket_path,
                 }))
                 .any(|p| p == &f.socket_path)
             || f.tenant.trim().is_empty()
@@ -328,14 +329,20 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
     if let Some(health) = &pass.health_path {
         let sources = pass.routes.iter().map(|r| &r.secret);
         for source in sources {
-            let (SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path }) =
-                source;
-            let mut fence = path.as_os_str().to_owned();
-            fence.push(".renewal");
-            let mut lock = path.as_os_str().to_owned();
-            lock.push(".lock");
-            if health == path || health.as_os_str() == fence || health.as_os_str() == lock {
-                return Err(GatewayError::InvalidRequest);
+            match source {
+                SecretSource::VaultSocket { socket_path, .. } if health == socket_path => {
+                    return Err(GatewayError::InvalidRequest);
+                }
+                SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } => {
+                    let mut fence = path.as_os_str().to_owned();
+                    fence.push(".renewal");
+                    let mut lock = path.as_os_str().to_owned();
+                    lock.push(".lock");
+                    if health == path || health.as_os_str() == fence || health.as_os_str() == lock {
+                        return Err(GatewayError::InvalidRequest);
+                    }
+                }
+                SecretSource::VaultSocket { .. } => {}
             }
         }
         if health.starts_with(&config.state_dir) {
@@ -426,8 +433,18 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
         {
             return Err(GatewayError::InvalidRequest);
         }
-        if !matches!(&route.secret, SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } if path.is_absolute())
-        {
+        if !match &route.secret {
+            SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } => {
+                path.is_absolute()
+            }
+            SecretSource::VaultSocket {
+                socket_path,
+                credential_name,
+            } => {
+                socket_path.is_absolute()
+                    && symbiotic_ai_runtime::vault_socket::valid_credential_name(credential_name)
+            }
+        } {
             return Err(GatewayError::InvalidRequest);
         }
         let scope = symbiotic_ai_runtime::account_scope(
@@ -557,7 +574,7 @@ impl Passthrough {
                     };
                     Credential::Login(entry.2.clone())
                 }
-                SecretSource::OwnerOnlyFile { .. } => {
+                SecretSource::OwnerOnlyFile { .. } | SecretSource::VaultSocket { .. } => {
                     let bytes = config_route.secret.load(config.max_secret_bytes)?;
                     let key = SecretValue::new(
                         std::str::from_utf8(&bytes)
