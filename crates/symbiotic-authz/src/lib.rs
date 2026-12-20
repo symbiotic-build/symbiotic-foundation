@@ -1,4 +1,6 @@
 //! Engine-independent authorization identity, capabilities, and approval records.
+//! Canonical tokens contain 1..=128 tenant or 1..=256 other printable ASCII bytes,
+//! without whitespace, controls, `/`, or `\`, for safe Cedar UIDs, socket/filesystem paths, and logs.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -20,28 +22,33 @@ pub enum AuthzError {
     /// Grant revision must be positive or cannot advance.
     #[error("invalid grant revision")]
     InvalidRevision,
-    /// Approval expiry must be positive.
+    /// Approval issuance and expiry must form a positive ordered window.
     #[error("invalid approval expiry")]
     InvalidExpiry,
     /// Approval scope or minimum revision does not match.
     #[error("approval scope mismatch")]
     ApprovalMismatch,
+    /// Approval has not yet become active.
+    #[error("approval not yet active")]
+    ApprovalNotYetActive,
     /// Approval has expired.
     #[error("approval expired")]
     ApprovalExpired,
 }
 
+/// Accept 1..=maximum printable ASCII bytes except whitespace, `/`, and `\`.
 fn valid_identifier(value: &str, maximum: usize) -> bool {
     !value.is_empty()
         && value.len() <= maximum
-        && !value
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b'\\')
 }
 
 macro_rules! identifier {
     ($name:ident, $maximum:expr) => {
-        #[doc = concat!("Validated ", stringify!($name), " value.")]
+        #[doc = concat!("Validated ", stringify!($name), " token: 1..=", $maximum,
+            " printable ASCII bytes excluding whitespace, `/`, and `\\`; safe in Cedar UIDs, socket/filesystem paths, and logs.")]
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
@@ -360,11 +367,12 @@ pub struct Approval {
     action: PrivilegedAction,
     target: Identifier,
     grant_revision: GrantRevision,
+    issued_at_unix_secs: NonZeroU64,
     expires_at_unix_secs: NonZeroU64,
 }
 
 impl Approval {
-    /// Construct a human-approved, positive-expiry record.
+    /// Construct a human approval with a positive, ordered issuance window.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: Identifier,
@@ -374,13 +382,19 @@ impl Approval {
         action: PrivilegedAction,
         target: Identifier,
         grant_revision: GrantRevision,
+        issued_at_unix_secs: u64,
         expires_at_unix_secs: u64,
     ) -> Result<Self, AuthzError> {
         if !matches!(approved_by, Principal::User(_)) {
             return Err(AuthzError::InvalidPrincipal);
         }
+        let issued_at_unix_secs =
+            NonZeroU64::new(issued_at_unix_secs).ok_or(AuthzError::InvalidExpiry)?;
         let expires_at_unix_secs =
             NonZeroU64::new(expires_at_unix_secs).ok_or(AuthzError::InvalidExpiry)?;
+        if issued_at_unix_secs >= expires_at_unix_secs {
+            return Err(AuthzError::InvalidExpiry);
+        }
         Ok(Self {
             id,
             tenant,
@@ -389,11 +403,12 @@ impl Approval {
             action,
             target,
             grant_revision,
+            issued_at_unix_secs,
             expires_at_unix_secs,
         })
     }
 
-    /// Check scope, minimum grant revision, and strict expiry.
+    /// Check scope, minimum grant revision, and the half-open issuance window.
     pub fn verify(
         &self,
         tenant: &TenantId,
@@ -410,6 +425,9 @@ impl Approval {
             || self.grant_revision < min_revision
         {
             return Err(AuthzError::ApprovalMismatch);
+        }
+        if now_unix_secs < self.issued_at_unix_secs.get() {
+            return Err(AuthzError::ApprovalNotYetActive);
         }
         if now_unix_secs >= self.expires_at_unix_secs.get() {
             return Err(AuthzError::ApprovalExpired);
@@ -444,6 +462,10 @@ impl Approval {
     pub fn grant_revision(&self) -> GrantRevision {
         self.grant_revision
     }
+    /// Issuance as Unix seconds.
+    pub fn issued_at_unix_secs(&self) -> u64 {
+        self.issued_at_unix_secs.get()
+    }
     /// Expiry as Unix seconds.
     pub fn expires_at_unix_secs(&self) -> u64 {
         self.expires_at_unix_secs.get()
@@ -462,6 +484,7 @@ impl<'de> Deserialize<'de> for Approval {
             action: PrivilegedAction,
             target: Identifier,
             grant_revision: GrantRevision,
+            issued_at_unix_secs: u64,
             expires_at_unix_secs: u64,
         }
         let wire = Wire::deserialize(deserializer)?;
@@ -473,6 +496,7 @@ impl<'de> Deserialize<'de> for Approval {
             wire.action,
             wire.target,
             wire.grant_revision,
+            wire.issued_at_unix_secs,
             wire.expires_at_unix_secs,
         )
         .map_err(serde::de::Error::custom)
@@ -507,6 +531,10 @@ mod tests {
             assert!(serde_json::from_value::<Identifier>(json!(value)).is_err());
             assert!(serde_json::from_value::<TenantId>(json!(value)).is_err());
         }
+        let non_ascii = "t\u{00e9}nant";
+        assert!(Identifier::new(non_ascii).is_err() && TenantId::new(non_ascii).is_err());
+        assert!(serde_json::from_value::<Identifier>(json!(non_ascii)).is_err());
+        assert!(serde_json::from_value::<TenantId>(json!(non_ascii)).is_err());
         assert!(TenantId::new("t".repeat(129)).is_err());
         assert!(Identifier::new("i".repeat(257)).is_err());
         assert_eq!(serde_json::to_value(id("ok")).unwrap(), json!("ok"));
@@ -620,6 +648,7 @@ mod tests {
             action,
             target.clone(),
             revision,
+            10,
             100,
         )
         .unwrap();
@@ -628,21 +657,25 @@ mod tests {
             serde_json::from_value::<Approval>(value.clone()).unwrap(),
             approval
         );
-        assert_eq!(
-            approval.verify(&tenant, Environment::Staging, action, &target, revision, 99),
-            Ok(())
-        );
-        assert_eq!(
-            approval.verify(
-                &tenant,
-                Environment::Staging,
-                action,
-                &target,
-                revision,
-                100
-            ),
-            Err(AuthzError::ApprovalExpired)
-        );
+        assert_eq!(approval.issued_at_unix_secs(), 10);
+        for (now, expected) in [
+            (9, Err(AuthzError::ApprovalNotYetActive)),
+            (10, Ok(())),
+            (99, Ok(())),
+            (100, Err(AuthzError::ApprovalExpired)),
+        ] {
+            assert_eq!(
+                approval.verify(
+                    &tenant,
+                    Environment::Staging,
+                    action,
+                    &target,
+                    revision,
+                    now
+                ),
+                expected
+            );
+        }
         assert_eq!(
             approval.verify(
                 &TenantId::new("other").unwrap(),
@@ -679,18 +712,38 @@ mod tests {
         assert!(
             Approval::new(
                 id("approval"),
-                tenant,
+                tenant.clone(),
                 Environment::Staging,
                 Principal::Agent(id("agent")),
                 action,
-                target,
+                target.clone(),
                 revision,
+                10,
                 100
             )
             .is_err()
         );
+        let window = |issued, expires| {
+            Approval::new(
+                id("approval"),
+                tenant.clone(),
+                Environment::Staging,
+                user(),
+                action,
+                target.clone(),
+                revision,
+                issued,
+                expires,
+            )
+        };
+        for (issued, expires) in [(0, 100), (100, 100), (101, 100)] {
+            assert_eq!(window(issued, expires), Err(AuthzError::InvalidExpiry));
+        }
         for (field, replacement) in [
             ("approved_by", json!({"kind": "agent", "id": "agent"})),
+            ("issued_at_unix_secs", json!(0)),
+            ("issued_at_unix_secs", json!(100)),
+            ("expires_at_unix_secs", json!(10)),
             ("expires_at_unix_secs", json!(0)),
             ("grant_revision", json!(0)),
             ("extra", json!(1)),

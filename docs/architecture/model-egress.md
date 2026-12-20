@@ -671,7 +671,13 @@ Keyless routes use `secret: {"backend":"none"}` and an empty `secret_ref` in
 configuration and admission. No credential is loaded or Authorization header sent.
 The admission MAC key still requires a real secret source.
 
-There are three sources: `none`, an owner-only file, and an app-supplied resolver.
+There are four sources: `none`, `owner_only_file`, `vault_socket`, and an app-supplied `resolver`.
+It sends `{"version":1,"credential_id":"entry"}` as JSON after a 4-byte big-endian
+length of 1..=1024 bytes. The server replies with a 4-byte big-endian secret
+length and exact secret bytes, then closes its write side; denial is an empty close.
+The parent directory and socket require exact `0700` and `0600` modes, no symlinks, and an owner or root UID. Peer UID must match the process or root.
+macOS, FreeBSD, OpenBSD, and NetBSD use `getpeereid`; Linux uses `SO_PEERCRED`.
+Other Unix platforms fail closed. Each socket operation has a 2-second timeout; whole-lookup stalls remain tracked under [#77](https://github.com/symbiotic-build/symbiotic-foundation/issues/77).
 Thread-mode apps pass `SecretSource::Resolver` through `ProcessConfig`.
 The callback resolves a named key into zeroizing bytes. Foundation calls it only
 after process protection is active. Provider keys are resolved lazily after permit
@@ -815,6 +821,8 @@ Child-process admission keys and authenticated provider routes use:
 ```json
 {"backend":"owner_only_file","path":"/private/egress/provider-key"}
 ```
+
+Vault socket routes and admission keys use `{"backend":"vault_socket","socket_path":"/private/egress/vault.sock","credential_name":"entry"}`.
 
 Keyless provider routes use:
 

@@ -166,10 +166,14 @@ host call layer.
 
 The versioned WP14 schema/client is `symbiotic-egress`; Memory consumes its
 `EgressClient` trait. `symbiotic-credential-process` authenticates Memory's durable
-attempt records, issues/consumes single-use permits, resolves owner-only-file
-credentials and invokes existing HTTP adapters through `symbiotic-ai-runtime`.
-It extends the runtime database with durable replay metadata, has no second scheduler,
-and disables response caching. Details: [model egress](architecture/model-egress.md).
+attempt records, issues/consumes single-use permits, resolves `none`,
+`owner_only_file`, `vault_socket`, or thread-mode `resolver` credentials and invokes HTTP adapters through `symbiotic-ai-runtime`. It extends the runtime database with durable replay metadata, has no second scheduler,
+and disables response caching. Vault sockets send version 1 JSON in a 4-byte big-endian frame (at most 1 024 bytes).
+The reply is a 4-byte big-endian length and secret bytes followed by write shutdown; denial is an empty close.
+The socket and parent require exact `0600`/`0700` modes, no symlinks, and an owner or root UID.
+Peer checks use `getpeereid` or `SO_PEERCRED` on supported Unix hosts; others fail closed.
+Each socket operation has a 2-second timeout; whole-lookup stalls remain tracked under [#77](https://github.com/symbiotic-build/symbiotic-foundation/issues/77).
+Details: [model egress](architecture/model-egress.md).
 
 ### `symbiotic-gateway`
 

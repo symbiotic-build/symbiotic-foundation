@@ -79,7 +79,7 @@ async fn configuration_refuses_removed_secret_backend_before_startup() {
         assert!(!output.status.success());
         assert_eq!(
             String::from_utf8(output.stderr).unwrap().trim(),
-            "invalid configuration: supported secret backends are `none` and `owner_only_file`"
+            "invalid configuration: supported secret backends are `none`, `owner_only_file`, and `vault_socket`"
         );
         assert!(!fixture.config.state_dir.exists());
         assert!(!fixture.config.socket_path.exists());
