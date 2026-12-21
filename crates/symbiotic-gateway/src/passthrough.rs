@@ -1,5 +1,14 @@
 //! Peer-authenticated HTTP forwarding through the runtime's account admission.
 //!
+//! No-mutation invariant: traffic to external model providers must forward initial and
+//! pre-stream caller JSON request bodies and matching client headers unmodified. The
+//! gateway only attaches gateway-owned upstream credentials, sets `Accept-Encoding:
+//! identity`, and strips hop-by-hop, forwarding, authentication, provider API key,
+//! cookie, and `x-symbiotic-*` local headers. Route policies (`allowed_models`) are
+//! strictly read-only and never rewrite or re-serialize caller bytes; pre-existing
+//! Responses mid-stream continuation retries after partial output (`ItemJoin`) remain
+//! the sole authorized exception.
+//!
 //! Ordering: authenticate peer, parse and match, check credential, acquire adaptive permit and FIFO slot,
 //! wait for shared cooldown, renew, pace, recheck cooldown, send. Hold the slot through
 //! every retry and the complete filtered response. Dropping a connection drops this
@@ -30,7 +39,7 @@ pub use balance::{BalanceConfig, BalanceProvider, Currency, LowBalance};
 use forward::RequestLog;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -156,12 +165,9 @@ pub struct PassthroughRoute {
     pub stream: StreamDialect,
     /// Lowercase request header allowlist, excluding authentication and hop headers.
     pub forward_headers: Vec<String>,
-    /// Optional exact caller model allowlist for JSON POST bodies.
+    /// Optional exact caller model allowlist for JSON POST bodies (read-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_models: Option<Vec<String>>,
-    /// Optional JSON fields merged into every caller body before forwarding.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub force_json_fields: Option<Map<String, Value>>,
     /// Lowercase response header allowlist, excluding cookies and hop headers.
     #[serde(default)]
     pub return_headers: Vec<String>,
@@ -206,7 +212,7 @@ pub struct PassthroughRoute {
 
 impl PassthroughRoute {
     fn has_body_policy(&self) -> bool {
-        self.allowed_models.is_some() || self.force_json_fields.is_some()
+        self.allowed_models.is_some()
     }
     /// The account name for records, the quota gate and the core's budgets.
     /// `%` and `/` inside a component are percent-encoded, so `org/team` + `prod`
@@ -252,35 +258,7 @@ fn body_policy_valid(route: &PassthroughRoute) -> bool {
             return false;
         }
     }
-    if let Some(fields) = &route.force_json_fields {
-        if fields.is_empty() {
-            return false;
-        }
-        if let Some(model) = fields.get("model") {
-            let Some(model) = model.as_str().filter(|model| valid_model(model)) else {
-                return false;
-            };
-            if route
-                .allowed_models
-                .as_ref()
-                .is_some_and(|models| !models.iter().any(|allowed| allowed == model))
-            {
-                return false;
-            }
-        }
-    }
     true
-}
-
-fn merge_json_fields(target: &mut Map<String, Value>, forced: &Map<String, Value>) {
-    for (key, value) in forced {
-        if let (Some(Value::Object(existing)), Value::Object(fields)) = (target.get_mut(key), value)
-        {
-            merge_json_fields(existing, fields);
-        } else {
-            target.insert(key.clone(), value.clone());
-        }
-    }
 }
 
 fn path_valid(path: &str) -> bool {
@@ -302,6 +280,7 @@ fn forbidden_header(name: &str) -> bool {
             | "set-cookie"
             | "host"
             | "connection"
+            | "proxy-connection"
             | "keep-alive"
             | "transfer-encoding"
             | "content-length"
@@ -315,11 +294,12 @@ fn forbidden_header(name: &str) -> bool {
             | "via"
             | "originator"
             | "chatgpt-account-id"
+            | "x-api-key"
+            | "x-goog-api-key"
             | "x-xai-token-auth"
-            | "x-symbiotic-retry-policy"
             | symbiotic_core::logging::REQUEST_ID_HEADER
-            | "x-symbiotic-queue-waited-ms"
     ) || name.starts_with("x-forwarded-")
+        || name.starts_with("x-symbiotic-")
 }
 fn header_list_valid(headers: &[String], response: bool) -> bool {
     let mut seen = HashSet::new();
@@ -330,6 +310,42 @@ fn header_list_valid(headers: &[String], response: bool) -> bool {
             && !forbidden_header(name)
             && !(response && matches!(name.as_str(), "content-type" | "location"))
             && seen.insert(name)
+    })
+}
+
+fn valid_forward_header_pattern(pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return !prefix.is_empty()
+            && !prefix.contains('*')
+            && prefix.bytes().all(|b| !b.is_ascii_uppercase())
+            && !prefix.starts_with("x-forwarded-")
+            && !prefix.starts_with("x-symbiotic-")
+            && HeaderName::from_bytes(format!("{prefix}a").as_bytes()).is_ok();
+    }
+    !pattern.is_empty()
+        && !pattern.contains('*')
+        && pattern.bytes().all(|b| !b.is_ascii_uppercase())
+        && HeaderName::from_bytes(pattern.as_bytes()).is_ok()
+        && !forbidden_header(pattern)
+}
+
+fn forward_headers_valid(headers: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    headers
+        .iter()
+        .all(|pattern| valid_forward_header_pattern(pattern) && seen.insert(pattern))
+}
+
+fn forward_header_allowed(patterns: &[String], name: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        pattern == "*"
+            || pattern
+                .strip_suffix('*')
+                .is_some_and(|prefix| name.starts_with(prefix))
+            || pattern == name
     })
 }
 
@@ -459,7 +475,6 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
                         && r.stream == route.stream
                         && r.method == route.method
                         && r.allowed_models == route.allowed_models
-                        && r.force_json_fields == route.force_json_fields
                         && forwarded(r) == forwarded(route)
                         && (proxy.is_none()
                             || r.egress_proxy
@@ -471,7 +486,7 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
             || route.new_session.as_ref().is_some_and(|c| {
                 c.session_headers.is_empty() || !header_list_valid(&c.session_headers, false)
             })
-            || !header_list_valid(&route.forward_headers, false)
+            || !forward_headers_valid(&route.forward_headers)
             || !header_list_valid(&route.return_headers, true)
         {
             return Err(GatewayError::InvalidRequest);
@@ -1024,37 +1039,55 @@ fn policy_media_type(
     Ok(())
 }
 
-fn apply_body_policy(
+fn inspect_json_model(body: &[u8]) -> std::result::Result<Option<String>, (u16, &'static str)> {
+    struct ModelVisitor;
+    impl<'de> serde::de::Visitor<'de> for ModelVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut model: Option<Option<String>> = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "model" {
+                    let value = map.next_value::<Value>()?;
+                    if model.is_some() {
+                        return Err(serde::de::Error::custom("duplicate model key"));
+                    }
+                    model = Some(match value {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    });
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(model.flatten())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let model = serde::Deserializer::deserialize_any(&mut de, ModelVisitor)
+        .map_err(|_| (400, "invalid_json"))?;
+    de.end().map_err(|_| (400, "invalid_json"))?;
+    Ok(model)
+}
+
+fn check_allowed_model(
     route: &PassthroughRoute,
-    body: Vec<u8>,
-) -> std::result::Result<(Vec<u8>, String), (u16, &'static str)> {
-    let Value::Object(mut object) =
-        serde_json::from_slice::<Value>(&body).map_err(|_| (400, "invalid_json"))?
-    else {
-        return Err((400, "invalid_json"));
-    };
-    if route.allowed_models.as_ref().is_some_and(|models| {
-        !object
-            .get("model")
-            .and_then(Value::as_str)
-            .is_some_and(|model| models.iter().any(|allowed| allowed == model))
-    }) {
-        return Err((403, "model_not_allowed"));
+    body: &[u8],
+) -> std::result::Result<String, (u16, &'static str)> {
+    let model = inspect_json_model(body)?;
+    if let Some(models) = &route.allowed_models {
+        let Some(model) = model.filter(|model| models.iter().any(|allowed| allowed == model))
+        else {
+            return Err((403, "model_not_allowed"));
+        };
+        return Ok(model);
     }
-    if let Some(fields) = &route.force_json_fields {
-        merge_json_fields(&mut object, fields);
-    }
-    let model = object
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    // Send exactly the object that was checked, even if the caller supplied duplicate keys.
-    let body = serde_json::to_vec(&Value::Object(object)).map_err(|_| (400, "invalid_json"))?;
-    if body.len() > route.max_request_bytes {
-        return Err((413, "request_too_large"));
-    }
-    Ok((body, model))
+    Ok(model.unwrap_or_default())
 }
 async fn read_run(socket: &mut UnixStream) -> Result<String> {
     let mut bytes = Vec::new();
@@ -1202,11 +1235,8 @@ async fn connection_request(
         .map_err(|_| GatewayError::Transport)?
         .map_err(|_| GatewayError::Transport)?;
     if route.config.has_body_policy() {
-        match apply_body_policy(&route.config, body) {
-            Ok((rewritten, model)) => {
-                wait.model = model;
-                body = rewritten;
-            }
+        match check_allowed_model(&route.config, &body) {
+            Ok(model) => wait.model = model,
             Err((status, code)) => return refuse(process, socket, status, code, wait).await,
         }
     } else {

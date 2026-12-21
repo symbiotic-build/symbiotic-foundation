@@ -994,29 +994,34 @@ The gateway socket retains the owner-only directory check, bind lock
 and same-UID peer check. It accepts one request per connection.
 
 By default, the provider receives the caller body unchanged, including its JSON spacing
-and non-JSON bytes. POST routes may opt in to `allowed_models` and
-`force_json_fields`. With either field set, the gateway requires a JSON object body,
-rejects non-identity `Content-Encoding` and any present non-JSON `Content-Type`, and
-checks the caller's `model` against the exact allowlist when `allowed_models` is
-configured. Force-only routes do not require `allowed_models`. `force_json_fields`
-then recursively overrides configured JSON keys while preserving unforced siblings;
-the rewritten body must still fit `max_request_bytes`. Every policy route sends
-the checked JSON object as serialized bytes, removing ambiguity from duplicate keys.
-Missing `Content-Type` is accepted when the body is valid JSON.
-The gateway applies `force_json_fields` once to the validated initial request object.
-Any forced `input` becomes the base input used by Responses stream continuations.
-Empty policies and policy-bearing GET routes fail configuration validation. Fallback
-routes must carry identical policies. Local refusals use `unsupported_content_encoding`
-or `unsupported_media_type` (415), `invalid_json` (400), `model_not_allowed` (403),
-or `request_too_large` (413). Before streaming begins, initial requests,
-pre-stream retries and fallback switches return HTTP 413 with
-`{"error":{"code":"request_too_large"}}` when oversized. Once SSE streaming
-has started, an oversized Responses continuation ends the stream with SSE
-`event: error` carrying `code: "request_too_large"`. Response streaming is
+and non-JSON bytes. No-mutation invariant: passthrough routes must never mutate,
+inject, forge or re-serialize initial or pre-stream client JSON bodies or header values
+sent to external model providers; the gateway only attaches upstream credentials, sets
+`Accept-Encoding: identity` and strips forbidden transport, auth, provider API-key and
+`x-symbiotic-*` headers. Pre-existing Responses mid-stream continuation retries after
+partial output remain the sole authorized exception, appending completed output items to
+`input` so interrupted answers can finish. POST
+routes may opt in to read-only `allowed_models`: the gateway inspects the JSON
+object for a unique `"model"` key, rejects non-identity `Content-Encoding`, any
+present non-JSON `Content-Type` and disallowed or missing models before credential
+lookup or upstream admission, then forwards the caller's exact original bytes
+untouched. Missing `Content-Type` is accepted when the body is valid JSON.
+Upgrading routes that previously set `force_json_fields` must remove that retired
+field before startup and have callers send required JSON fields directly.
+Empty allowlists and `allowed_models` on GET routes fail configuration validation.
+Fallback routes must carry an identical `allowed_models` list. Local refusals use
+`unsupported_content_encoding` or `unsupported_media_type` (415), `invalid_json`
+(400), `model_not_allowed` (403), or `request_too_large` (413).
+Before streaming begins, initial requests, pre-stream retries and fallback switches
+return HTTP 413 with `{"error":{"code":"request_too_large"}}` when oversized. Once
+SSE streaming has started, an oversized Responses continuation ends the stream with
+SSE `event: error` carrying `code: "request_too_large"`. Response streaming is
 otherwise unaffected.
 
-Only configured `forward_headers` are copied, with printable ASCII values of 1 to
-8 192 bytes. Authentication, cookies, host, forwarding and hop-by-hop headers are
+Only headers matching `forward_headers` are copied unchanged, with printable ASCII
+values of 1 to 8 192 bytes. `forward_headers` accepts exact lowercase names, prefix
+wildcards ending in `*` (such as `x-codex-*`), or `*` for all non-forbidden request
+headers. Authentication, cookies, host, forwarding and hop-by-hop headers are always
 excluded. The process injects
 the credential and `Accept-Encoding: identity`. The client ignores ambient proxies,
 disables HTTP retries and follows no redirects.
