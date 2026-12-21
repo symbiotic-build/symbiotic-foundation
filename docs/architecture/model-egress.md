@@ -997,12 +997,14 @@ By default, the provider receives the caller body unchanged, including its JSON 
 and non-JSON bytes. POST routes may opt in to `allowed_models` and
 `force_json_fields`. With either field set, the gateway requires a JSON object body,
 rejects non-identity `Content-Encoding` and any present non-JSON `Content-Type`, and
-checks the caller's `model` against the exact allowlist before credential lookup or
-upstream admission. `force_json_fields` then recursively overrides configured JSON
-keys while preserving unforced siblings; the rewritten body must still fit
-`max_request_bytes`. Every policy route sends the checked JSON object as serialized
-bytes, removing ambiguity from duplicate keys. Missing `Content-Type` is accepted
-when the body is valid JSON.
+checks the caller's `model` against the exact allowlist when `allowed_models` is
+configured. Force-only routes do not require `allowed_models`. `force_json_fields`
+then recursively overrides configured JSON keys while preserving unforced siblings;
+the rewritten body must still fit `max_request_bytes`. Every policy route sends
+the checked JSON object as serialized bytes, removing ambiguity from duplicate keys.
+Missing `Content-Type` is accepted when the body is valid JSON.
+The gateway applies `force_json_fields` once to the validated initial request object.
+Any forced `input` becomes the base input used by Responses stream continuations.
 Empty policies and policy-bearing GET routes fail configuration validation. Fallback
 routes must carry identical policies. Local refusals use `unsupported_content_encoding`
 or `unsupported_media_type` (415), `invalid_json` (400), `model_not_allowed` (403),

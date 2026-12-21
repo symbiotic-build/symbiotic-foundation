@@ -1142,33 +1142,6 @@ async fn connection_request(
             && route.config.path == request.path
             && route.config.method.text() == request.method
     });
-    // Policy routes validate the body before credential inspection or admission.
-    // Routes without a policy retain the original request handling order and bytes.
-    let mut policy_body = None;
-    if let Some(route) = route.filter(|route| route.config.has_body_policy()) {
-        wait.route = Some(route.config.name.clone());
-        wait.account = route.config.record_account();
-        wait.record_route = route.config.name.clone();
-        wait.records = Some(pass.records.clone());
-        if let Err((status, code)) = policy_media_type(&request.headers) {
-            return refuse(process, socket, status, code, wait).await;
-        }
-        if request.length > route.config.max_request_bytes {
-            return refuse(process, socket, 413, "request_too_large", wait).await;
-        }
-        let mut body = vec![0; request.length];
-        tokio::time::timeout(timeout, socket.read_exact(&mut body))
-            .await
-            .map_err(|_| GatewayError::Transport)?
-            .map_err(|_| GatewayError::Transport)?;
-        match apply_body_policy(&route.config, body) {
-            Ok((body, model)) => {
-                wait.model = model;
-                policy_body = Some(body);
-            }
-            Err((status, code)) => return refuse(process, socket, status, code, wait).await,
-        }
-    }
     let request_id = request
         .headers
         .iter()
@@ -1208,27 +1181,37 @@ async fn connection_request(
         wait.span.record("request_id", id);
         wait.request_id = id.to_owned();
     }
-    wait.records = Some(pass.records.clone());
-    if request.length > route.config.max_request_bytes {
-        return refuse(process, socket, 413, "request_too_large", wait).await;
-    }
     if invalid_id {
         return refuse(process, socket, 400, "request_id_invalid", wait).await;
     }
-    let body = if let Some(body) = policy_body {
-        body
+    wait.records = Some(pass.records.clone());
+    if route.config.has_body_policy()
+        && let Err((status, code)) = policy_media_type(&request.headers)
+    {
+        return refuse(process, socket, status, code, wait).await;
+    }
+    if request.length > route.config.max_request_bytes {
+        return refuse(process, socket, 413, "request_too_large", wait).await;
+    }
+    let mut body = vec![0; request.length];
+    tokio::time::timeout(timeout, socket.read_exact(&mut body))
+        .await
+        .map_err(|_| GatewayError::Transport)?
+        .map_err(|_| GatewayError::Transport)?;
+    if route.config.has_body_policy() {
+        match apply_body_policy(&route.config, body) {
+            Ok((rewritten, model)) => {
+                wait.model = model;
+                body = rewritten;
+            }
+            Err((status, code)) => return refuse(process, socket, status, code, wait).await,
+        }
     } else {
-        let mut body = vec![0; request.length];
-        tokio::time::timeout(timeout, socket.read_exact(&mut body))
-            .await
-            .map_err(|_| GatewayError::Transport)?
-            .map_err(|_| GatewayError::Transport)?;
         wait.model = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v["model"].as_str().map(str::to_owned))
             .unwrap_or_default();
-        body
-    };
+    }
     let (mut read, mut write) = socket.into_split();
     // One request per connection. EOF or extra caller bytes cancel the entire work.
     let cancelled = async {

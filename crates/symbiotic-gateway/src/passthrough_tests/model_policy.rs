@@ -191,6 +191,118 @@ async fn model_allowlist_refuses_before_upstream_connection() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn policy_refusals_keep_valid_ids_and_reject_retry_receipts_first() {
+    let (capture, _subscriber) = LogCapture::install("off,symbiotic_gateway::passthrough=info");
+    let fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |cfg| {
+        cfg.passthrough.routes[0].allowed_models = Some(vec!["allowed".into()]);
+    })
+    .await;
+    for (id, body, status) in [
+        ("job-1", br#"{"model":"denied"}"#.as_slice(), 403),
+        ("job-1.2", b"invalid".as_slice(), 400),
+    ] {
+        let caller = harness
+            .connect(
+                "/v1/responses",
+                body,
+                &format!("x-symbiotic-request-id: {id}\r\n"),
+            )
+            .await;
+        assert_eq!(decoded(&read(caller).await).0, status);
+    }
+    let ids: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["message"] == "request completed")
+        .map(|line| line["spans"][0]["request_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids[0], "job-1");
+    assert!(ids[1].starts_with("local-"));
+    let records = request_records(&harness).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["request_id"], "job-1");
+    assert_eq!(records[0]["status"], 403);
+}
+
+#[tokio::test]
+async fn policy_fallback_obeys_smaller_route_limit_before_dial() {
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |cfg| {
+        let route = &mut cfg.passthrough.routes[0];
+        route.allowed_models = Some(vec!["allowed".into()]);
+        route.retry_policy.insert(
+            ErrorClass::Server,
+            RetryRule {
+                action: RetryAction::Switch,
+                max_attempts: Some(2),
+                backoff: Default::default(),
+            },
+        );
+        let mut fallback = route.clone();
+        fallback.name = "fallback".into();
+        fallback.path = "/fallback".into();
+        fallback.max_request_bytes = 10;
+        route.fallback_routes = vec!["fallback".into()];
+        cfg.passthrough.routes.push(fallback);
+    })
+    .await;
+    let caller = harness
+        .connect("/v1/responses", br#"{"model":"allowed"}"#, "")
+        .await;
+    fixture
+        .next()
+        .await
+        .reply
+        .send(Reply::status(500))
+        .ok()
+        .unwrap();
+    let (status, _, body) = decoded(&read(caller).await);
+    assert_eq!(
+        (status, body),
+        (413, br#"{"error":{"code":"request_too_large"}}"#.to_vec())
+    );
+    assert!(fixture.incoming.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn policy_continuation_obeys_route_limit() {
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |cfg| {
+        let route = &mut cfg.passthrough.routes[0];
+        route.force_json_fields = Some(json!({"input":[]}).as_object().unwrap().clone());
+        route.max_request_bytes = 40;
+    })
+    .await;
+    let caller = harness.connect("/v1/responses", b"{}", "").await;
+    let first = fixture.next().await;
+    assert_eq!(first.body, br#"{"input":[]}"#);
+    let events = [
+        json!({"type":"response.output_item.done","output_index":0,"item":{"id":"large","type":"reasoning","summary":[{"text":"content long enough to exceed the limit"}]}}),
+        json!({"type":"response.failed","response":{"error":{"code":"slow_down"}}}),
+    ];
+    first
+        .reply
+        .send(Reply {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: events
+                .into_iter()
+                .flat_map(|event| format!("data: {event}\n\n").into_bytes())
+                .collect(),
+        })
+        .ok()
+        .unwrap();
+    let (status, _, body) = decoded(&read(caller).await);
+    assert_eq!(status, 200);
+    assert!(
+        String::from_utf8_lossy(&body)
+            .contains("event: error\ndata: {\"type\":\"error\",\"code\":\"request_too_large\"}")
+    );
+    assert!(fixture.incoming.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn model_allowlist_forwards_checked_object() {
     let mut fixture = Fixture::start().await;
