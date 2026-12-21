@@ -1119,9 +1119,11 @@ gate. Another 429 extends the hold. Health exposes the hold's Unix deadline.
 
 The provider-neutral `symbiotic-model::item_stream` enum carries complete opaque
 items, deltas and their identity, provider sequence, usage and classified errors.
-The adapters support `stream: "openai_responses"` and `stream: "openai_chat_completions"`.
-Chat Completions accepts SSE and non-streaming JSON. Original bytes are relayed
+The adapters support `stream: "openai_responses"`, `stream: "openai_chat_completions"`, and `stream: "anthropic_messages"`.
+Chat Completions and Anthropic Messages accept SSE and non-streaming JSON. Original bytes are relayed
 without re-encoding. Unchanged Responses events round-trip exactly.
+Anthropic Messages forwards chunks unmodified after credential scrubbing without waiting for SSE record boundaries,
+while passively observing `message_start`/`message_delta`/JSON `usage` (`input_tokens` normalized as uncached + cache read + cache write) and `anthropic-ratelimit-*`/`anthropic-organization-id` headers. Static `owner_only_file` and `vault_socket` routes accept optional `auth_header: "bearer"` (default) or `"x_api_key"` (rejected on `login_file` routes).
 For Responses, the credential process holds each item's events until its done event, then releases
 them in order.
 Responses POST performs no response-body credential matching (operator decision 2026-10-26).
@@ -1283,7 +1285,7 @@ cookies and hop headers are refused in configuration. Local responses carry no
 upstream headers. An unmatched method/path returns 404 `route_not_found`.
 
 `SecretSource::LoginFile { path, family }` is valid only for passthrough.
-`chatgpt_codex`, `xai_grok` and `kimi_code` are closed login families with fixed issuers,
+`chatgpt_codex`, `xai_grok`, `kimi_code` and `anthropic_claude` are closed login families with fixed issuers,
 client IDs, renewal encodings and credential headers. The version-1 JSON store
 refuses unknown fields, wrong family values and insecure files. Tokens use
 zeroizing storage and have no diagnostic representation. A lifetime-exclusive

@@ -184,6 +184,15 @@ impl RequestLog {
             self.usage = Some(usage);
         }
     }
+    fn report_anthropic(&mut self, value: &serde_json::Value) {
+        let (model, usage) = crate::stream::anthropic_json_observation(value);
+        if let Some(model) = model {
+            self.model = model;
+        }
+        if let Some(usage) = usage {
+            self.usage = Some(usage);
+        }
+    }
     fn wait_started(&mut self) {
         self.waiting_since = Some(Instant::now());
     }
@@ -495,9 +504,13 @@ impl Passthrough {
         } else {
             retry_policy::decision(policy, self.retry_hook.as_ref(), &context)
         };
-        // Chat Completions has no replayable item identity. Even policy hooks cannot
-        // resend or switch once any downstream bytes (including headers) escaped.
-        if (started && route.config.stream == StreamDialect::OpenaiChatCompletions)
+        // Chat Completions and Anthropic Messages have no replayable item identity. Even policy
+        // hooks cannot resend or switch once any downstream bytes (including headers) escaped.
+        if (started
+            && matches!(
+                route.config.stream,
+                StreamDialect::OpenaiChatCompletions | StreamDialect::AnthropicMessages
+            ))
             || (rule.action == RetryAction::Switch && !fallback_available)
         {
             rule.action = RetryAction::Fail;
@@ -993,8 +1006,12 @@ impl Passthrough {
                             })
                             .unwrap_or(serde_json::Value::Null);
                         let chat = route.config.stream == StreamDialect::OpenaiChatCompletions;
-                        wait.report_model(&value, chat);
-                        wait.json_usage(&value, chat);
+                        if route.config.stream == StreamDialect::AnthropicMessages {
+                            wait.report_anthropic(&value);
+                        } else {
+                            wait.report_model(&value, chat);
+                            wait.json_usage(&value, chat);
+                        }
                         if status == 401 && matches!(route.credential, Credential::Static(_)) {
                             log.warn(
                                 "upstream_status",
@@ -1315,10 +1332,11 @@ impl Passthrough {
         }
         let kind = kind.to_owned();
         let chat = route.config.stream == StreamDialect::OpenaiChatCompletions;
+        let anthropic = route.config.stream == StreamDialect::AnthropicMessages;
         if route.config.method == PassthroughMethod::Get && kind != "application/json" {
             return Ok(AnswerOutcome::Terminated("invalid_provider_response"));
         }
-        let mut scrubber = if chat || route.config.method == PassthroughMethod::Get {
+        let mut scrubber = if chat || anthropic || route.config.method == PassthroughMethod::Get {
             Some(
                 CredentialScrubber::new(&route.secrets().await)
                     .map_err(|_| GatewayError::InvalidProviderJson)?,
@@ -1328,6 +1346,8 @@ impl Passthrough {
         };
         let mut adapter = ResponsesAdapter::default();
         let mut chat_adapter = ChatCompletionsAdapter::default();
+        let mut anthropic_observer =
+            crate::stream::AnthropicObserver::new(route.config.max_held_event_bytes);
         let mut received = 0usize;
         let mut json = Vec::new();
         let mut failure: Option<Failure> = None;
@@ -1342,7 +1362,11 @@ impl Passthrough {
             };
             let Some(bytes) = next else {
                 if kind == "application/json" {
-                    if chat && route.config.method == PassthroughMethod::Post {
+                    if anthropic && route.config.method == PassthroughMethod::Post {
+                        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&json) {
+                            wait.report_anthropic(&value);
+                        }
+                    } else if chat && route.config.method == PassthroughMethod::Post {
                         let event = match ChatCompletionsAdapter::json(&json) {
                             Ok(event) => event,
                             Err(_) => {
@@ -1408,6 +1432,32 @@ impl Passthrough {
                     chunk(write, &json).await?;
                     return Ok(AnswerOutcome::Complete);
                 }
+                if anthropic && received > 0 {
+                    anthropic_observer.finish();
+                    if let Some(model) = anthropic_observer.model() {
+                        wait.model = model.to_owned();
+                    }
+                    if let Some(usage) = anthropic_observer.usage() {
+                        wait.usage = Some(usage);
+                    }
+                    if let Some(scrubber) = &mut scrubber {
+                        let tail = scrubber.finish();
+                        if !tail.is_empty() {
+                            if !*started {
+                                self.answer_head(route, response, write, &kind, wait)
+                                    .await?;
+                                *started = true;
+                            }
+                            chunk(write, &tail).await?;
+                        }
+                    }
+                    if !*started {
+                        self.answer_head(route, response, write, &kind, wait)
+                            .await?;
+                        *started = true;
+                    }
+                    return Ok(AnswerOutcome::Complete);
+                }
                 return Ok(AnswerOutcome::Failure(failure.unwrap_or_else(|| {
                     Failure::network("upstream_disconnect", Some(response.headers()))
                 })));
@@ -1418,6 +1468,29 @@ impl Passthrough {
             }
             if kind == "application/json" {
                 json.extend_from_slice(&bytes);
+                continue;
+            }
+            if anthropic {
+                anthropic_observer.feed(&bytes);
+                if let Some(model) = anthropic_observer.model() {
+                    wait.model = model.to_owned();
+                }
+                if let Some(usage) = anthropic_observer.usage() {
+                    wait.usage = Some(usage);
+                }
+                let clean = if let Some(scrubber) = &mut scrubber {
+                    scrubber.feed(&bytes)
+                } else {
+                    bytes.to_vec()
+                };
+                if !clean.is_empty() {
+                    if !*started {
+                        self.answer_head(route, response, write, &kind, wait)
+                            .await?;
+                        *started = true;
+                    }
+                    chunk(write, &clean).await?;
+                }
                 continue;
             }
             let decoded = if chat {

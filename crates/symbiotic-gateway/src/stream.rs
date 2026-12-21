@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use symbiotic_ai_runtime::model::item_stream::{self, ItemEvent, ResponsesAdapter};
 
-/// Provider event dialect. Chat Completions cannot continue and join after output.
+/// Provider event dialect. Chat Completions and Anthropic Messages cannot continue after output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamDialect {
@@ -12,6 +12,8 @@ pub enum StreamDialect {
     OpenaiResponses,
     /// OpenAI Chat Completions SSE and JSON.
     OpenaiChatCompletions,
+    /// Anthropic Messages SSE and JSON (pure unmodified passthrough with passive usage observation).
+    AnthropicMessages,
 }
 /// Static diagnostic with no provider content.
 #[derive(Debug)]
@@ -244,6 +246,121 @@ impl ItemJoin {
     }
 }
 
+/// Decode passive model and normalized usage from a non-streaming Anthropic JSON object.
+pub(crate) fn anthropic_json_observation(
+    value: &Value,
+) -> (Option<String>, Option<crate::records::Usage>) {
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let usage = value
+        .get("usage")
+        .and_then(Value::as_object)
+        .and_then(crate::records::Usage::from_anthropic);
+    (model, usage)
+}
+
+/// Passive, non-mutating observer for Anthropic Messages SSE (`message_start` and `message_delta`).
+/// Oversized events drop passive inspection cleanly rather than buffering or failing the stream.
+pub(crate) struct AnthropicObserver {
+    pending: Vec<u8>,
+    limit: usize,
+    drop_event: bool,
+    last_nl: bool,
+    model: Option<String>,
+    raw_usage: serde_json::Map<String, Value>,
+}
+impl AnthropicObserver {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            limit: limit.max(1),
+            drop_event: false,
+            last_nl: false,
+            model: None,
+            raw_usage: serde_json::Map::new(),
+        }
+    }
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+    pub(crate) fn usage(&self) -> Option<crate::records::Usage> {
+        crate::records::Usage::from_anthropic(&self.raw_usage)
+    }
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.drop_event {
+                if byte == b'\n' && self.last_nl {
+                    self.drop_event = false;
+                    self.last_nl = false;
+                } else if byte != b'\r' {
+                    self.last_nl = byte == b'\n';
+                }
+                continue;
+            }
+            if self.pending.len() >= self.limit {
+                self.last_nl = byte == b'\n' || (byte == b'\r' && self.pending.ends_with(b"\n"));
+                self.pending.clear();
+                self.drop_event = true;
+                continue;
+            }
+            self.pending.push(byte);
+            if self.pending.ends_with(b"\n\n") || self.pending.ends_with(b"\r\n\r\n") {
+                let record = std::mem::take(&mut self.pending);
+                self.observe_record(&record);
+            }
+        }
+    }
+    pub(crate) fn finish(&mut self) {
+        if !self.drop_event && !self.pending.is_empty() {
+            let record = std::mem::take(&mut self.pending);
+            self.observe_record(&record);
+        }
+        self.pending.clear();
+        self.drop_event = false;
+        self.last_nl = false;
+    }
+    fn observe_record(&mut self, wire: &[u8]) {
+        let Ok(text) = std::str::from_utf8(wire) else {
+            return;
+        };
+        let data: Vec<_> = text
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("data:")
+                    .map(|s| s.strip_prefix(' ').unwrap_or(s))
+            })
+            .collect();
+        if data.is_empty() {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&data.join("\n")) else {
+            return;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                if let Some(model) = value.pointer("/message/model").and_then(Value::as_str) {
+                    self.model = Some(model.to_owned());
+                }
+                if let Some(usage) = value.pointer("/message/usage").and_then(Value::as_object) {
+                    for (k, v) in usage {
+                        self.raw_usage.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Some("message_delta") => {
+                if let Some(usage) = value.get("usage").and_then(Value::as_object) {
+                    for (k, v) in usage {
+                        self.raw_usage.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +573,48 @@ mod tests {
             [0, 1, 2, 3]
         );
     }
+    #[test]
+    fn anthropic_observer_accumulates_split_sse_and_normalizes_usage() {
+        let wire = concat!(
+            ": keep-alive\r\n\r\n",
+            "event: message_start\r\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":25,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":15,\"output_tokens\":1}}}\r\n\r\n",
+            "event: content_block_delta\r\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\r\n\r\n",
+            "event: message_delta\r\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42,\"server_tool_use\":{\"web_search_requests\":1}}}\r\n\r\n",
+            "event: message_stop\r\n",
+            "data: {\"type\":\"message_stop\"}\r\n\r\n",
+        )
+        .as_bytes();
+        for split in 0..=wire.len() {
+            let mut observer = AnthropicObserver::new(4096);
+            observer.feed(&wire[..split]);
+            observer.feed(&wire[split..]);
+            observer.finish();
+            assert_eq!(observer.model(), Some("claude-opus-5-6"));
+            let usage = observer.usage().expect("normalized usage");
+            assert_eq!(usage.normalized["input_tokens"], 50);
+            assert_eq!(usage.normalized["cached_input_tokens"], 15);
+            assert_eq!(usage.normalized["cache_write_tokens"], 10);
+            assert_eq!(usage.normalized["output_tokens"], 42);
+            assert_eq!(usage.provider["input_tokens"], 25);
+            assert_eq!(usage.provider["output_tokens"], 42);
+            assert_eq!(usage.provider["server_tool_use"]["web_search_requests"], 1);
+        }
+        let oversized = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"0123456789012345678901234567890123456789012345678901234567890123456789\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
+        )
+        .as_bytes();
+        let mut bounded = AnthropicObserver::new(96);
+        bounded.feed(oversized);
+        bounded.finish();
+        assert_eq!(bounded.usage().unwrap().normalized["output_tokens"], 7);
+    }
+
     #[test]
     fn held_item_over_limit_returns_visible_static_error() {
         let wire=b"data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"held\"}\n\n";

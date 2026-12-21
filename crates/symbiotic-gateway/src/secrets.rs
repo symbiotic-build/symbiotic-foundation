@@ -14,6 +14,8 @@ pub enum LoginFamily {
     XaiGrok,
     /// Kimi Code subscription used by the Kimi CLI.
     KimiCode,
+    /// Anthropic Claude subscription used by Claude Code / bare Anthropic passthrough.
+    AnthropicClaude,
 }
 
 /// Configured credential location; never a credential value.

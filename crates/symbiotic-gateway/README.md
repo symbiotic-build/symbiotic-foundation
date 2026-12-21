@@ -4,7 +4,7 @@
 configured HTTPS destinations. It injects owner-only static credentials or renewable
 login credentials. Initial and pre-stream caller bodies pass through unmodified
 (Responses retries after partial streamed output still generate continuations to finish
-interrupted answers), while the gateway scrubs Chat Completions streams and Responses
+interrupted answers), while the gateway scrubs Chat Completions streams, Anthropic Messages streams, and Responses
 failure events and joins Responses continuations across retries. POST routes can opt
 in to read-only model allowlists, and `forward_headers` supports prefix or `*`
 wildcards while keeping forbidden headers excluded. Account admission, cooldowns and
@@ -180,7 +180,7 @@ The health file keeps its existing fields.
 ```sh
 symbiotic-gateway <config>
 symbiotic-gateway --child <config>
-symbiotic-gateway login import --family <chatgpt_codex|xai_grok|kimi_code> --native <path> --store <path> [--replace]
+symbiotic-gateway login import --family <chatgpt_codex|xai_grok|kimi_code|anthropic_claude> --native <path> --store <path> [--replace]
 symbiotic-gateway quota [--binary <path>]
 ```
 
@@ -231,7 +231,7 @@ Readable usage from each attempt retains the provider's complete `usage` object
 beside normalized input, cached input, output and reasoning token counts, even
 when the response fails or disconnects. Missing counts stay absent. Usage is null
 only when the attempt reports no readable usage. Recognized headers, including
-`retry-after`, `x-ratelimit-*` and Codex quota headers, remain in `meter.provider`.
+`retry-after`, `x-ratelimit-*`, `anthropic-ratelimit-*`, `anthropic-organization-id`, and Codex quota headers, remain in `meter.provider`.
 Numeric readings use the provider's unit. DeepSeek's latest successful balance
 poll adds its currency, remaining balance and poll time. Optional
 `balance.allowance` is a decimal string in that currency and supplies the reading's limit.

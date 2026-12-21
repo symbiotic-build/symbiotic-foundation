@@ -138,6 +138,17 @@ pub struct ErrorMessageRule {
     pub code: String,
 }
 
+/// How a static credential (`owner_only_file` / `vault_socket`) is injected upstream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthHeader {
+    /// Inject `Authorization: Bearer <secret>` (default).
+    #[default]
+    Bearer,
+    /// Inject `x-api-key: <secret>`.
+    XApiKey,
+}
+
 /// One exact endpoint with account-owned credentials and limits.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +172,9 @@ pub struct PassthroughRoute {
     pub egress_proxy: Option<String>,
     /// Renewable login, exact static key file, or vault socket.
     pub secret: SecretSource,
+    /// Optional header format for static credentials (`bearer` default, or `x_api_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<AuthHeader>,
     /// Supported response event dialect.
     pub stream: StreamDialect,
     /// Lowercase request header allowlist, excluding authentication and hop headers.
@@ -524,7 +538,9 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
                 socket_path.is_absolute()
                     && symbiotic_ai_runtime::vault_socket::valid_credential_name(credential_name)
             }
-        } {
+        } || (route.auth_header.is_some()
+            && matches!(route.secret, SecretSource::LoginFile { .. }))
+        {
             return Err(GatewayError::InvalidRequest);
         }
         let scope = symbiotic_ai_runtime::account_scope(
@@ -780,10 +796,20 @@ impl Route {
             }
             Credential::Static(key) => {
                 let mut headers = HeaderMap::new();
-                let mut value = HeaderValue::from_str(&format!("Bearer {}", **key))
-                    .map_err(|_| GatewayError::CredentialUnavailable)?;
-                value.set_sensitive(true);
-                headers.insert("authorization", value);
+                match self.config.auth_header.unwrap_or_default() {
+                    AuthHeader::Bearer => {
+                        let mut value = HeaderValue::from_str(&format!("Bearer {}", **key))
+                            .map_err(|_| GatewayError::CredentialUnavailable)?;
+                        value.set_sensitive(true);
+                        headers.insert("authorization", value);
+                    }
+                    AuthHeader::XApiKey => {
+                        let mut value = HeaderValue::from_str(key)
+                            .map_err(|_| GatewayError::CredentialUnavailable)?;
+                        value.set_sensitive(true);
+                        headers.insert("x-api-key", value);
+                    }
+                }
                 Ok((headers, None))
             }
         }
@@ -1296,8 +1322,15 @@ fn safe_value(value: &[u8], secrets: &[String], max: usize) -> bool {
     printable(value, max) && !contains_secret(value, secrets)
 }
 
+pub(crate) fn anthropic_rate_header(name: &str) -> bool {
+    name.starts_with("anthropic-ratelimit-") || name == "anthropic-organization-id"
+}
+
 pub(crate) fn rate_header(name: &str) -> bool {
-    name == "retry-after" || name.starts_with("x-ratelimit-") || ResponsesAdapter::rate_header(name)
+    name == "retry-after"
+        || name.starts_with("x-ratelimit-")
+        || anthropic_rate_header(name)
+        || ResponsesAdapter::rate_header(name)
 }
 
 fn returned(
@@ -1311,6 +1344,7 @@ fn returned(
         .filter_map(|(name, value)| {
             let name = name.as_str();
             let rate = ResponsesAdapter::rate_header(name)
+                || anthropic_rate_header(name)
                 || (matches!(status, 429 | 503) && rate_header(name));
             if forbidden_header(name)
                 || contains_secret(name.as_bytes(), secrets)

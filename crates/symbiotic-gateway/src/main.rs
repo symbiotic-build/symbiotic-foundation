@@ -90,6 +90,7 @@ fn import_login(
                         Some("chatgpt_codex") => LoginFamily::ChatgptCodex,
                         Some("xai_grok") => LoginFamily::XaiGrok,
                         Some("kimi_code") => LoginFamily::KimiCode,
+                        Some("anthropic_claude") => LoginFamily::AnthropicClaude,
                         _ => return Err(InvalidRequest),
                     },
                 );

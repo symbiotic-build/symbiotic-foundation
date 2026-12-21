@@ -193,6 +193,42 @@ impl Usage {
             },
         })
     }
+
+    pub(crate) fn from_anthropic(raw: &serde_json::Map<String, Value>) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        let uncached = raw.get("input_tokens").and_then(Value::as_u64);
+        let cache_read = raw.get("cache_read_input_tokens").and_then(Value::as_u64);
+        let cache_write = raw
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64);
+        let output = raw.get("output_tokens").and_then(Value::as_u64);
+        let total_input = match (uncached, cache_read, cache_write) {
+            (None, None, None) => None,
+            _ => uncached
+                .unwrap_or(0)
+                .checked_add(cache_read.unwrap_or(0))
+                .and_then(|sum| sum.checked_add(cache_write.unwrap_or(0))),
+        };
+        let mut normalized = HashMap::new();
+        if let Some(v) = total_input {
+            normalized.insert("input_tokens", v);
+        }
+        if let Some(v) = cache_read {
+            normalized.insert("cached_input_tokens", v);
+        }
+        if let Some(v) = cache_write {
+            normalized.insert("cache_write_tokens", v);
+        }
+        if let Some(v) = output {
+            normalized.insert("output_tokens", v);
+        }
+        Some(Self {
+            normalized,
+            provider: Value::Object(raw.clone()),
+        })
+    }
 }
 
 /// Optional field-preserving provider usage captured by CLI drivers for `RequestRecord`.
