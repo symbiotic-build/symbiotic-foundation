@@ -30,6 +30,7 @@ pub use balance::{BalanceConfig, BalanceProvider, Currency, LowBalance};
 use forward::RequestLog;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -155,6 +156,12 @@ pub struct PassthroughRoute {
     pub stream: StreamDialect,
     /// Lowercase request header allowlist, excluding authentication and hop headers.
     pub forward_headers: Vec<String>,
+    /// Optional exact caller model allowlist for JSON POST bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
+    /// Optional JSON fields merged into every caller body before forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_json_fields: Option<Map<String, Value>>,
     /// Lowercase response header allowlist, excluding cookies and hop headers.
     #[serde(default)]
     pub return_headers: Vec<String>,
@@ -198,6 +205,9 @@ pub struct PassthroughRoute {
 }
 
 impl PassthroughRoute {
+    fn has_body_policy(&self) -> bool {
+        self.allowed_models.is_some() || self.force_json_fields.is_some()
+    }
     /// The account name for records, the quota gate and the core's budgets.
     /// `%` and `/` inside a component are percent-encoded, so `org/team` + `prod`
     /// and `org` + `team/prod` stay distinct, and a shared key never contains a bare `/`.
@@ -217,6 +227,58 @@ impl PassthroughRoute {
             requests_per_minute: self.requests_per_minute,
             rate_burst_seconds: self.rate_burst_seconds,
             ..Default::default()
+        }
+    }
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.trim() == model
+        && !model.chars().any(char::is_whitespace)
+        && !model.chars().any(char::is_control)
+}
+
+fn body_policy_valid(route: &PassthroughRoute) -> bool {
+    if route.has_body_policy() && route.method != PassthroughMethod::Post {
+        return false;
+    }
+    if let Some(models) = &route.allowed_models {
+        let mut seen = HashSet::new();
+        if models.is_empty()
+            || models
+                .iter()
+                .any(|model| !valid_model(model) || !seen.insert(model))
+        {
+            return false;
+        }
+    }
+    if let Some(fields) = &route.force_json_fields {
+        if fields.is_empty() {
+            return false;
+        }
+        if let Some(model) = fields.get("model") {
+            let Some(model) = model.as_str().filter(|model| valid_model(model)) else {
+                return false;
+            };
+            if route
+                .allowed_models
+                .as_ref()
+                .is_some_and(|models| !models.iter().any(|allowed| allowed == model))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn merge_json_fields(target: &mut Map<String, Value>, forced: &Map<String, Value>) {
+    for (key, value) in forced {
+        if let (Some(Value::Object(existing)), Value::Object(fields)) = (target.get_mut(key), value)
+        {
+            merge_json_fields(existing, fields);
+        } else {
+            target.insert(key.clone(), value.clone());
         }
     }
 }
@@ -382,6 +444,7 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
             || route.max_held_event_bytes == 0
             || route.max_in_flight == 0
             || route.requests_per_minute == Some(0)
+            || !body_policy_valid(route)
             || route.idle_timeout_seconds == 0
             || route.error_messages.len() > 32
             || route.error_messages.iter().any(|rule| {
@@ -395,6 +458,8 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
                     &r.name == n
                         && r.stream == route.stream
                         && r.method == route.method
+                        && r.allowed_models == route.allowed_models
+                        && r.force_json_fields == route.force_json_fields
                         && forwarded(r) == forwarded(route)
                         && (proxy.is_none()
                             || r.egress_proxy
@@ -937,6 +1002,60 @@ async fn read_request(socket: &mut UnixStream, max_header_bytes: u32) -> Result<
         length,
     })
 }
+
+fn policy_media_type(
+    headers: &[(String, Vec<u8>)],
+) -> std::result::Result<(), (u16, &'static str)> {
+    for (name, value) in headers {
+        if name == "content-encoding" && !trim_ows(value).eq_ignore_ascii_case(b"identity") {
+            return Err((415, "unsupported_content_encoding"));
+        }
+        if name == "content-type" {
+            let media = trim_ows(value.split(|byte| *byte == b';').next().unwrap_or_default());
+            let json = media.eq_ignore_ascii_case(b"application/json")
+                || (media.len() > b"application/+json".len()
+                    && media[..12].eq_ignore_ascii_case(b"application/")
+                    && media[12..].to_ascii_lowercase().ends_with(b"+json"));
+            if !json {
+                return Err((415, "unsupported_media_type"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_body_policy(
+    route: &PassthroughRoute,
+    body: Vec<u8>,
+) -> std::result::Result<(Vec<u8>, String), (u16, &'static str)> {
+    let Value::Object(mut object) =
+        serde_json::from_slice::<Value>(&body).map_err(|_| (400, "invalid_json"))?
+    else {
+        return Err((400, "invalid_json"));
+    };
+    if route.allowed_models.as_ref().is_some_and(|models| {
+        !object
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(|model| models.iter().any(|allowed| allowed == model))
+    }) {
+        return Err((403, "model_not_allowed"));
+    }
+    if let Some(fields) = &route.force_json_fields {
+        merge_json_fields(&mut object, fields);
+    }
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    // Send exactly the object that was checked, even if the caller supplied duplicate keys.
+    let body = serde_json::to_vec(&Value::Object(object)).map_err(|_| (400, "invalid_json"))?;
+    if body.len() > route.max_request_bytes {
+        return Err((413, "request_too_large"));
+    }
+    Ok((body, model))
+}
 async fn read_run(socket: &mut UnixStream) -> Result<String> {
     let mut bytes = Vec::new();
     for _ in 0..70 {
@@ -1063,6 +1182,14 @@ async fn connection_request(
         wait.request_id = id.to_owned();
     }
     wait.records = Some(pass.records.clone());
+    if route.config.has_body_policy() {
+        if invalid_id {
+            return refuse(process, socket, 400, "request_id_invalid", wait).await;
+        }
+        if let Err((status, code)) = policy_media_type(&request.headers) {
+            return refuse(process, socket, status, code, wait).await;
+        }
+    }
     if request.length > route.config.max_request_bytes {
         return refuse(process, socket, 413, "request_too_large", wait).await;
     }
@@ -1074,10 +1201,20 @@ async fn connection_request(
         .await
         .map_err(|_| GatewayError::Transport)?
         .map_err(|_| GatewayError::Transport)?;
-    wait.model = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v["model"].as_str().map(str::to_owned))
-        .unwrap_or_default();
+    if route.config.has_body_policy() {
+        match apply_body_policy(&route.config, body) {
+            Ok((rewritten, model)) => {
+                wait.model = model;
+                body = rewritten;
+            }
+            Err((status, code)) => return refuse(process, socket, status, code, wait).await,
+        }
+    } else {
+        wait.model = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["model"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+    }
     let (mut read, mut write) = socket.into_split();
     // One request per connection. EOF or extra caller bytes cancel the entire work.
     let cancelled = async {

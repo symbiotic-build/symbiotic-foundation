@@ -632,6 +632,12 @@ impl Passthrough {
         let mut authentication: Option<(HeaderMap, Option<LoginRequest>)> = None;
         loop {
             wait.prepare_record(route, &request_model);
+            if route.config.has_body_policy() && body.len() > route.config.max_request_bytes {
+                wait.refused = Some("request_too_large");
+                return self
+                    .local_error(write, started, 413, "request_too_large", wait, None)
+                    .await;
+            }
             if route.account.is_cooldown_write_failed() {
                 wait.refused = Some("cooldown_persist_failed");
                 return self
@@ -778,6 +784,13 @@ impl Passthrough {
                 }
             }
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+            if route.config.has_body_policy() {
+                headers.insert(
+                    "content-length",
+                    HeaderValue::from_str(&body.len().to_string())
+                        .map_err(|_| GatewayError::InvalidRequest)?,
+                );
+            }
             let destination = &route.config.destination;
             #[cfg(test)]
             let wire_url = self.wire_base.as_ref().map(|base| {
