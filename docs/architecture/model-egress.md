@@ -1008,7 +1008,12 @@ Any forced `input` becomes the base input used by Responses stream continuations
 Empty policies and policy-bearing GET routes fail configuration validation. Fallback
 routes must carry identical policies. Local refusals use `unsupported_content_encoding`
 or `unsupported_media_type` (415), `invalid_json` (400), `model_not_allowed` (403),
-or `request_too_large` (413). Response streaming is unaffected.
+or `request_too_large` (413). Before streaming begins, initial requests,
+pre-stream retries and fallback switches return HTTP 413 with
+`{"error":{"code":"request_too_large"}}` when oversized. Once SSE streaming
+has started, an oversized Responses continuation ends the stream with SSE
+`event: error` carrying `code: "request_too_large"`. Response streaming is
+otherwise unaffected.
 
 Only configured `forward_headers` are copied, with printable ASCII values of 1 to
 8 192 bytes. Authentication, cookies, host, forwarding and hop-by-hop headers are

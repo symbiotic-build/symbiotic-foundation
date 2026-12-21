@@ -1181,17 +1181,20 @@ async fn connection_request(
         wait.span.record("request_id", id);
         wait.request_id = id.to_owned();
     }
-    if invalid_id {
-        return refuse(process, socket, 400, "request_id_invalid", wait).await;
-    }
     wait.records = Some(pass.records.clone());
-    if route.config.has_body_policy()
-        && let Err((status, code)) = policy_media_type(&request.headers)
-    {
-        return refuse(process, socket, status, code, wait).await;
+    if route.config.has_body_policy() {
+        if invalid_id {
+            return refuse(process, socket, 400, "request_id_invalid", wait).await;
+        }
+        if let Err((status, code)) = policy_media_type(&request.headers) {
+            return refuse(process, socket, status, code, wait).await;
+        }
     }
     if request.length > route.config.max_request_bytes {
         return refuse(process, socket, 413, "request_too_large", wait).await;
+    }
+    if invalid_id {
+        return refuse(process, socket, 400, "request_id_invalid", wait).await;
     }
     let mut body = vec![0; request.length];
     tokio::time::timeout(timeout, socket.read_exact(&mut body))

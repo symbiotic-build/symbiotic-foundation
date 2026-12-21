@@ -202,6 +202,7 @@ async fn policy_refusals_keep_valid_ids_and_reject_retry_receipts_first() {
     for (id, body, status) in [
         ("job-1", br#"{"model":"denied"}"#.as_slice(), 403),
         ("job-1.2", b"invalid".as_slice(), 400),
+        ("", b"invalid".as_slice(), 400),
     ] {
         let caller = harness
             .connect(
@@ -210,7 +211,11 @@ async fn policy_refusals_keep_valid_ids_and_reject_retry_receipts_first() {
                 &format!("x-symbiotic-request-id: {id}\r\n"),
             )
             .await;
-        assert_eq!(decoded(&read(caller).await).0, status);
+        let (actual, _, response) = decoded(&read(caller).await);
+        assert_eq!(actual, status);
+        if status == 400 {
+            assert_eq!(response, br#"{"error":{"code":"request_id_invalid"}}"#);
+        }
     }
     let ids: Vec<_> = capture
         .lines()
@@ -220,10 +225,13 @@ async fn policy_refusals_keep_valid_ids_and_reject_retry_receipts_first() {
         .collect();
     assert_eq!(ids[0], "job-1");
     assert!(ids[1].starts_with("local-"));
+    assert!(ids[2].starts_with("local-"));
     let records = request_records(&harness).await;
-    assert_eq!(records.len(), 1);
+    assert_eq!(records.len(), 2);
     assert_eq!(records[0]["request_id"], "job-1");
     assert_eq!(records[0]["status"], 403);
+    assert_eq!(records[1]["request_id"], ids[2]);
+    assert_eq!(records[1]["status"], 400);
 }
 
 #[tokio::test]
