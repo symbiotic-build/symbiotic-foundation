@@ -4,11 +4,11 @@
 configured HTTPS destinations. It injects owner-only static credentials or renewable
 login credentials. Initial and pre-stream caller bodies pass through unmodified
 (Responses retries after partial streamed output still generate continuations to finish
-interrupted answers), and supported streaming responses scrub credentials and join
-continuations. POST routes can opt in to read-only model allowlists, and
-`forward_headers` supports prefix or `*` wildcards while keeping forbidden headers
-excluded. Account admission, cooldowns and pacing use
-`symbiotic-ai-runtime`.
+interrupted answers), while the gateway scrubs Chat Completions streams and Responses
+failure events and joins Responses continuations across retries. POST routes can opt
+in to read-only model allowlists, and `forward_headers` supports prefix or `*`
+wildcards while keeping forbidden headers excluded. Account admission, cooldowns and
+pacing use `symbiotic-ai-runtime`.
 
 When configured, the health file reports route login state, cooldowns, retries,
 waiting requests, rate limits and balance. Shutdown publishes `stopping`
