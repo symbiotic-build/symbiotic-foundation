@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 const CODEX_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const GROK_CLIENT: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const KIMI_CLIENT: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
+const CLAUDE_CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const RENEWAL_WINDOW_SECS: u64 = 300;
 const UNAVAILABLE: GatewayError = GatewayError::CredentialUnavailable;
 type Result<T> = std::result::Result<T, GatewayError>;
@@ -37,6 +38,7 @@ impl LoginFamily {
             Self::ChatgptCodex => "https://auth.openai.com",
             Self::XaiGrok => "https://auth.x.ai",
             Self::KimiCode => "https://auth.kimi.com",
+            Self::AnthropicClaude => "https://console.anthropic.com",
         }
     }
     fn client_id(self) -> &'static str {
@@ -44,6 +46,7 @@ impl LoginFamily {
             Self::ChatgptCodex => CODEX_CLIENT,
             Self::XaiGrok => GROK_CLIENT,
             Self::KimiCode => KIMI_CLIENT,
+            Self::AnthropicClaude => CLAUDE_CLIENT,
         }
     }
 }
@@ -124,7 +127,7 @@ impl Store {
             LoginFamily::XaiGrok => {
                 headers.insert("x-xai-token-auth", HeaderValue::from_static("xai-grok-cli"));
             }
-            LoginFamily::KimiCode => {}
+            LoginFamily::KimiCode | LoginFamily::AnthropicClaude => {}
         }
         Ok(headers)
     }
@@ -150,9 +153,9 @@ impl Store {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginHealth {
-    /// Token remains valid for more than 300 seconds (Grok) or two days (Codex/Kimi).
+    /// Token remains valid for more than 300 seconds (Grok/Claude) or two days (Codex/Kimi).
     Ok,
-    /// Token expires within 300 seconds (Grok) or two days (Codex/Kimi).
+    /// Token expires within 300 seconds (Grok/Claude) or two days (Codex/Kimi).
     Expiring,
     /// A safe-to-retry exchange failed, or a retried request got another 401.
     RenewalFailed,
@@ -342,7 +345,10 @@ impl Login {
         let renewing = self.renewing.load(std::sync::atomic::Ordering::Acquire);
         let fenced = self.fence.metadata().map_err(|_| UNAVAILABLE)?.len() != 0;
         let failure = if renewing { None } else { failure };
-        let expiry_window = if self.family == LoginFamily::XaiGrok {
+        let expiry_window = if matches!(
+            self.family,
+            LoginFamily::XaiGrok | LoginFamily::AnthropicClaude
+        ) {
             RENEWAL_WINDOW_SECS
         } else {
             2 * 24 * 60 * 60
@@ -635,7 +641,7 @@ fn jwt_exp(token: &str) -> Option<u64> {
     jwt_claims::<Claims>(token).map(|claims| claims.exp)
 }
 
-/// Import a native Codex auth.json, scoped Grok session, or Kimi Code login file.
+/// Import a native Codex auth.json, scoped Grok session, Kimi Code login file, or Claude credentials JSON.
 /// Runs no provider tool or network request. Import clears an uncertain renewal.
 /// Existing stores require `replace`; an active Login always refuses import.
 pub fn import_native(
@@ -786,6 +792,42 @@ fn parse_native(family: LoginFamily, bytes: &[u8]) -> Result<Store> {
             store.principal_id = token.principal_id;
             Ok(store)
         }
+        LoginFamily::AnthropicClaude => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ClaudeOAuth {
+                access_token: Token,
+                refresh_token: Token,
+                expires_at: f64,
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ClaudeFile {
+                claude_ai_oauth: ClaudeOAuth,
+            }
+            let native = serde_json::from_slice::<ClaudeFile>(bytes)
+                .map_err(|_| UNAVAILABLE)?
+                .claude_ai_oauth;
+            if !native.expires_at.is_finite()
+                || native.expires_at <= 0.0
+                || native.expires_at >= u64::MAX as f64
+            {
+                return Err(UNAVAILABLE);
+            }
+            let secs = if native.expires_at >= 100_000_000_000.0 {
+                (native.expires_at / 1000.0).floor()
+            } else {
+                native.expires_at.floor()
+            };
+            if secs <= 0.0 || secs >= u64::MAX as f64 {
+                return Err(UNAVAILABLE);
+            }
+            let mut store = store();
+            store.expires_at = secs as u64;
+            store.access_token = native.access_token;
+            store.refresh_token = native.refresh_token;
+            Ok(store)
+        }
     }
 }
 
@@ -853,6 +895,7 @@ impl Http {
         let path = match family {
             LoginFamily::ChatgptCodex => Some("/oauth/token"),
             LoginFamily::KimiCode => Some("/api/oauth/token"),
+            LoginFamily::AnthropicClaude => Some("/v1/oauth/token"),
             LoginFamily::XaiGrok => None,
         };
         if let Some(path) = path {
@@ -918,6 +961,8 @@ impl Http {
                         std::env::consts::ARCH
                     ),
                 )
+        } else if store.family == LoginFamily::AnthropicClaude {
+            builder.json(&grant).header("accept", "application/json")
         } else {
             // URL query pairs use the same application/x-www-form-urlencoded
             // encoder. Reuse it without enabling reqwest's optional form crate.
@@ -1661,5 +1706,118 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_claude_import_native_and_refresh_over_json_exchange() {
+        crate::protect_process().unwrap();
+        let family: LoginFamily = serde_json::from_str("\"anthropic_claude\"").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let native_path = dir.path().join("native-claude.json");
+        let store_path = dir.path().join("claude-login.json");
+        let expires_at_ms = (now().unwrap() + 1800) * 1000 + 250;
+        let native_json = json!({
+            "claudeAiOauth": {
+                "accessToken": "synthetic-claude-access",
+                "refreshToken": "synthetic-claude-refresh",
+                "expiresAt": expires_at_ms,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max"
+            }
+        });
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&native_path, serde_json::to_vec(&native_json).unwrap()).unwrap();
+        fs::set_permissions(&native_path, fs::Permissions::from_mode(0o600)).unwrap();
+        import_native(family, &native_path, &store_path, false, LIMIT).unwrap();
+
+        let opened = Login::open(&store_path, family, LIMIT).unwrap();
+        let health = opened.health().await.unwrap();
+        assert_eq!(health, (LoginHealth::Ok, expires_at_ms / 1000));
+        let initial = opened.request().await.unwrap();
+        assert_eq!(
+            initial.headers()[AUTHORIZATION],
+            "Bearer synthetic-claude-access"
+        );
+        assert_eq!(initial.headers().len(), 1);
+        drop(opened);
+
+        let fixture = Fixture::start(200, "").await;
+        let expiring_path = dir.path().join("expiring-claude.json");
+        install(
+            &expiring_path,
+            &stored(family, now().unwrap() + 60),
+            false,
+            LIMIT,
+        )
+        .unwrap();
+        let mut login = Login::open(&expiring_path, family, LIMIT).unwrap();
+        login.test_transport(&fixture.base, Duration::from_secs(5));
+        let refreshed = login.request().await.unwrap();
+        assert_eq!(refreshed.headers()[AUTHORIZATION], "Bearer new-access");
+        assert_eq!(refreshed.headers().len(), 1);
+        {
+            let requests = fixture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0]
+                    .0
+                    .starts_with("POST /v1/oauth/token HTTP/1.1\r\n")
+            );
+            assert_eq!(
+                requests[0].1,
+                json!({
+                    "grant_type": "refresh_token",
+                    "client_id": CLAUDE_CLIENT,
+                    "refresh_token": "old-refresh"
+                })
+            );
+        }
+        drop(login);
+
+        let reopened = Login::open(&expiring_path, family, LIMIT).unwrap();
+        let reused = reopened.request().await.unwrap();
+        assert_eq!(reused.headers()[AUTHORIZATION], "Bearer new-access");
+    }
+
+    #[tokio::test]
+    async fn anthropic_claude_expired_login_dials_unix_connect_proxy() {
+        crate::protect_process().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("login");
+        let socket = dir.path().join("egress.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        install(
+            &path,
+            &stored(LoginFamily::AnthropicClaude, now().unwrap() - 1),
+            false,
+            LIMIT,
+        )
+        .unwrap();
+        let login = Login::open_with_proxy(
+            &path,
+            LoginFamily::AnthropicClaude,
+            LIMIT,
+            Some(&format!("unix://{}", socket.display())),
+        )
+        .unwrap();
+        let task = tokio::spawn(async move {
+            let (mut unix, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(unix.read_u8().await.unwrap());
+            }
+            assert!(
+                String::from_utf8_lossy(&head)
+                    .starts_with("CONNECT console.anthropic.com:443 HTTP/1.1\r\n")
+            );
+            unix.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(login.request().await.is_err());
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

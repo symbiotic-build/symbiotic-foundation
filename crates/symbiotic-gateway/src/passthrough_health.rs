@@ -73,7 +73,8 @@ impl Passthrough {
         let values: HashMap<_, _> = headers
             .iter()
             .filter_map(|(n, v)| {
-                (ResponsesAdapter::rate_header(n.as_str())
+                ((ResponsesAdapter::rate_header(n.as_str())
+                    || crate::passthrough::anthropic_rate_header(n.as_str()))
                     && !contains_secret(n.as_str().as_bytes(), &secrets)
                     && safe_value(v.as_bytes(), &secrets, 256))
                 .then(|| v.to_str().ok().map(|v| (n.to_string(), v.to_owned())))

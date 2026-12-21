@@ -1119,9 +1119,11 @@ gate. Another 429 extends the hold. Health exposes the hold's Unix deadline.
 
 The provider-neutral `symbiotic-model::item_stream` enum carries complete opaque
 items, deltas and their identity, provider sequence, usage and classified errors.
-The adapters support `stream: "openai_responses"` and `stream: "openai_chat_completions"`.
-Chat Completions accepts SSE and non-streaming JSON. Original bytes are relayed
+The adapters support `stream: "openai_responses"`, `stream: "openai_chat_completions"`, and `stream: "anthropic_messages"`.
+Chat Completions and Anthropic Messages accept SSE and non-streaming JSON. Original bytes are relayed
 without re-encoding. Unchanged Responses events round-trip exactly.
+Anthropic Messages forwards chunks unmodified after credential scrubbing without waiting for SSE record boundaries,
+while passively observing `message_start`/`message_delta`/JSON `usage` (`input_tokens` normalized as uncached + cache read + cache write) and `anthropic-ratelimit-*`/`anthropic-organization-id` headers. Static `owner_only_file` and `vault_socket` routes accept optional `auth_header: "bearer"` (default) or `"x_api_key"` (rejected on `login_file` routes).
 For Responses, the credential process holds each item's events until its done event, then releases
 them in order.
 Responses POST performs no response-body credential matching (operator decision 2026-10-26).
@@ -1138,7 +1140,10 @@ the private review-service issue (#493).
 `max_held_event_bytes` defaults to 67 108 864 and bounds one held Responses item's events.
 Chat Completions forwards complete SSE records progressively after scrubbing;
 the same setting bounds each record, not a complete choice.
-Overflow emits a visible error.
+Overflow emits a visible error. For `anthropic_messages`, `max_held_event_bytes`
+bounds passive SSE event inspection: if an SSE event exceeds the bound, passive
+model and usage observation drops only that oversized event without buffering,
+mutating, or failing the forwarded byte stream.
 
 On a handled Responses mid-answer failure, the queue discards partial output and continues
 with the original input plus every completed provider item exactly as received,
@@ -1275,7 +1280,9 @@ Configured `return_headers` carry safe printable ASCII values of 1–8 192 bytes
 Recognized provider rate-limit headers are forwarded on every status, including
 200, with the stricter 1–256 byte bound. The Responses adapter recognizes only
 primary/secondary used-percent, window-minutes, reset-at, limit-name and the four
-specified credit/reached-type headers. It accepts hyphenated server family names.
+specified credit/reached-type headers; Anthropic routes also recognize and
+auto-forward `anthropic-ratelimit-*` and `anthropic-organization-id`, retaining them
+in `meter.provider` and `health.rate_limits`. It accepts hyphenated server family names.
 Promotional headers are excluded. Values containing credentials are dropped.
 The latest safe provider rate-limit values and observation time appear in health.
 Responses without those headers leave the last observation. Authentication,
@@ -1283,7 +1290,7 @@ cookies and hop headers are refused in configuration. Local responses carry no
 upstream headers. An unmatched method/path returns 404 `route_not_found`.
 
 `SecretSource::LoginFile { path, family }` is valid only for passthrough.
-`chatgpt_codex`, `xai_grok` and `kimi_code` are closed login families with fixed issuers,
+`chatgpt_codex`, `xai_grok`, `kimi_code` and `anthropic_claude` are closed login families with fixed issuers,
 client IDs, renewal encodings and credential headers. The version-1 JSON store
 refuses unknown fields, wrong family values and insecure files. Tokens use
 zeroizing storage and have no diagnostic representation. A lifetime-exclusive
@@ -1291,7 +1298,7 @@ nonblocking lock prevents another owner or import while the process runs.
 
 Renewal occurs within 300 s of expiry under one async mutex per store.
 Grok logins also renew in the background at expiry minus 300 s while the process
-runs, without requests. Codex and Kimi renew only on requests.
+runs, without requests. Codex, Kimi and Claude renew only on requests.
 Concurrent callers and background renewal share the completed renewal. Before an
 exchange, the process writes and syncs a nonempty renewal fence and syncs its directory. It installs
 rotated tokens by syncing a temporary store, renaming it and syncing the directory.
@@ -1325,6 +1332,15 @@ fractional Unix seconds down and renews with a form grant at
 `https://api.kimi.com/coding/v1`; its route requires the Chat Completions dialect
 from [#162](https://github.com/symbiotic-build/symbiotic-foundation/issues/162).
 
+For Anthropic Claude, use `--family anthropic_claude` and the owner-only native
+credentials file (`~/.claude/.credentials.json`) as `--native`. The process reads
+`claudeAiOauth.accessToken`, `claudeAiOauth.refreshToken`, and numeric
+`claudeAiOauth.expiresAt` (interpreting values `>= 100 000 000 000` as Unix
+milliseconds and smaller values as Unix seconds, floored to whole seconds), and
+renews with a JSON `refresh_token` grant at
+`https://console.anthropic.com/v1/oauth/token` using public client ID
+`9d1c250a-e61b-44d9-88ed-5944d1962f5e`. Routes pair with `stream: "anthropic_messages"`.
+
 Import validates the family-specific fields and expiry, takes the
 same lifetime lock and atomically installs an owner-only store. Replacing a store
 requires `--replace`. A successful import clears the renewal fence. The native
@@ -1337,7 +1353,7 @@ Each replacement is synced and has mode 0640; the provisioned directory supplies
 only `version`, `state`, `updated_at` and per-route `name`, `login`, `expires_at`
 and `cooldown_until`, plus `retried_events`, `waiting`, `rate_limits`,
 `rate_limits_seen_at` and `new_session_hold_until`, plus optional `balance`. Login states are `ok`,
-`expiring` within 300 s for Grok or two days for Codex and Kimi,
+`expiring` within 300 s for Grok and Claude or two days for Codex and Kimi,
 `renewal_failed`, `login_required`, or `static`. SIGTERM and SIGINT publish
 `state: "stopping"` before closing the socket. Readers reject missing or malformed
 files, timestamps older than 30 s, stopping processes and unusable login states.

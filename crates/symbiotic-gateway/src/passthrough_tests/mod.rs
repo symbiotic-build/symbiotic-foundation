@@ -1,6 +1,7 @@
 //! Real Unix sockets and loopback providers. Only URL/TLS mapping is test injected.
 use super::*;
 
+mod anthropic_passthrough;
 mod core_forwarding;
 mod logging_and_chat;
 mod model_policy;
