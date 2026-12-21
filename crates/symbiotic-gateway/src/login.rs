@@ -153,9 +153,9 @@ impl Store {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginHealth {
-    /// Token remains valid for more than 300 seconds (Grok) or two days (Codex/Kimi).
+    /// Token remains valid for more than 300 seconds (Grok/Claude) or two days (Codex/Kimi).
     Ok,
-    /// Token expires within 300 seconds (Grok) or two days (Codex/Kimi).
+    /// Token expires within 300 seconds (Grok/Claude) or two days (Codex/Kimi).
     Expiring,
     /// A safe-to-retry exchange failed, or a retried request got another 401.
     RenewalFailed,
@@ -641,7 +641,7 @@ fn jwt_exp(token: &str) -> Option<u64> {
     jwt_claims::<Claims>(token).map(|claims| claims.exp)
 }
 
-/// Import a native Codex auth.json, scoped Grok session, or Kimi Code login file.
+/// Import a native Codex auth.json, scoped Grok session, Kimi Code login file, or Claude credentials JSON.
 /// Runs no provider tool or network request. Import clears an uncertain renewal.
 /// Existing stores require `replace`; an active Login always refuses import.
 pub fn import_native(

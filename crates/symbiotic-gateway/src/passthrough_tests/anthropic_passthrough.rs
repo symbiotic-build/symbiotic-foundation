@@ -8,6 +8,77 @@ fn anthropic_config(config: &mut GatewayConfig) {
     route.forward_headers = vec!["*".into()];
 }
 
+fn write_claude_login(dir: &std::path::Path) -> PathBuf {
+    let login_path = dir.join("claude-login.json");
+    let now_secs = Utc::now().timestamp() as u64;
+    write_private(
+        &login_path,
+        serde_json::to_string(&json!({
+            "version": 1,
+            "family": "anthropic_claude",
+            "issuer": "https://console.anthropic.com",
+            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "access_token": "synthetic-claude-token",
+            "refresh_token": "synthetic-claude-refresh",
+            "expires_at": now_secs + 3600
+        }))
+        .unwrap()
+        .as_bytes(),
+    );
+    login_path
+}
+
+async fn spawn_sse_stream_fixture() -> (Fixture, mpsc::Sender<Vec<u8>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (progress_tx, mut progress_rx) = mpsc::channel::<Vec<u8>>(8);
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let head_str = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        assert!(head_str.contains("authorization: bearer synthetic-claude-token\r\n"));
+        let length = head_str
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut req_body = vec![0; length];
+        socket.read_exact(&mut req_body).await.unwrap();
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        while let Some(chunk) = progress_rx.recv().await {
+            if chunk.is_empty() {
+                break;
+            }
+            socket
+                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&chunk).await.unwrap();
+            socket.write_all(b"\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        }
+    });
+    (
+        Fixture {
+            idle_timeout: None,
+            base,
+            incoming: mpsc::channel(1).1,
+            body_hold: Arc::new(Mutex::new(None)),
+            task,
+        },
+        progress_tx,
+    )
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn anthropic_passthrough_forwards_unmodified_request_and_sse_with_normalized_usage_and_rate_headers()
  {
@@ -79,24 +150,21 @@ async fn anthropic_passthrough_forwards_unmodified_request_and_sse_with_normaliz
         .unwrap();
 
     let (status, resp_head, resp_body) = decoded(&read(caller).await);
-    assert_eq!(status, 200);
-    assert_eq!(resp_body, raw_sse.as_bytes());
+    assert_eq!((status, resp_body.as_slice()), (200, raw_sse.as_bytes()));
     assert!(resp_head.contains("anthropic-ratelimit-unified-5h-utilization: 0.12\r\n"));
     assert!(resp_head.contains("anthropic-ratelimit-unified-7d-utilization: 0.34\r\n"));
     assert!(resp_head.contains("anthropic-organization-id: org-synthetic\r\n"));
     assert!(!resp_head.contains("x-ignored-provider"));
 
+    let expected_rate_headers = json!({
+        "anthropic-ratelimit-unified-5h-utilization": "0.12",
+        "anthropic-ratelimit-unified-7d-utilization": "0.34",
+        "anthropic-organization-id": "org-synthetic"
+    });
     let health = harness
         .health_where(|h| !h["routes"][0]["rate_limits_seen_at"].is_null())
         .await;
-    assert_eq!(
-        health["routes"][0]["rate_limits"],
-        json!({
-            "anthropic-ratelimit-unified-5h-utilization": "0.12",
-            "anthropic-ratelimit-unified-7d-utilization": "0.34",
-            "anthropic-organization-id": "org-synthetic"
-        })
-    );
+    assert_eq!(health["routes"][0]["rate_limits"], expected_rate_headers);
 
     let records = request_records(&harness).await;
     assert_eq!(records.len(), 1);
@@ -104,31 +172,13 @@ async fn anthropic_passthrough_forwards_unmodified_request_and_sse_with_normaliz
     assert_eq!(record["model"], json!("claude-opus-5-6"));
     assert_eq!(
         record["usage"]["normalized"],
-        json!({
-            "input_tokens": 115,
-            "cached_input_tokens": 80,
-            "cache_write_tokens": 10,
-            "output_tokens": 42
-        })
+        json!({"input_tokens": 115, "cached_input_tokens": 80, "cache_write_tokens": 10, "output_tokens": 42})
     );
     assert_eq!(
         record["usage"]["provider"],
-        json!({
-            "input_tokens": 25,
-            "cache_creation_input_tokens": 10,
-            "cache_read_input_tokens": 80,
-            "output_tokens": 42,
-            "service_tier": "standard"
-        })
+        json!({"input_tokens": 25, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 80, "output_tokens": 42, "service_tier": "standard"})
     );
-    assert_eq!(
-        record["meter"]["provider"],
-        json!({
-            "anthropic-ratelimit-unified-5h-utilization": "0.12",
-            "anthropic-ratelimit-unified-7d-utilization": "0.34",
-            "anthropic-organization-id": "org-synthetic"
-        })
-    );
+    assert_eq!(record["meter"]["provider"], expected_rate_headers);
     let _ = capture.lines();
 }
 
@@ -141,7 +191,8 @@ async fn anthropic_passthrough_non_streaming_json_normalizes_usage_and_injects_x
     })
     .await;
 
-    let req_body = br#"{"model":"claude-opus-5-6","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+    let req_body =
+        br#"{"model":"claude-opus-5-6","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
     let caller = harness
         .connect(
             "/v1/messages",
@@ -174,11 +225,7 @@ async fn anthropic_passthrough_non_streaming_json_normalizes_usage_and_injects_x
     assert_eq!(record["model"], json!("claude-opus-5-6"));
     assert_eq!(
         record["usage"]["normalized"],
-        json!({
-            "input_tokens": 14,
-            "cached_input_tokens": 4,
-            "output_tokens": 6
-        })
+        json!({"input_tokens": 14, "cached_input_tokens": 4, "output_tokens": 6})
     );
     assert!(
         record["usage"]["normalized"]
@@ -195,22 +242,7 @@ async fn anthropic_route_validation_model_allowlist_and_stream_no_retry_after_fi
     cfg.passthrough.routes[0].auth_header = Some(AuthHeader::XApiKey);
     assert_eq!(cfg.validate_routes(), Ok(()));
 
-    let login_path = dir.path().join("claude-login.json");
-    let now_secs = Utc::now().timestamp() as u64;
-    write_private(
-        &login_path,
-        serde_json::to_string(&json!({
-            "version": 1,
-            "family": "anthropic_claude",
-            "issuer": "https://console.anthropic.com",
-            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-            "access_token": "synthetic-claude-token",
-            "refresh_token": "synthetic-claude-refresh",
-            "expires_at": now_secs + 3600
-        }))
-        .unwrap()
-        .as_bytes(),
-    );
+    let login_path = write_claude_login(dir.path());
     cfg.passthrough.routes[0].secret = SecretSource::LoginFile {
         path: login_path.clone(),
         family: LoginFamily::AnthropicClaude,
@@ -219,45 +251,7 @@ async fn anthropic_route_validation_model_allowlist_and_stream_no_retry_after_fi
     cfg.passthrough.routes[0].auth_header = None;
     assert_eq!(cfg.validate_routes(), Ok(()));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let (progress_tx, mut progress_rx) = mpsc::channel::<Vec<u8>>(8);
-    let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(socket.read_u8().await.unwrap());
-        }
-        let head_str = String::from_utf8_lossy(&head).to_ascii_lowercase();
-        assert!(head_str.contains("authorization: bearer synthetic-claude-token\r\n"));
-        let length = head_str
-            .lines()
-            .find_map(|l| l.strip_prefix("content-length: "))
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut req_body = vec![0; length];
-        socket.read_exact(&mut req_body).await.unwrap();
-        socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        while let Some(chunk) = progress_rx.recv().await {
-            if chunk.is_empty() {
-                break;
-            }
-            socket
-                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-                .await
-                .unwrap();
-            socket.write_all(&chunk).await.unwrap();
-            socket.write_all(b"\r\n").await.unwrap();
-            socket.flush().await.unwrap();
-        }
-    });
-
+    let (login_fixture, progress_tx) = spawn_sse_stream_fixture().await;
     let hook: RetryHook = Arc::new(|_| {
         Some(RetryRule {
             action: RetryAction::RetrySame,
@@ -267,13 +261,6 @@ async fn anthropic_route_validation_model_allowlist_and_stream_no_retry_after_fi
             },
         })
     });
-    let login_fixture = Fixture {
-        idle_timeout: None,
-        base,
-        incoming: mpsc::channel(1).1,
-        body_hold: Arc::new(Mutex::new(None)),
-        task: server,
-    };
     let harness = Harness::with_hook(
         &login_fixture,
         |c| {
@@ -314,4 +301,12 @@ async fn anthropic_route_validation_model_allowlist_and_stream_no_retry_after_fi
         b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_disconnect\"}\n\n",
     );
     assert_eq!((status, body), (200, expected));
+    // Prove the retry_decision guard prevented retries after the first byte reached the caller:
+    // both the allowed call and the local 403 model_not_allowed refusal record one entry each (2 total,
+    // never 4 from 3 upstream attempts on the disconnected stream).
+    let records = request_records(&harness).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["status"], json!(403));
+    assert_eq!(records[1]["status"], json!(200));
+    assert!(!records[1]["request_id"].as_str().unwrap().ends_with(".2"));
 }

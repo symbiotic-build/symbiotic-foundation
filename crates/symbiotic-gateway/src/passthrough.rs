@@ -189,7 +189,7 @@ pub struct PassthroughRoute {
     pub max_request_bytes: usize,
     /// Maximum upstream body bytes; overflow ends the response.
     pub max_response_bytes: usize,
-    /// Provisional retained event-envelope bound per item; defaults to 64 MiB.
+    /// Provisional retained event-envelope bound per item or SSE event; defaults to 64 MiB.
     #[serde(default = "crate::stream::default_max_held_event_bytes")]
     pub max_held_event_bytes: usize,
     /// Shared account slot cap, required and positive.
