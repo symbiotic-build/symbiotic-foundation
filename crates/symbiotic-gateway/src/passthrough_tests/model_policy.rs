@@ -46,6 +46,9 @@ fn model_body_policy_and_wildcard_header_validation_fails_closed() {
         vec!["x-forwarded-*"],
         vec!["x-symbiotic-*"],
         vec!["authorization"],
+        vec!["proxy-connection"],
+        vec!["x-api-key"],
+        vec!["x-goog-api-key"],
         vec!["*", "*"],
         vec!["x-codex-*", "x-codex-*"],
     ] {
@@ -74,67 +77,6 @@ fn model_body_policy_and_wildcard_header_validation_fails_closed() {
     assert_eq!(cfg.validate_routes(), Err(GatewayError::InvalidRequest));
 }
 
-#[test]
-fn read_only_model_check_and_header_patterns_without_sockets() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut settings = config(dir.path());
-    let route = settings.passthrough.routes.remove(0);
-    let mut route = route;
-    route.allowed_models = Some(vec!["allowed".into()]);
-
-    for (body, status, code) in [
-        (
-            br#"{"model":"denied"}"#.as_slice(),
-            403,
-            "model_not_allowed",
-        ),
-        (br#"{}"#, 403, "model_not_allowed"),
-        (br#"{"model":null}"#, 403, "model_not_allowed"),
-        (
-            br#"{"model":"denied","model":"allowed"}"#,
-            400,
-            "invalid_json",
-        ),
-        (
-            br#"{"model":"allowed","model":"allowed"}"#,
-            400,
-            "invalid_json",
-        ),
-        (b"[]", 400, "invalid_json"),
-        (b"invalid", 400, "invalid_json"),
-    ] {
-        assert_eq!(
-            check_allowed_model(&route, body).unwrap_err(),
-            (status, code)
-        );
-    }
-    assert_eq!(
-        check_allowed_model(&route, br#"{"model":"allowed"}"#).unwrap(),
-        "allowed"
-    );
-    assert_eq!(
-        policy_media_type(&[("content-encoding".into(), b"gzip".to_vec())]).unwrap_err(),
-        (415, "unsupported_content_encoding")
-    );
-    assert_eq!(
-        policy_media_type(&[("content-type".into(), b"text/plain".to_vec())]).unwrap_err(),
-        (415, "unsupported_media_type")
-    );
-    assert!(
-        policy_media_type(&[(
-            "content-type".into(),
-            b"application/problem+json; charset=utf-8".to_vec()
-        )])
-        .is_ok()
-    );
-    assert!(forward_header_allowed(
-        &["x-codex-*".into()],
-        "x-codex-cyber-access-program"
-    ));
-    assert!(!forward_header_allowed(&["x-codex-*".into()], "user-agent"));
-    assert!(forward_header_allowed(&["*".into()], "user-agent"));
-}
-
 #[tokio::test]
 async fn model_allowlist_refuses_before_upstream_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -150,9 +92,16 @@ async fn model_allowlist_refuses_before_upstream_connection() {
             "model_not_allowed",
         ),
         (br#"{}"#, "", 403, "model_not_allowed"),
+        (br#"{"model":null}"#, "", 403, "model_not_allowed"),
         (br#"{"model":5}"#, "", 403, "model_not_allowed"),
         (
             br#"{"model":"denied","model":"allowed"}"#,
+            "",
+            400,
+            "invalid_json",
+        ),
+        (
+            br#"{"model":"allowed","model":"allowed"}"#,
             "",
             400,
             "invalid_json",
@@ -354,7 +303,7 @@ async fn wildcard_forward_headers_pass_native_headers_unmodified_and_strip_forbi
             .connect(
                 "/v1/responses",
                 b"{}",
-                "Content-Type: application/json\r\nX-Codex-Cyber-Access-Program: daybreak_blue\r\nOpenAI-Beta: assistants=v2\r\nUser-Agent: codex_cli_rs/0.172.0\r\nAuthorization: Bearer attacker\r\nCookie: attacker\r\nX-Forwarded-For: 198.51.100.1\r\nX-Symbiotic-Request-Id: req-1\r\nX-Xai-Token-Auth: attacker\r\nConnection: x-hop\r\nX-Hop: attacker\r\nOriginator: spoofed\r\nChatGPT-Account-ID: spoofed\r\n",
+                "Content-Type: application/json\r\nX-Codex-Cyber-Access-Program: daybreak_blue\r\nOpenAI-Beta: assistants=v2\r\nUser-Agent: codex_cli_rs/0.172.0\r\nAuthorization: Bearer attacker\r\nCookie: attacker\r\nProxy-Connection: keep-alive\r\nX-Api-Key: caller-secret\r\nX-Goog-Api-Key: caller-secret\r\nX-Forwarded-For: 198.51.100.1\r\nX-Symbiotic-Request-Id: req-1\r\nX-Symbiotic-Run: run-1\r\nX-Symbiotic-Machine: host-1\r\nX-Xai-Token-Auth: attacker\r\nConnection: x-hop\r\nX-Hop: attacker\r\nOriginator: spoofed\r\nChatGPT-Account-ID: spoofed\r\n",
             )
             .await;
         let upstream = fixture.next().await;
@@ -373,7 +322,16 @@ async fn wildcard_forward_headers_pass_native_headers_unmodified_and_strip_forbi
         } else {
             assert!(!upstream.head.contains("openai-beta:"));
         }
-        for forbidden in ["attacker", "x-forwarded-for", "x-symbiotic-", "spoofed"] {
+        for forbidden in [
+            "attacker",
+            "caller-secret",
+            "proxy-connection",
+            "x-api-key",
+            "x-goog-api-key",
+            "x-forwarded-for",
+            "x-symbiotic-",
+            "spoofed",
+        ] {
             assert!(!upstream.head.contains(forbidden), "{forbidden}");
         }
         assert!(

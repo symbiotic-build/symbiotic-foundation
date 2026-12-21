@@ -2,10 +2,12 @@
 
 `symbiotic-gateway` forwards trusted same-user HTTP requests from a Unix socket to
 configured HTTPS destinations. It injects owner-only static credentials or renewable
-login credentials. Caller bodies and supported streaming responses pass through
-unmodified; POST routes can opt in to read-only model allowlists, and `forward_headers`
-supports prefix or `*` wildcards while keeping forbidden headers excluded. Account
-admission, cooldowns and pacing use
+login credentials. Initial and pre-stream caller bodies pass through unmodified
+(Responses retries after partial streamed output still generate continuations to finish
+interrupted answers), and supported streaming responses scrub credentials and join
+continuations. POST routes can opt in to read-only model allowlists, and
+`forward_headers` supports prefix or `*` wildcards while keeping forbidden headers
+excluded. Account admission, cooldowns and pacing use
 `symbiotic-ai-runtime`.
 
 When configured, the health file reports route login state, cooldowns, retries,
@@ -49,7 +51,10 @@ The JSON configuration refuses unknown fields and has no `version` field:
 
 The `passthrough` object retains its existing JSON shape (`passthrough.routes`
 may be empty only when `passthrough.health_path` is unset, e.g. when `cli` is the
-active listener). Routes retain their
+active listener). Note for upgrades from `#264`: the temporary `force_json_fields`
+route setting is retired and rejected at startup; remove `force_json_fields` from
+route configs before restarting and have callers send required JSON fields
+directly. Routes retain their
 method/path bindings, destinations, secret sources, stream dialects, header
 allowlists, byte limits, account policies, retry settings, balance polling and new-session settings. Secret backends are
 `owner_only_file`, `login_file`, and opt-in `vault_socket`. The vault socket

@@ -995,14 +995,19 @@ and same-UID peer check. It accepts one request per connection.
 
 By default, the provider receives the caller body unchanged, including its JSON spacing
 and non-JSON bytes. No-mutation invariant: passthrough routes must never mutate,
-inject, forge or re-serialize client JSON bodies or header values sent to external
-model providers; the gateway only attaches upstream credentials, sets
-`Accept-Encoding: identity` and strips forbidden transport/auth/local headers. POST
+inject, forge or re-serialize initial or pre-stream client JSON bodies or header values
+sent to external model providers; the gateway only attaches upstream credentials, sets
+`Accept-Encoding: identity` and strips forbidden transport, auth, provider API-key and
+`x-symbiotic-*` headers. Pre-existing Responses mid-stream continuation retries after
+partial output remain the sole authorized exception, appending completed output items to
+`input` so interrupted answers can finish. POST
 routes may opt in to read-only `allowed_models`: the gateway inspects the JSON
 object for a unique `"model"` key, rejects non-identity `Content-Encoding`, any
 present non-JSON `Content-Type` and disallowed or missing models before credential
 lookup or upstream admission, then forwards the caller's exact original bytes
 untouched. Missing `Content-Type` is accepted when the body is valid JSON.
+Upgrading routes that previously set `force_json_fields` must remove that retired
+field before startup and have callers send required JSON fields directly.
 Empty allowlists and `allowed_models` on GET routes fail configuration validation.
 Fallback routes must carry an identical `allowed_models` list. Local refusals use
 `unsupported_content_encoding` or `unsupported_media_type` (415), `invalid_json`

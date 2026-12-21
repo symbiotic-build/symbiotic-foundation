@@ -1,11 +1,13 @@
 //! Peer-authenticated HTTP forwarding through the runtime's account admission.
 //!
-//! No-mutation invariant: traffic to external model providers must forward caller JSON
-//! request bodies and matching client headers unmodified. The gateway only attaches
-//! gateway-owned upstream credentials, sets `Accept-Encoding: identity`, and strips
-//! hop-by-hop, forwarding, authentication, cookie, and internal Symbiotic headers.
-//! Route policies (`allowed_models`) are strictly read-only and never rewrite or
-//! re-serialize caller bytes.
+//! No-mutation invariant: traffic to external model providers must forward initial and
+//! pre-stream caller JSON request bodies and matching client headers unmodified. The
+//! gateway only attaches gateway-owned upstream credentials, sets `Accept-Encoding:
+//! identity`, and strips hop-by-hop, forwarding, authentication, provider API key,
+//! cookie, and `x-symbiotic-*` local headers. Route policies (`allowed_models`) are
+//! strictly read-only and never rewrite or re-serialize caller bytes; pre-existing
+//! Responses mid-stream continuation retries after partial output (`ItemJoin`) remain
+//! the sole authorized exception.
 //!
 //! Ordering: authenticate peer, parse and match, check credential, acquire adaptive permit and FIFO slot,
 //! wait for shared cooldown, renew, pace, recheck cooldown, send. Hold the slot through
@@ -278,6 +280,7 @@ fn forbidden_header(name: &str) -> bool {
             | "set-cookie"
             | "host"
             | "connection"
+            | "proxy-connection"
             | "keep-alive"
             | "transfer-encoding"
             | "content-length"
@@ -291,11 +294,12 @@ fn forbidden_header(name: &str) -> bool {
             | "via"
             | "originator"
             | "chatgpt-account-id"
+            | "x-api-key"
+            | "x-goog-api-key"
             | "x-xai-token-auth"
-            | "x-symbiotic-retry-policy"
             | symbiotic_core::logging::REQUEST_ID_HEADER
-            | "x-symbiotic-queue-waited-ms"
     ) || name.starts_with("x-forwarded-")
+        || name.starts_with("x-symbiotic-")
 }
 fn header_list_valid(headers: &[String], response: bool) -> bool {
     let mut seen = HashSet::new();
