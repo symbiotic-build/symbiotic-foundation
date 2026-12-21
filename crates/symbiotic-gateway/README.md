@@ -2,8 +2,10 @@
 
 `symbiotic-gateway` forwards trusted same-user HTTP requests from a Unix socket to
 configured HTTPS destinations. It injects owner-only static credentials or renewable
-login credentials. The caller's body and supported streaming responses keep their
-existing passthrough behavior. Account admission, cooldowns and pacing use `symbiotic-ai-runtime`.
+login credentials. Without a route body policy, caller bytes pass through unchanged;
+supported streaming responses retain their existing behavior. POST routes can opt in
+to model allowlists and forced JSON fields. Account admission, cooldowns and pacing use
+`symbiotic-ai-runtime`.
 
 When configured, the health file reports route login state, cooldowns, retries,
 waiting requests, rate limits and balance. Shutdown publishes `stopping`

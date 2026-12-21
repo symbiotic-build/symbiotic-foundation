@@ -3,6 +3,7 @@ use super::*;
 
 mod core_forwarding;
 mod logging_and_chat;
+mod model_policy;
 mod quota_and_forwarder;
 mod retries_and_errors;
 

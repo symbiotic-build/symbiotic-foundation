@@ -778,6 +778,13 @@ impl Passthrough {
                 }
             }
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+            if route.config.has_body_policy() {
+                headers.insert(
+                    "content-length",
+                    HeaderValue::from_str(&body.len().to_string())
+                        .map_err(|_| GatewayError::InvalidRequest)?,
+                );
+            }
             let destination = &route.config.destination;
             #[cfg(test)]
             let wire_url = self.wire_base.as_ref().map(|base| {
