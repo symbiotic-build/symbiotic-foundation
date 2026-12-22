@@ -968,8 +968,11 @@ All use loopback provider fixtures with synthetic tokens, in
 - **Route defaults:** omitting `max_held_event_bytes` and `rate_burst_seconds`
   loads 67 108 864 and 0, respectively. An explicit positive event-envelope limit
   is preserved; zero refuses startup.
-- **Route validation:** an unknown or invalid path, or a query string, is refused
-  before any provider request; the fixture receives no request or credential.
+- **Route validation:** an unknown or invalid path, or a query string (except a
+  validated `1..=256`-byte ASCII query string without `#`, `\`, whitespace, or
+  control characters on `anthropic_messages` routes such as `?beta=true`), is
+  refused before any provider request; the fixture receives no request or
+  credential.
 - **Provider redirect:** a fixture redirect answer is not followed. The redirect
   target receives no request or credential; the caller receives the redirect status
   with a fixed body and only permitted returned headers, without `location`.
