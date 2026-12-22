@@ -418,6 +418,54 @@ pub(crate) fn validate(config: &GatewayConfig) -> Result<ScopePolicyMap> {
     {
         return Err(GatewayError::InvalidRequest);
     }
+    if let Some(admin) = &config.admin {
+        let abs_ok = admin.socket_path.is_absolute()
+            && !admin
+                .socket_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            && admin.socket_path.file_name().is_some();
+        let collides_static = [&config.state_dir, &pass.socket_path]
+            .into_iter()
+            .chain(config.core_socket_path.iter())
+            .chain(pass.health_path.iter())
+            .chain(pass.forwarder.iter().map(|f| &f.socket_path))
+            .any(|p| p == &admin.socket_path);
+        let collides_secret = pass.routes.iter().any(|r| match &r.secret {
+            SecretSource::LoginFile { path, .. } | SecretSource::OwnerOnlyFile { path } => {
+                let mut fence = path.as_os_str().to_owned();
+                fence.push(".renewal");
+                let mut lock = path.as_os_str().to_owned();
+                lock.push(".lock");
+                &admin.socket_path == path
+                    || admin.socket_path.as_os_str() == fence
+                    || admin.socket_path.as_os_str() == lock
+            }
+            SecretSource::VaultSocket { socket_path, .. } => &admin.socket_path == socket_path,
+        });
+        let bad_pins = admin.expected_accounts.iter().any(|(acct, pin)| {
+            acct.trim().is_empty()
+                || acct.chars().any(|c| c.is_control())
+                || pin.is_empty()
+                || pin.chars().any(|c| c.is_control() || c.is_whitespace())
+        });
+        if !abs_ok || collides_static || collides_secret || bad_pins {
+            return Err(GatewayError::InvalidRequest);
+        }
+        let mut acct_cred: HashMap<&str, Option<&PathBuf>> = HashMap::new();
+        for route in &pass.routes {
+            let cred = match &route.secret {
+                SecretSource::LoginFile { path, .. } => Some(path),
+                SecretSource::OwnerOnlyFile { .. } | SecretSource::VaultSocket { .. } => None,
+            };
+            if acct_cred
+                .insert(&route.account, cred)
+                .is_some_and(|prev| prev != cred)
+            {
+                return Err(GatewayError::InvalidRequest);
+            }
+        }
+    }
     if let Some(health) = &pass.health_path {
         let sources = pass.routes.iter().map(|r| &r.secret);
         for source in sources {
@@ -656,11 +704,12 @@ impl Passthrough {
                             entry.into_mut()
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            let mut login = Login::open_with_proxy(
+                            let mut login = Login::open_optional_with_proxy(
                                 path,
                                 *family,
                                 config.max_secret_bytes,
                                 proxy.map(String::as_str),
+                                config.admin.is_some(),
                             )?;
                             login.notifications = changed.clone();
                             let login = Arc::new(login);
@@ -753,10 +802,25 @@ impl Passthrough {
             .and_then(|route| self.usage_reader(route))
     }
 
+    pub(crate) fn admin_accounts(&self) -> HashMap<String, Option<Arc<Login>>> {
+        let mut map = HashMap::new();
+        for route in &self.routes {
+            let cred = match &route.credential {
+                Credential::Login(login) => Some(login.clone()),
+                Credential::Static(_) => None,
+            };
+            map.entry(route.config.account.clone()).or_insert(cred);
+        }
+        map
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_wire_base(&mut self, base: String) {
-        self.wire_base = Some(base);
+        self.wire_base = Some(base.clone());
         for route in &mut self.routes {
+            if let Credential::Login(login) = &route.credential {
+                login.test_transport(&base, Duration::from_secs(5));
+            }
             route.client = RouteClient::Direct(
                 reqwest::Client::builder()
                     .no_proxy()

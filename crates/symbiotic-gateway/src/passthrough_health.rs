@@ -104,8 +104,10 @@ struct Health<'a> {
 #[derive(Serialize)]
 struct RouteHealth<'a> {
     name: &'a str,
+    account: &'a str,
     login: String,
     expires_at: Option<u64>,
+    expires_unix: Option<u64>,
     cooldown_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     admission_error: Option<&'static str>,
@@ -139,7 +141,7 @@ impl Passthrough {
                             LoginHealth::LoginRequired => "login_required",
                         }
                         .to_owned(),
-                        Some(expiry),
+                        (expiry > 0).then_some(expiry),
                     )
                 }
             };
@@ -188,8 +190,10 @@ impl Passthrough {
                 .map(|t| t.timestamp());
             routes.push(RouteHealth {
                 name: &route.config.name,
+                account: &route.config.account,
                 login,
                 expires_at,
+                expires_unix: expires_at,
                 cooldown_until: cooldown,
                 admission_error,
                 retried_events: h.retried_events.clone(),
@@ -286,7 +290,7 @@ mod tests {
         value["updated_at"] = serde_json::json!(0);
         assert_eq!(
             value,
-            serde_json::json!({"version":1,"state":"running","updated_at":0,"routes":[{"name":"responses","login":"static","expires_at":null,"cooldown_until":null,"retried_events":{},"waiting":[],"rate_limits":{},"rate_limits_seen_at":null,"new_session_hold_until":null,"balance":null}]})
+            serde_json::json!({"version":1,"state":"running","updated_at":0,"routes":[{"name":"responses","account":"account","login":"static","expires_at":null,"expires_unix":null,"cooldown_until":null,"retried_events":{},"waiting":[],"rate_limits":{},"rate_limits_seen_at":null,"new_session_hold_until":null,"balance":null}]})
         );
         let metadata = fs::metadata(path).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o640);

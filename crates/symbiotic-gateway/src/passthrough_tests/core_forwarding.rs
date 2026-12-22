@@ -663,7 +663,7 @@ async fn health_heartbeat_replaces_complete_sanitized_json_and_stopping_precedes
     let initial = harness.health_where(|h| h["state"] == "running").await;
     assert_eq!(
         initial,
-        json!({"version":1,"state":"running","updated_at":initial["updated_at"],"routes":[{"name":"responses","login":"static","expires_at":null,"cooldown_until":null,"retried_events":{},"waiting":[],"rate_limits":{},"rate_limits_seen_at":null,"new_session_hold_until":null,"balance":null}]})
+        json!({"version":1,"state":"running","updated_at":initial["updated_at"],"routes":[{"name":"responses","account":"account","login":"static","expires_at":null,"expires_unix":null,"cooldown_until":null,"retried_events":{},"waiting":[],"rate_limits":{},"rate_limits_seen_at":null,"new_session_hold_until":null,"balance":null}]})
     );
     assert_eq!(
         fs::metadata(path).unwrap().permissions().mode() & 0o777,

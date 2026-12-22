@@ -10,6 +10,7 @@ mod records;
 pub use error::GatewayError;
 mod process_security;
 pub use process_security::protect_process;
+pub mod admin;
 pub mod cli;
 pub mod login;
 pub mod passthrough;
@@ -21,8 +22,22 @@ mod unix_connect;
 mod unix_egress;
 
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use symbiotic_ai_runtime::{Runtime, RuntimeConfig};
+
+/// Root/operator-only admin UNIX socket configuration for account login & identity pinning.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Absolute UNIX domain socket path (`0660`, parent group inherited).
+    pub socket_path: PathBuf,
+    /// Secondary peer GIDs allowed via `SO_PEERCRED` / `LOCAL_PEERCRED` (in addition to gateway EUID).
+    #[serde(default)]
+    pub allowed_gids: Vec<u32>,
+    /// Optional per-account expected provider identity pin (`raw_id` or `sha256:...` digest).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expected_accounts: BTreeMap<String, String>,
+}
 
 /// Deployment locations and request limits; no protocol version or credential values.
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,6 +63,9 @@ pub struct GatewayConfig {
     /// Optional native CLI session server and reverse MCP bridge (`/agent/streams/harness`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<cli::CliConfig>,
+    /// Optional operator/control-plane admin socket for account login & identity metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<AdminConfig>,
 }
 impl GatewayConfig {
     /// Validate route policies without opening state or credentials.
@@ -64,6 +82,7 @@ struct Inner {
     config: GatewayConfig,
     passthrough: passthrough::Passthrough,
     cli: Option<Arc<cli::CliState>>,
+    admin: Option<Arc<admin::AdminState>>,
     _process_lock: ProcessLock,
 }
 
@@ -109,6 +128,13 @@ impl Gateway {
             _ => GatewayError::StateUnavailable,
         })?;
         let passthrough = passthrough::Passthrough::open(&config, &runtime, clock)?;
+        let admin = config.admin.as_ref().map(|a| {
+            Arc::new(admin::AdminState::new(
+                a,
+                passthrough.admin_accounts(),
+                config.io_timeout_seconds,
+            ))
+        });
         let cli = config
             .cli
             .as_ref()
@@ -119,6 +145,7 @@ impl Gateway {
                 config,
                 passthrough,
                 cli,
+                admin,
                 _process_lock: process_lock,
             }),
         })
@@ -139,6 +166,10 @@ impl Gateway {
 
     pub(crate) fn cli_state(&self) -> Option<Arc<cli::CliState>> {
         self.inner.cli.clone()
+    }
+
+    pub(crate) fn admin_state(&self) -> Option<Arc<admin::AdminState>> {
+        self.inner.admin.clone()
     }
 
     #[cfg(test)]
@@ -206,6 +237,76 @@ pub async fn serve_both(
     let (pass_res, cli_res) = tokio::join!(pass_fut, cli_fut);
     pass_res?;
     cli_res?;
+    Ok(())
+}
+
+/// Serve configured passthrough, CLI, and admin listeners concurrently with coordinated shutdown.
+pub async fn serve_all(
+    process: Gateway,
+    pass_listener: Option<tokio::net::UnixListener>,
+    cli_listener: Option<tokio::net::UnixListener>,
+    admin_listener: Option<tokio::net::UnixListener>,
+) -> Result<(), GatewayError> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).map_err(|_| GatewayError::StateUnavailable)?;
+    let mut interrupt =
+        signal(SignalKind::interrupt()).map_err(|_| GatewayError::StateUnavailable)?;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let sig_stop = stop_tx.clone();
+    tokio::spawn(async move {
+        let _ = tokio::select! {
+            r = term.recv() => r,
+            r = interrupt.recv() => r,
+        };
+        let _ = sig_stop.send(true);
+    });
+    let wait_stop = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        loop {
+            if *rx.borrow() {
+                return Ok::<(), GatewayError>(());
+            }
+            if rx.changed().await.is_err() {
+                return Err(GatewayError::StateUnavailable);
+            }
+        }
+    };
+    let mut set = tokio::task::JoinSet::new();
+    if let Some(p) = pass_listener {
+        let tx = stop_tx.clone();
+        let proc = process.clone();
+        let rx = stop_rx.clone();
+        set.spawn(async move {
+            let res =
+                passthrough::serve_until(proc, p, wait_stop(rx), passthrough::current_uid()).await;
+            let _ = tx.send(true);
+            res
+        });
+    }
+    if let Some(c) = cli_listener {
+        let tx = stop_tx.clone();
+        let proc = process.clone();
+        let rx = stop_rx.clone();
+        set.spawn(async move {
+            let res = cli::serve_until(proc, c, wait_stop(rx), false).await;
+            let _ = tx.send(true);
+            res
+        });
+    }
+    if let Some(a) = admin_listener {
+        let tx = stop_tx;
+        let rx = stop_rx;
+        set.spawn(async move {
+            let res = admin::serve_until(process, a, wait_stop(rx)).await;
+            let _ = tx.send(true);
+            res
+        });
+    }
+    if set.is_empty() {
+        return Err(GatewayError::InvalidRequest);
+    }
+    while let Some(joined) = set.join_next().await {
+        joined.map_err(|_| GatewayError::StateUnavailable)??;
+    }
     Ok(())
 }
 
