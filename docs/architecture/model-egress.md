@@ -986,8 +986,13 @@ its routes and shared account policies without reading credentials or creating s
 See the [gateway README](../../crates/symbiotic-gateway/README.md) for configuration and commands.
 
 Each `PassthroughRoute` binds an exact method and origin-form path to one HTTPS
-URL. Query strings, percent escapes, fragments, backslashes, duplicate request
-headers, `Transfer-Encoding` and `Expect` are refused. Requests require HTTP/1.1,
+URL. Percent escapes in the path, fragments, backslashes, duplicate request
+headers, `Transfer-Encoding` and `Expect` are refused. Query strings are refused on
+every route family except `anthropic_messages`. An `anthropic_messages` route accepts an
+optional query string of 1 to 256 bytes of printable ASCII (`0x21..=0x7E`), excluding
+`#` and `\`. Percent escapes are allowed in that query and remain refused in the path.
+The gateway appends the exact accepted query string to the fixed destination URL on
+every send, including resends and fallback routes. Requests require HTTP/1.1,
 `Host` and a bounded `Content-Length`. GET may omit Content-Length for an empty body. The `max_header_bytes` setting
 bounds the complete HTTP header block. Route byte settings bound the body.
 The gateway socket retains the owner-only directory check, bind lock

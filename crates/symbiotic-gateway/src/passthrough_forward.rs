@@ -798,14 +798,8 @@ impl Passthrough {
             }
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
             let query = super::split_request_target(&request.path).and_then(|(_, q)| q);
-            let destination_with_query = query.map(|query| {
-                let separator = if route.config.destination.contains('?') {
-                    '&'
-                } else {
-                    '?'
-                };
-                format!("{}{}{query}", route.config.destination, separator)
-            });
+            let destination_with_query =
+                query.map(|query| format!("{}?{query}", route.config.destination));
             let destination = destination_with_query
                 .as_deref()
                 .unwrap_or(&route.config.destination);
