@@ -310,3 +310,61 @@ async fn anthropic_route_validation_model_allowlist_and_stream_no_retry_after_fi
     assert_eq!(records[1]["status"], json!(200));
     assert!(!records[1]["request_id"].as_str().unwrap().ends_with(".2"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn anthropic_passthrough_forwards_valid_query_string_and_rejects_malformed_queries() {
+    let mut fixture = Fixture::start().await;
+    let harness = Harness::start(&fixture, |c| {
+        anthropic_config(c);
+        c.passthrough.routes[0].destination = "https://provider.example/v1/messages".into();
+    })
+    .await;
+
+    let req_body =
+        br#"{"model":"claude-opus-5-6","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+    let caller = harness
+        .connect(
+            "/v1/messages?beta=true",
+            req_body,
+            "anthropic-version: 2023-06-01\r\n",
+        )
+        .await;
+    let upstream = fixture.next().await;
+    assert_eq!(upstream.body, req_body);
+    let head = upstream.head.to_ascii_lowercase();
+    assert!(
+        head.starts_with("post /v1/messages?beta=true http/1.1\r\n"),
+        "expected ?beta=true forwarded upstream, got: {head}"
+    );
+    let raw_json =
+        br#"{"id":"msg_q","model":"claude-opus-5-6","type":"message","usage":{"input_tokens":3,"output_tokens":2}}"#;
+    upstream
+        .reply
+        .send(Reply {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: raw_json.to_vec(),
+        })
+        .ok()
+        .unwrap();
+    let (status, _, resp_body) = decoded(&read(caller).await);
+    assert_eq!((status, resp_body.as_slice()), (200, raw_json.as_slice()));
+
+    let long_query = format!("/v1/messages?{}", "a".repeat(257));
+    for bad_target in [
+        "/v1/messages?",
+        "/v1/messages?beta=true#frag",
+        "/v1/messages?beta=true\\x",
+        "/v1/messages?beta=\x01",
+        long_query.as_str(),
+    ] {
+        let caller = harness
+            .connect(bad_target, req_body, "anthropic-version: 2023-06-01\r\n")
+            .await;
+        let (status, _, _) = decoded(&read(caller).await);
+        assert_eq!(
+            status, 404,
+            "expected 404 for invalid target {bad_target:?}"
+        );
+    }
+}

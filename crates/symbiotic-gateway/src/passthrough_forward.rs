@@ -797,18 +797,22 @@ impl Passthrough {
                 }
             }
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-            let destination = &route.config.destination;
+            let query = super::split_request_target(&request.path).and_then(|(_, q)| q);
+            let destination_with_query =
+                query.map(|query| format!("{}?{query}", route.config.destination));
+            let destination = destination_with_query
+                .as_deref()
+                .unwrap_or(&route.config.destination);
             #[cfg(test)]
             let wire_url = self.wire_base.as_ref().map(|base| {
-                format!(
-                    "{base}{}",
-                    reqwest::Url::parse(destination)
-                        .expect("validated URL")
-                        .path()
-                )
+                let parsed = reqwest::Url::parse(destination).expect("validated URL");
+                match parsed.query() {
+                    Some(q) => format!("{base}{}?{q}", parsed.path()),
+                    None => format!("{base}{}", parsed.path()),
+                }
             });
             #[cfg(test)]
-            let destination = wire_url.as_ref().unwrap_or(destination);
+            let destination = wire_url.as_deref().unwrap_or(destination);
             let grant = match route.account.request_admission().await {
                 Ok(model::ModelRequestAdmission::Cooldown) => continue,
                 Ok(model::ModelRequestAdmission::Wait(d)) => {

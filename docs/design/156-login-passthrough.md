@@ -80,6 +80,15 @@ original record.
 - Recognized provider rate-limit headers are forwarded and recorded on every status,
   including success. Promotional headers are excluded.
 
+## Operator decision on 2026-12-22
+
+- **Bounded query string on `anthropic_messages` routes:** the operator authorized an
+  optional query string on these routes only. Unmodified Claude Code sends
+  `POST /v1/messages?beta=true`, and the original refusal of every query string blocked
+  it under bare passthrough. The authorization covers any query string of 1 to 256
+  bytes within the Transport character rule in §Passthrough route, not only `beta=true`.
+  All other route families continue to refuse query strings.
+
 ## Problem
 
 Agent command-line tools such as the Codex CLI speak their provider's streaming
@@ -438,11 +447,17 @@ external spelling.
 and answers with `Connection: close` and a chunked body. It uses the existing socket
 rules: owner-only directory, the bind lock beside the socket, and a peer UID equal to
 the process UID. A host therefore runs as the same UID as the credential process.
-Request parsing is strict: one origin-form path without query, percent, fragment or
-backslash; no duplicate headers; no `Transfer-Encoding` or `Expect`; a
-`Content-Length` within `max_request_bytes` on POST. GET may omit Content-Length
-for an empty body. The caller's `Authorization`,
-cookies, `Host` and forwarding headers are never copied.
+Request parsing is strict: one origin-form path without percent, fragment or
+backslash; no query string, except on `anthropic_messages` routes; no duplicate
+headers; no `Transfer-Encoding` or `Expect`; a `Content-Length` within
+`max_request_bytes` on POST. GET may omit Content-Length for an empty body. The
+caller's `Authorization`, cookies, `Host` and forwarding headers are never copied.
+An `anthropic_messages` route accepts an optional query string of 1 to 256 bytes of
+printable ASCII (`0x21..=0x7E`), excluding `#` and `\`. Percent escapes are allowed in
+that query and remain refused in the path. The exact accepted query string is appended
+to the fixed destination URL on every send, including resends and fallback routes.
+All other route families refuse query strings
+(§Operator decision on 2026-12-22; [model egress](../architecture/model-egress.md#passthrough-routes-and-login-accounts)).
 An optional [forwarder socket](215-forwarder-socket.md) adds a separate peer user, tenant route set and trusted run identity.
 
 **Admission.** Each passthrough route registers its account with the runtime exactly
@@ -954,7 +969,10 @@ All use loopback provider fixtures with synthetic tokens, in
   configured directory's group. Synthetic credentials, paths and provider text
   never appear in the file; only the declared fields do.
 - **Forwarding:** the provider fixture receives the caller body byte for byte, the
-  injected headers, only `forward_headers`, and no caller `Authorization`.
+  injected headers, only `forward_headers`, and no caller `Authorization`. On an
+  `anthropic_messages` route, `POST /v1/messages?beta=true` reaches the fixture with
+  `?beta=true` appended to the fixed destination URL. Every send carries the exact
+  accepted query string, including resends and fallback routes.
 - **Forwarded headers:** a caller request with `session-id`, `x-codex-turn-state`,
   `x-codex-window-id`, `authorization` and `cookie` reaches the fixture with the first
   three unchanged, when they are in `forward_headers`, and without the last two.
@@ -968,8 +986,12 @@ All use loopback provider fixtures with synthetic tokens, in
 - **Route defaults:** omitting `max_held_event_bytes` and `rate_burst_seconds`
   loads 67 108 864 and 0, respectively. An explicit positive event-envelope limit
   is preserved; zero refuses startup.
-- **Route validation:** an unknown or invalid path, or a query string, is refused
-  before any provider request; the fixture receives no request or credential.
+- **Route validation:** an unknown or invalid path is refused before any provider
+  request; the fixture receives no request or credential. A query string on any route
+  family other than `anthropic_messages` is refused the same way. An
+  `anthropic_messages` route accepts an optional query string of 1 to 256 bytes of
+  printable ASCII (`0x21..=0x7E`), excluding `#` and `\`, and refuses any other query
+  string the same way. Percent escapes are allowed in the query and refused in the path.
 - **Provider redirect:** a fixture redirect answer is not followed. The redirect
   target receives no request or credential; the caller receives the redirect status
   with a fixed body and only permitted returned headers, without `location`.

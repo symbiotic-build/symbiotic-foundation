@@ -275,12 +275,35 @@ fn body_policy_valid(route: &PassthroughRoute) -> bool {
     true
 }
 
+const MAX_QUERY_BYTES: usize = 256;
+
 fn path_valid(path: &str) -> bool {
     path.starts_with('/')
         && !path.starts_with("//")
         && path
             .bytes()
             .all(|b| (b'!'..=b'~').contains(&b) && !b"?%#\\".contains(&b))
+}
+
+fn query_valid(query: &str) -> bool {
+    !query.is_empty()
+        && query.len() <= MAX_QUERY_BYTES
+        && query
+            .bytes()
+            .all(|b| (b'!'..=b'~').contains(&b) && !b"#\\".contains(&b))
+}
+
+fn split_request_target(target: &str) -> Option<(&str, Option<&str>)> {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => {
+            if !query_valid(query) {
+                return None;
+            }
+            (path, Some(query))
+        }
+        None => (target, None),
+    };
+    path_valid(path).then_some((path, query))
 }
 fn forbidden_header(name: &str) -> bool {
     matches!(
@@ -1197,8 +1220,11 @@ async fn connection_request(
             .as_ref()
             .is_some_and(|f| f.tenant == route.config.tenant)
             == forwarded
-            && path_valid(&request.path)
-            && route.config.path == request.path
+            && split_request_target(&request.path).is_some_and(|(req_path, req_query)| {
+                route.config.path == req_path
+                    && (req_query.is_none()
+                        || route.config.stream == StreamDialect::AnthropicMessages)
+            })
             && route.config.method.text() == request.method
     });
     let request_id = request
