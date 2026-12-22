@@ -70,7 +70,38 @@ async fn account_mismatch_delete_cancel_policy_and_unix_proxy() {
         ),
         (200, 409)
     );
+    let (_, es) = mismatch_h.start_login("claude", false).await;
+    let lid_e = es["login_id"].as_str().unwrap();
+    let st_e = AdminHarness::param(es["authorize_url"].as_str().unwrap(), "state");
+    mismatch_h
+        .admin_state
+        .sessions
+        .lock()
+        .await
+        .get_mut(&("claude".into(), lid_e.into()))
+        .unwrap()
+        .expires_unix = 1;
+    let (st_ex, exp) = mismatch_h
+        .complete("claude", lid_e, &format!("c#{st_e}"))
+        .await;
+    assert!(
+        st_ex == 409
+            && exp["session"]["state"] == "expired"
+            && exp["error"]["code"] == "login_finished"
+    );
+}
 
+#[tokio::test]
+async fn peer_policy_static_grok_and_unix_proxy() {
+    let oauth = MockServer::start(Arc::new(|_, p, _| match p {
+        "/.well-known/openid-configuration" => {
+            (200, json!({"token_endpoint": "https://auth.x.ai/token"}))
+        }
+        _ => (404, json!({})),
+    }))
+    .await;
+
+    // SAFETY: libc::geteuid() has no preconditions and always succeeds.
     let uid = unsafe { libc::geteuid() };
     let (a, b) = tokio::net::UnixStream::pair().unwrap();
     let cred = a.peer_cred().unwrap();

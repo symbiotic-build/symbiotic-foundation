@@ -246,6 +246,14 @@ pub(crate) struct AdminAccountStatus {
     pub imported_unix: Option<i64>,
 }
 
+fn snapshot_of(store: Option<&Store>) -> (bool, RedactedIdentity, Option<i64>) {
+    (
+        store.is_some(),
+        store.map(Store::redacted_identity).unwrap_or_default(),
+        store.and_then(|s| s.imported_unix),
+    )
+}
+
 /// Redact an identifier cleanly without retaining inner characters.
 pub(crate) fn redact_identifier(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
@@ -330,6 +338,7 @@ pub struct Login {
     renewing: std::sync::atomic::AtomicBool,
     history_state: tokio::sync::watch::Sender<SecretValue<Vec<String>>>,
     health_state: tokio::sync::watch::Sender<(Option<LoginHealth>, u64, bool)>,
+    admin_snapshot: tokio::sync::watch::Sender<(bool, RedactedIdentity, Option<i64>)>,
     pub(crate) notifications: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(test)]
     fail_install: std::sync::atomic::AtomicBool,
@@ -453,12 +462,14 @@ impl Login {
         if let Some(store) = &store {
             store.remember(&mut history);
         }
+        let admin_snapshot = tokio::sync::watch::channel(snapshot_of(store.as_ref())).0;
         let health_state = tokio::sync::watch::channel((failure, expires_at, false)).0;
         Ok(Self {
             family,
             renewing: std::sync::atomic::AtomicBool::new(false),
             history_state: tokio::sync::watch::channel(history).0,
             health_state,
+            admin_snapshot,
             notifications: Default::default(),
             path: path.into(),
             max_secret_bytes,
@@ -537,33 +548,32 @@ impl Login {
         Ok((health, expires_at))
     }
 
+    pub(crate) fn family(&self) -> LoginFamily {
+        self.family
+    }
+
     fn publish(&self, state: &State) {
         self.health_state.send_replace((
             state.failure,
             state.store.as_ref().map_or(0, |s| s.expires_at),
             state.retry_renewal,
         ));
+        self.admin_snapshot
+            .send_replace(snapshot_of(state.store.as_ref()));
         self.notifications.notify_one();
     }
 
-    /// Return current non-secret redacted account metadata (no secrets).
+    /// Return current non-secret redacted account metadata (no secrets) without awaiting renewal.
     pub(crate) async fn admin_account_status(
         &self,
         expected_account: Option<&str>,
     ) -> Result<AdminAccountStatus> {
         let (health, _) = self.health().await?;
-        let state = self.state.lock().await;
-        let identity = state
-            .store
-            .as_ref()
-            .map(Store::redacted_identity)
-            .unwrap_or_default();
-        let imported_unix = state.store.as_ref().and_then(|s| s.imported_unix);
+        let (has_store, identity, imported_unix) = self.admin_snapshot.borrow().clone();
         Ok(AdminAccountStatus {
             family: self.family,
             login_state: health,
-            logged_in: state.store.is_some()
-                && matches!(health, LoginHealth::Ok | LoginHealth::Expiring),
+            logged_in: has_store && matches!(health, LoginHealth::Ok | LoginHealth::Expiring),
             pinned: expected_account.is_some(),
             expected_account_redacted: expected_account.map(redact_identifier),
             identity,
@@ -955,8 +965,6 @@ pub fn import_native(
     if credential.expires_at <= now()? {
         return Err(UNAVAILABLE);
     }
-    let mut credential = credential;
-    credential.imported_unix = now().ok().and_then(|s| i64::try_from(s).ok());
     let fence = private_file(&sibling(store, ".renewal"))?;
     set_fence(&fence, store, true)?;
     install(store, &credential, replace, max_secret_bytes)?;

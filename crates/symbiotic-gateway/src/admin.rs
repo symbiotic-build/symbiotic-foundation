@@ -91,8 +91,8 @@ struct LoginSession {
 }
 
 impl LoginSession {
-    fn view(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or_default()
+    fn view(&self) -> std::result::Result<serde_json::Value, ()> {
+        serde_json::to_value(self).map_err(|_| ())
     }
 
     fn waiting(
@@ -129,7 +129,11 @@ impl LoginSession {
         }
     }
 
-    fn finish(&mut self, final_state: SessionState, reason: Option<&str>) -> serde_json::Value {
+    fn finish(
+        &mut self,
+        final_state: SessionState,
+        reason: Option<&str>,
+    ) -> std::result::Result<serde_json::Value, ()> {
         self.state = final_state;
         self.reason = reason.map(str::to_owned);
         self.clear_secrets();
@@ -147,7 +151,7 @@ impl LoginSession {
 }
 
 pub(crate) struct AdminState {
-    expected_accounts: HashMap<String, String>,
+    expected_accounts: std::collections::BTreeMap<String, String>,
     allowed_gids: Vec<u32>,
     accounts: HashMap<String, Option<Arc<Login>>>,
     io_timeout_seconds: u64,
@@ -162,11 +166,7 @@ impl AdminState {
         io_timeout_seconds: u64,
     ) -> Self {
         Self {
-            expected_accounts: config
-                .expected_accounts
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            expected_accounts: config.expected_accounts.clone(),
             allowed_gids: config.allowed_gids.clone(),
             accounts,
             io_timeout_seconds,
@@ -183,12 +183,10 @@ impl AdminState {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartLoginRequest {
-    #[serde(default)]
     timeout_secs: Option<u64>,
-    #[serde(default)]
     bootstrap: Option<bool>,
 }
 
@@ -216,6 +214,7 @@ pub(crate) async fn serve_until(
     let state = process.admin_state().ok_or(GatewayError::InvalidRequest)?;
     let connections = Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS));
     let mut handlers = tokio::task::JoinSet::new();
+    // SAFETY: libc::geteuid() has no preconditions and always succeeds.
     let owner_uid = unsafe { libc::geteuid() };
     tokio::pin!(shutdown);
     loop {
@@ -277,7 +276,7 @@ async fn handle_connection(state: Arc<AdminState>, mut stream: UnixStream, owner
         let _ = stream.shutdown().await;
         return;
     }
-    let timeout = Duration::from_secs(state.io_timeout_seconds.max(15));
+    let timeout = Duration::from_secs(state.io_timeout_seconds.max(35));
     let service = service_fn(move |req| {
         let s = state.clone();
         async move { Ok::<_, hyper::Error>(dispatch_request(s, req).await) }
@@ -292,13 +291,36 @@ async fn handle_connection(state: Arc<AdminState>, mut stream: UnixStream, owner
 }
 
 fn json_response(status: StatusCode, value: &serde_json::Value) -> AdminResponse {
-    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let fallback = || {
+        let mut r = Response::new(Full::new(Bytes::from_static(
+            b"{\"error\":{\"code\":\"internal_error\"},\"reason\":\"internal_error\"}",
+        )));
+        *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        r
+    };
+    let Ok(bytes) = serde_json::to_vec(value) else {
+        return fallback();
+    };
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(bytes)))
-        .expect("valid response")
+        .unwrap_or_else(|_| fallback())
+}
+
+fn view_res(
+    status: StatusCode,
+    code: Option<&str>,
+    res: std::result::Result<serde_json::Value, ()>,
+) -> AdminResponse {
+    let Ok(v) = res else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    code.map_or_else(
+        || json_response(status, &v),
+        |c| err_json(status, c, Some(&v)),
+    )
 }
 
 fn err_json(status: StatusCode, code: &str, session: Option<&serde_json::Value>) -> AdminResponse {
@@ -364,7 +386,7 @@ async fn dispatch_request(state: Arc<AdminState>, req: Request<Incoming>) -> Adm
         (Method::GET, []) => get_account_status(&state, &acct).await,
         (Method::POST, ["logins"]) => start_login(state, &acct, req).await,
         (Method::POST, ["logins", raw_id, "complete"]) => match decode_segment(raw_id) {
-            Some(id) => complete_pkce_login(&state, &acct, &id, req).await,
+            Some(id) => complete_pkce_login(state, &acct, &id, req).await,
             None => error_response(StatusCode::BAD_REQUEST, "invalid_request"),
         },
         (m @ (Method::GET | Method::DELETE), ["logins", raw_id]) => match decode_segment(raw_id) {
@@ -402,7 +424,9 @@ async fn get_account_status(state: &AdminState, account: &str) -> AdminResponse 
         ),
         Some(Some(login)) => match login.admin_account_status(expected).await {
             Ok(status) => {
-                let mut val = serde_json::to_value(&status).unwrap_or_default();
+                let Ok(mut val) = serde_json::to_value(&status) else {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("account".into(), serde_json::json!(account));
                     obj.insert("kind".into(), serde_json::json!("login"));
@@ -507,10 +531,7 @@ async fn start_login(
     if let Err((st, code)) = check_account_capacity(&state, account, now).await {
         return error_response(st, code);
     }
-    let family = login.admin_account_status(None).await.map(|s| s.family);
-    let Ok(family) = family else {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "state_unavailable");
-    };
+    let family = login.family();
     let login_id = uuid::Uuid::new_v4().to_string();
 
     if family == LoginFamily::AnthropicClaude {
@@ -534,13 +555,13 @@ async fn start_login(
             state: csrf_state,
             exchanging: false,
         });
-        let reply = session.view();
+        let resp = view_res(StatusCode::CREATED, None, session.view());
         state
             .sessions
             .lock()
             .await
             .insert((account.to_owned(), login_id), session);
-        return json_response(StatusCode::CREATED, &reply);
+        return resp;
     }
 
     let started = match login.start_device_flow().await {
@@ -565,7 +586,7 @@ async fn start_login(
     session.user_code = Some(started.user_code.clone());
     session.interval_seconds = Some(started.interval_seconds);
     session.cancel_tx = Some(cancel_tx);
-    let reply = session.view();
+    let resp = view_res(StatusCode::CREATED, None, session.view());
     state
         .sessions
         .lock()
@@ -580,7 +601,7 @@ async fn start_login(
         expires_unix,
         cancel_rx,
     ));
-    json_response(StatusCode::CREATED, &reply)
+    resp
 }
 
 async fn poll_device_session(
@@ -624,6 +645,19 @@ async fn poll_device_session(
                 break Some((SessionState::Refused, Some(r), None, None));
             }
             Ok(DevicePollOutcome::Complete(oauth_res)) => {
+                let k = (account.clone(), login_id.clone());
+                let active = state
+                    .sessions
+                    .lock()
+                    .await
+                    .get(&k)
+                    .is_some_and(|s| s.state == SessionState::WaitingForUser);
+                if *cancel_rx.borrow() || !active {
+                    break None;
+                }
+                if !matches!(now_unix(), Ok(n) if n < expires_unix) {
+                    break Some((SessionState::Expired, Some("expired"), None, None));
+                }
                 let expected = state.expected_accounts.get(&account).map(String::as_str);
                 break Some(match login.install_from_admin(oauth_res, expected).await {
                     Ok((imp, id)) => (SessionState::Imported, None, Some(imp), Some(id)),
@@ -649,7 +683,7 @@ async fn poll_device_session(
         }
     };
     if let Some((st, reason, imp, id)) = outcome {
-        finish_session(&state, &(account, login_id), st, reason, imp, id).await;
+        let _ = finish_session(&state, &(account, login_id), st, reason, imp, id).await;
     }
 }
 
@@ -660,17 +694,19 @@ async fn finish_session(
     reason: Option<&str>,
     imported_unix: Option<i64>,
     identity: Option<RedactedIdentity>,
-) -> Option<serde_json::Value> {
+) -> std::result::Result<serde_json::Value, StatusCode> {
     let mut sessions = state.sessions.lock().await;
-    let session = sessions.get_mut(key)?;
-    if final_state != SessionState::Refused && session.state != SessionState::WaitingForUser {
-        return None;
-    }
+    let Some(s) = sessions
+        .get_mut(key)
+        .filter(|s| s.state == SessionState::WaitingForUser)
+    else {
+        return Err(StatusCode::CONFLICT);
+    };
     if imported_unix.is_some() {
-        session.imported_unix = imported_unix;
-        session.identity = identity;
+        (s.imported_unix, s.identity) = (imported_unix, identity);
     }
-    Some(session.finish(final_state, reason))
+    s.finish(final_state, reason)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn fail_session_response(
@@ -679,19 +715,44 @@ async fn fail_session_response(
     status: StatusCode,
     code: &str,
 ) -> AdminResponse {
-    let view = finish_session(state, key, SessionState::Refused, Some(code), None, None)
-        .await
-        .unwrap_or_else(|| serde_json::json!({}));
-    err_json(status, code, Some(&view))
+    let st = if code == "expired" {
+        SessionState::Expired
+    } else {
+        SessionState::Refused
+    };
+    match finish_session(state, key, st, Some(code), None, None).await {
+        Ok(v) => err_json(status, code, Some(&v)),
+        Err(StatusCode::CONFLICT) => error_response(StatusCode::CONFLICT, "login_finished"),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+struct ExchangeGuard(Option<(Arc<AdminState>, (String, String))>);
+impl Drop for ExchangeGuard {
+    fn drop(&mut self) {
+        let Some((state, key)) = self.0.take() else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Some(s) = state.sessions.lock().await.get_mut(&key) {
+                if let Some(p) = s.pkce.as_mut() {
+                    p.exchanging = false;
+                }
+                if let Ok(now) = now_unix() {
+                    s.reconcile_expiry(now);
+                }
+            }
+        });
+    }
 }
 
 async fn complete_pkce_login(
-    state: &AdminState,
+    state: Arc<AdminState>,
     account: &str,
     login_id: &str,
     req: Request<Incoming>,
 ) -> AdminResponse {
-    let login = match resolve_login_handle(state, account) {
+    let login = match resolve_login_handle(&state, account) {
         Ok(l) => l.clone(),
         Err((st, code)) => return error_response(st, code),
     };
@@ -708,7 +769,7 @@ async fn complete_pkce_login(
         Err((st, code)) => return error_response(st, code),
     };
     let key = (account.to_owned(), login_id.to_owned());
-    let (verifier, expected_state) = {
+    let (verifier, expected_state, expires_unix) = {
         let mut sessions = state.sessions.lock().await;
         let Some(session) = sessions.get_mut(&key) else {
             return error_response(StatusCode::NOT_FOUND, "login_not_found");
@@ -718,64 +779,67 @@ async fn complete_pkce_login(
         }
         session.reconcile_expiry(now);
         if session.state != SessionState::WaitingForUser {
-            return err_json(
-                StatusCode::CONFLICT,
-                "login_finished",
-                Some(&session.view()),
-            );
+            return view_res(StatusCode::CONFLICT, Some("login_finished"), session.view());
         }
-        let Some(pkce) = session.pkce.as_mut() else {
+        let Some(pkce) = session.pkce.as_mut().filter(|p| !p.exchanging) else {
             return error_response(StatusCode::CONFLICT, "login_in_progress");
         };
-        if pkce.exchanging {
-            return error_response(StatusCode::CONFLICT, "login_in_progress");
-        }
         if !constant_time_eq(supplied_state.as_str(), pkce.state.as_str()) {
-            let view = session.finish(SessionState::Refused, Some("state_mismatch"));
-            return err_json(StatusCode::BAD_REQUEST, "state_mismatch", Some(&view));
+            return view_res(
+                StatusCode::BAD_REQUEST,
+                Some("state_mismatch"),
+                session.finish(SessionState::Refused, Some("state_mismatch")),
+            );
         }
         pkce.exchanging = true;
         (
             SecretValue::new(pkce.code_verifier.as_str().to_owned()),
             SecretValue::new(pkce.state.as_str().to_owned()),
+            session.expires_unix,
         )
     };
-
+    let mut guard = ExchangeGuard(Some((state.clone(), key.clone())));
     let exchanged = login
         .exchange_pkce_code(&auth_code, &expected_state, &verifier, CLAUDE_REDIRECT_URI)
         .await;
     drop((verifier, expected_state, auth_code, supplied_state));
 
     let Ok(oauth_res) = exchanged else {
+        guard.0 = None;
         return fail_session_response(
-            state,
+            &state,
             &key,
             StatusCode::BAD_GATEWAY,
             "oauth_exchange_failed",
         )
         .await;
     };
+    if !matches!(now_unix(), Ok(n) if n < expires_unix) {
+        guard.0 = None;
+        return fail_session_response(&state, &key, StatusCode::CONFLICT, "expired").await;
+    }
     let expected = state.expected_accounts.get(account).map(String::as_str);
-    match login.install_from_admin(oauth_res, expected).await {
-        Ok((imported_unix, identity)) => match finish_session(
-            state,
-            &key,
-            SessionState::Imported,
-            None,
-            Some(imported_unix),
-            Some(identity),
-        )
-        .await
-        {
-            Some(view) => json_response(StatusCode::OK, &view),
-            None => error_response(StatusCode::NOT_FOUND, "login_not_found"),
-        },
+    let res = login.install_from_admin(oauth_res, expected).await;
+    guard.0 = None;
+    match res {
+        Ok((imported_unix, identity)) => {
+            let f = finish_session(
+                &state,
+                &key,
+                SessionState::Imported,
+                None,
+                Some(imported_unix),
+                Some(identity),
+            )
+            .await;
+            view_res(StatusCode::OK, None, f.map_err(|_| ()))
+        }
         Err(AdminInstallError::AccountMismatch) => {
-            fail_session_response(state, &key, StatusCode::CONFLICT, "account_mismatch").await
+            fail_session_response(&state, &key, StatusCode::CONFLICT, "account_mismatch").await
         }
         Err(AdminInstallError::Unavailable) => {
             fail_session_response(
-                state,
+                &state,
                 &key,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "store_install_failed",
@@ -805,19 +869,19 @@ async fn session_op(
     };
     session.reconcile_expiry(now);
     if !cancel {
-        return json_response(StatusCode::OK, &session.view());
+        return view_res(StatusCode::OK, None, session.view());
     }
-    if session.state != SessionState::WaitingForUser
-        || session.pkce.as_ref().is_some_and(|p| p.exchanging)
-    {
-        return err_json(
-            StatusCode::CONFLICT,
-            "login_finished",
-            Some(&session.view()),
-        );
+    if session.pkce.as_ref().is_some_and(|p| p.exchanging) {
+        return error_response(StatusCode::CONFLICT, "login_in_progress");
     }
-    let view = session.finish(SessionState::Cancelled, Some("cancelled_by_operator"));
-    json_response(StatusCode::OK, &view)
+    if session.state != SessionState::WaitingForUser {
+        return view_res(StatusCode::CONFLICT, Some("login_finished"), session.view());
+    }
+    view_res(
+        StatusCode::OK,
+        None,
+        session.finish(SessionState::Cancelled, Some("cancelled_by_operator")),
+    )
 }
 
 fn random_pkce_token() -> SecretValue<String> {

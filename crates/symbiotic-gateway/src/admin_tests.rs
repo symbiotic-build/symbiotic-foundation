@@ -65,6 +65,7 @@ impl MockServer {
 
 pub(super) struct AdminHarness {
     pub dir: tempfile::TempDir,
+    pub admin_state: Arc<AdminState>,
     pass_sock: PathBuf,
     admin_sock: PathBuf,
     health_path: PathBuf,
@@ -124,6 +125,7 @@ impl AdminHarness {
             cfg.passthrough.health_path.clone().unwrap(),
         );
         let mut proc = Gateway::open(cfg).unwrap();
+        let admin_state = proc.admin_state().unwrap();
         if let Some(b) = base {
             proc.set_test_wire_base(b);
         }
@@ -133,12 +135,10 @@ impl AdminHarness {
         );
         let (stop, rx) = watch::channel(false);
         let wait = |mut r: watch::Receiver<bool>| async move {
-            while !*r.borrow() {
-                if r.changed().await.is_err() {
-                    return Err(GatewayError::StateUnavailable);
-                }
-            }
-            Ok(())
+            r.wait_for(|v| *v)
+                .await
+                .map(|_| ())
+                .map_err(|_| GatewayError::StateUnavailable)
         };
         let (p1, r1, p2, r2) = (proc.clone(), rx.clone(), proc, rx);
         let task = tokio::spawn(async move {
@@ -146,12 +146,11 @@ impl AdminHarness {
                 passthrough::serve_until(p1, pl, wait(r1), passthrough::current_uid()),
                 serve_until(p2, al, wait(r2))
             );
-            a?;
-            b?;
-            Ok(())
+            a.and(b)
         });
         Self {
             dir,
+            admin_state,
             pass_sock,
             admin_sock,
             health_path,
@@ -166,40 +165,30 @@ impl AdminHarness {
         body: Option<Value>,
     ) -> (u16, Value) {
         let s = UnixStream::connect(sock).await.unwrap();
-        let (mut tx, conn) =
-            hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(s))
-                .await
-                .unwrap();
+        let h = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(s));
+        let (mut tx, conn) = h.await.unwrap();
         let drv = tokio::spawn(async move {
             let _ = conn.await;
         });
-        let pay = body.map_or_else(
-            || Full::new(Bytes::new()),
-            |v| Full::new(Bytes::from(serde_json::to_vec(&v).unwrap())),
-        );
+        let bytes = body.map_or_else(Bytes::new, |v| Bytes::from(serde_json::to_vec(&v).unwrap()));
         let req = Request::builder()
             .method(method)
             .uri(path)
             .header(header::HOST, "localhost")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(pay)
+            .body(Full::new(bytes))
             .unwrap();
         let resp = tx.send_request(req).await.unwrap();
         let st = resp.status().as_u16();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let out = resp.into_body().collect().await.unwrap().to_bytes();
         drv.abort();
         (
             st,
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+            serde_json::from_slice(&out).unwrap_or_else(|_| json!({})),
         )
     }
-    pub(super) async fn req(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> (u16, Value) {
-        Self::unix_http(&self.admin_sock, method, path, body).await
+    pub(super) async fn req(&self, m: Method, p: &str, b: Option<Value>) -> (u16, Value) {
+        Self::unix_http(&self.admin_sock, m, p, b).await
     }
     pub(super) async fn health_where(&self, mut pred: impl FnMut(&Value) -> bool) -> Value {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -217,15 +206,10 @@ impl AdminHarness {
         .expect("health timed out")
     }
     pub(super) async fn poll_done(&self, acct: &str, lid: &str) -> Value {
+        let path = format!("/v1/accounts/{acct}/logins/{lid}");
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let (_, v) = self
-                    .req(
-                        Method::GET,
-                        &format!("/v1/accounts/{acct}/logins/{lid}"),
-                        None,
-                    )
-                    .await;
+                let (_, v) = self.req(Method::GET, &path, None).await;
                 if v["state"] != "waiting_for_user" {
                     return v;
                 }
@@ -307,19 +291,17 @@ async fn claude_missing_login_bootstrap_pkce_and_live_health_recovery() {
     let init_h = h
         .health_where(|v| v["routes"][0]["login"] == "login_required")
         .await;
-    assert_eq!(
-        (
-            &init_h["routes"][0]["account"],
-            &init_h["routes"][0]["expires_unix"],
-            h.post_pass().await
-        ),
-        (&json!("claude"), &json!(null), 503)
+    assert!(
+        init_h["routes"][0]["account"] == "claude"
+            && init_h["routes"][0]["expires_at"].is_null()
+            && h.post_pass().await == 503
     );
+    let (st_unp, body_unp) = h
+        .req(Method::POST, "/v1/accounts/claude/logins", Some(json!({})))
+        .await;
     assert_eq!(
-        h.req(Method::POST, "/v1/accounts/claude/logins", Some(json!({})))
-            .await
-            .0,
-        409
+        (st_unp, &body_unp["error"]["code"]),
+        (409, &json!("account_unpinned"))
     );
 
     let (st, s1) = h.start_login("claude", true).await;
@@ -332,14 +314,9 @@ async fn claude_missing_login_bootstrap_pkce_and_live_health_recovery() {
         ),
         (201, &json!("pkce_code"), "S256")
     );
+    let lid1 = s1["login_id"].as_str().unwrap();
     assert_eq!(
-        h.complete(
-            "claude",
-            s1["login_id"].as_str().unwrap(),
-            "auth-code-claude#wrong"
-        )
-        .await
-        .0,
+        h.complete("claude", lid1, "auth-code-claude#wrong").await.0,
         400
     );
 
@@ -356,22 +333,15 @@ async fn claude_missing_login_bootstrap_pkce_and_live_health_recovery() {
             &format!("auth-code-claude#{state2}"),
         )
         .await;
-    assert_eq!(st, 200);
+    assert!(st == 200 && done["state"] == "imported" && done["imported_unix"].is_i64());
     assert_eq!(
-        (
-            &done["state"],
-            &done["identity"]["identity_digest"],
-            &done["identity"]["email_redacted"],
-            &done["identity"]["plan_tier"]
-        ),
-        (
-            &json!("imported"),
-            &json!(identity_digest("claude-acct-1234567890")),
-            &json!(redact_email("operator@example.test")),
-            &json!("max")
-        )
+        done["identity"]["identity_digest"],
+        identity_digest("claude-acct-1234567890")
     );
-    assert!(done["imported_unix"].is_i64());
+    assert!(
+        done["identity"]["email_redacted"] == redact_email("operator@example.test")
+            && done["identity"]["plan_tier"] == "max"
+    );
 
     let verifier = oauth.calls.lock().unwrap()[0].2["code_verifier"]
         .as_str()
@@ -385,17 +355,17 @@ async fn claude_missing_login_bootstrap_pkce_and_live_health_recovery() {
     let live_h = h.health_where(|v| v["routes"][0]["login"] == "ok").await;
     let (_, acct) = h.req(Method::GET, "/v1/accounts/claude", None).await;
     h.assert_no_secrets(&format!("{done}{acct}{live_h}"), &verifier);
-    assert_eq!(
-        (&acct["logged_in"], h.post_pass().await),
-        (&json!(true), 200)
+    assert!(
+        acct["expires_unix"].is_u64() && acct["logged_in"] == true && h.post_pass().await == 200
     );
+    let stored_id = inspect_store_identity(
+        &h.dir.path().join("login.json"),
+        LoginFamily::AnthropicClaude,
+        65536,
+    )
+    .unwrap();
     assert_eq!(
-        inspect_store_identity(
-            &h.dir.path().join("login.json"),
-            LoginFamily::AnthropicClaude,
-            65536
-        )
-        .unwrap()["identity_digest"],
+        stored_id["identity_digest"],
         done["identity"]["identity_digest"]
     );
 }
@@ -425,25 +395,15 @@ async fn codex_device_code_flow_polls_and_installs_via_mock() {
     )
     .await;
     let (st, started) = h.start_login("codex", true).await;
-    assert_eq!(
-        (st, &started["flow"], &started["user_code"]),
-        (201, &json!("device_code"), &json!("WXYZ-9876"))
-    );
+    assert!(st == 201 && started["flow"] == "device_code" && started["user_code"] == "WXYZ-9876");
     assert!(!started.to_string().contains("dev-auth-secret"));
     let view = h
         .poll_done("codex", started["login_id"].as_str().unwrap())
         .await;
+    assert!(view["state"] == "imported" && view["identity"]["plan_tier"] == "pro");
     assert_eq!(
-        (
-            &view["state"],
-            &view["identity"]["identity_digest"],
-            &view["identity"]["plan_tier"]
-        ),
-        (
-            &json!("imported"),
-            &json!(identity_digest("org-acct-abcdef1234")),
-            &json!("pro")
-        )
+        view["identity"]["identity_digest"],
+        identity_digest("org-acct-abcdef1234")
     );
     h.health_where(|v| v["routes"][0]["login"] == "ok").await;
 }
