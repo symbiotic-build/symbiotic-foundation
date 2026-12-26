@@ -4,8 +4,10 @@
 #[cfg(unix)]
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match execute().await {
-        Ok(Some((output, succeeded))) => {
+    let mut mode = symbiotic_harness::protocol::Mode::McpBridge;
+    match execute(&mut mode).await {
+        Ok(Outcome::Native(code)) => std::process::ExitCode::from(code),
+        Ok(Outcome::Response(output, succeeded)) => {
             println!("{output}");
             if succeeded {
                 std::process::ExitCode::SUCCESS
@@ -13,12 +15,25 @@ async fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         }
-        Ok(None) => std::process::ExitCode::SUCCESS,
+        Ok(Outcome::Nothing) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
-            std::process::ExitCode::FAILURE
+            if mode == symbiotic_harness::protocol::Mode::Native {
+                symbiotic_harness::NATIVE_GATEWAY_ERROR_EXIT_CODE.into()
+            } else {
+                std::process::ExitCode::FAILURE
+            }
         }
     }
+}
+
+/// What the process still has to print or return after `execute`.
+#[cfg(unix)]
+enum Outcome {
+    Nothing,
+    Response(String, bool),
+    /// The remote program's output is already written; only its exit code is left.
+    Native(u8),
 }
 
 #[cfg(not(unix))]
@@ -28,7 +43,9 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(unix)]
-async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
+async fn execute(
+    mode: &mut symbiotic_harness::protocol::Mode,
+) -> symbiotic_harness::Result<Outcome> {
     use std::{env, ffi::OsString, path::PathBuf};
     use symbiotic_harness::{
         HarnessClient, HarnessError,
@@ -54,13 +71,13 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
     let cmd = to_utf8("subcommand", raw_cmd)?;
     if matches!(cmd.as_str(), "-h" | "--help" | "help") {
         print_usage();
-        return Ok(None);
+        return Ok(Outcome::Nothing);
     }
     if cmd == "--version" {
-        return Ok(Some((
+        return Ok(Outcome::Response(
             format!("symbiotic-harness {}", env!("CARGO_PKG_VERSION")),
             true,
-        )));
+        ));
     }
     if cmd != "run" {
         return Err(HarnessError::InvalidInput(format!(
@@ -72,7 +89,6 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
     let mut workspace: Option<PathBuf> = None;
     let mut family: Option<String> = None;
     let mut model: Option<String> = None;
-    let mut mode = Mode::McpBridge;
     let mut prompt: Option<String> = None;
     let mut prompt_file: Option<PathBuf> = None;
     let mut system_prompt_append: Option<String> = None;
@@ -90,9 +106,10 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
             "--family" => family = Some(next_str(&flag, &mut args)?),
             "--model" => model = Some(next_str(&flag, &mut args)?),
             "--mode" => {
-                mode = match next_str(&flag, &mut args)?.as_str() {
+                *mode = match next_str(&flag, &mut args)?.as_str() {
                     "mcp-bridge" => Mode::McpBridge,
                     "stateless" => Mode::Stateless,
+                    "native" => Mode::Native,
                     other => {
                         return Err(HarnessError::InvalidInput(format!(
                             "invalid mode '{other}'"
@@ -117,15 +134,18 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
             "--json" => json_out = true,
             "-h" | "--help" => {
                 print_usage();
-                return Ok(None);
+                return Ok(Outcome::Nothing);
             }
             other => return Err(HarnessError::InvalidInput(format!("unknown flag {other}"))),
         }
     }
 
     let socket = socket.ok_or_else(|| HarnessError::InvalidInput("--socket is required".into()))?;
-    let workspace =
-        workspace.ok_or_else(|| HarnessError::InvalidInput("--workspace is required".into()))?;
+    if *mode == Mode::Native && (json_out || workspace.is_some()) {
+        return Err(HarnessError::InvalidInput(
+            "native mode takes neither --json nor --workspace".into(),
+        ));
+    }
     let family = family.ok_or_else(|| HarnessError::InvalidInput("--family is required".into()))?;
     let prompt_text = match (prompt, prompt_file) {
         (Some(p), None) => p,
@@ -172,30 +192,48 @@ async fn execute() -> symbiotic_harness::Result<Option<(String, bool)>> {
         }
     };
 
+    let request = InvokeRequest {
+        family,
+        model,
+        mode: *mode,
+        prompt: prompt_text,
+        system_prompt_append,
+        json_schema: schema,
+        timeout_secs,
+        mcp_tools: vec![],
+    };
+    if *mode == Mode::Native {
+        let exit = HarnessClient::invoke_native_until(
+            &socket,
+            run_id.as_deref(),
+            request,
+            std::io::stdout(),
+            std::io::stderr(),
+            cancel,
+        )
+        .await?;
+        return Ok(Outcome::Native(exit.process_exit_code()));
+    }
+    let workspace =
+        workspace.ok_or_else(|| HarnessError::InvalidInput("--workspace is required".into()))?;
     let result = HarnessClient::invoke_with_shell_until(
         &socket,
         &workspace,
         run_id.as_deref(),
         allow_shell,
-        InvokeRequest {
-            family,
-            model,
-            mode,
-            prompt: prompt_text,
-            system_prompt_append,
-            json_schema: schema,
-            timeout_secs,
-            mcp_tools: vec![],
-        },
+        request,
         cancel,
     )
     .await?;
 
     let succeeded = matches!(result.status.as_str(), "success" | "end_turn");
     if json_out {
-        Ok(Some((serde_json::to_string_pretty(&result)?, succeeded)))
+        Ok(Outcome::Response(
+            serde_json::to_string_pretty(&result)?,
+            succeeded,
+        ))
     } else {
-        Ok(Some((result.response, succeeded)))
+        Ok(Outcome::Response(result.response, succeeded))
     }
 }
 
@@ -223,6 +261,6 @@ fn read_bounded_utf8_file(
 #[cfg(unix)]
 fn print_usage() {
     eprintln!(
-        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--allow-shell] [--json]\n  symbiotic-harness --version"
+        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless|native] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--allow-shell] [--json]\n  symbiotic-harness --version"
     );
 }

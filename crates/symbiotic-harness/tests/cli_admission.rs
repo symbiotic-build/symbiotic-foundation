@@ -538,3 +538,279 @@ async fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non
         server_task.abort();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_binary_native_mode_streams_raw_bytes_exit_codes_and_gateway_errors() {
+    use bytes::Bytes;
+    use futures_util::stream::poll_fn;
+    use http_body_util::StreamBody;
+    use hyper::{
+        Request, Response, StatusCode,
+        body::{Frame, Incoming},
+        service::service_fn,
+    };
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::time::Duration;
+    use symbiotic_harness::{
+        NATIVE_GATEWAY_ERROR_EXIT_CODE, encode_ndjson_line,
+        ndjson::NdjsonReader,
+        protocol::{ClientFrame, MAX_NDJSON_FRAME_BYTES, Mode, ServerFrame},
+    };
+    use tokio::{net::UnixListener, sync::mpsc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("native.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let expected_stdout: Vec<u8> = vec![0x00, 0xff, 0xfe, 0x80, b'o', b'u', b't', 0x00, 0xc3];
+    let expected_stderr: Vec<u8> = vec![0x80, 0x00, b'e', b'r', b'r', 0xff];
+    let srv_stdout = expected_stdout.clone();
+    let srv_stderr = expected_stderr.clone();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let out_bytes = srv_stdout.clone();
+            let err_bytes = srv_stderr.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let out_bytes = out_bytes.clone();
+                    let err_bytes = err_bytes.clone();
+                    async move {
+                        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+                        let mut reader = NdjsonReader::new(req.into_body(), MAX_NDJSON_FRAME_BYTES);
+                        let mut status = StatusCode::OK;
+                        let mut err_header: Option<&'static str> = None;
+
+                        if let Some(line) = reader.next_line().await.ok().flatten() {
+                            let frame: ClientFrame = serde_json::from_str(&line).unwrap();
+                            let ClientFrame::Invoke(invoke) = frame else {
+                                panic!("expected ClientFrame::Invoke, got {frame:?}");
+                            };
+                            assert_eq!(invoke.mode, Mode::Native);
+
+                            if invoke.prompt == "http-refusal" {
+                                status = StatusCode::SERVICE_UNAVAILABLE;
+                                err_header = Some("gateway_stopping");
+                                drop(tx);
+                            } else {
+                                tokio::spawn(async move {
+                                    let send = |f: ServerFrame| encode_ndjson_line(&f).unwrap();
+                                    match invoke.prompt.as_str() {
+                                        "binary-ok" => {
+                                            let _ = tx
+                                                .send(send(ServerFrame::Started {
+                                                    run_id: "r-bin".into(),
+                                                    family: "agy".into(),
+                                                    account_id: "a1".into(),
+                                                    driver: "agy-native".into(),
+                                                }))
+                                                .await;
+                                            let _ = tx
+                                                .send(send(ServerFrame::Stdout {
+                                                    data: out_bytes[..4].to_vec(),
+                                                }))
+                                                .await;
+                                            let _ = tx
+                                                .send(send(ServerFrame::Stderr {
+                                                    data: err_bytes[..3].to_vec(),
+                                                }))
+                                                .await;
+                                            let _ = tx
+                                                .send(send(ServerFrame::Stdout {
+                                                    data: out_bytes[4..].to_vec(),
+                                                }))
+                                                .await;
+                                            let _ = tx
+                                                .send(send(ServerFrame::Stderr {
+                                                    data: err_bytes[3..].to_vec(),
+                                                }))
+                                                .await;
+                                            let _ = tx
+                                                .send(send(ServerFrame::Exit {
+                                                    code: Some(0),
+                                                    signal: None,
+                                                }))
+                                                .await;
+                                        }
+                                        "exit-1" => {
+                                            let _ = tx
+                                                .send(send(ServerFrame::Started {
+                                                    run_id: "r-1".into(),
+                                                    family: "agy".into(),
+                                                    account_id: "a1".into(),
+                                                    driver: "agy-native".into(),
+                                                }))
+                                                .await;
+                                            let _ = tx
+                                                .send(send(ServerFrame::Exit {
+                                                    code: Some(1),
+                                                    signal: None,
+                                                }))
+                                                .await;
+                                        }
+                                        "exit-42" => {
+                                            let _ = tx
+                                                .send(send(ServerFrame::Started {
+                                                    run_id: "r-42".into(),
+                                                    family: "agy".into(),
+                                                    account_id: "a1".into(),
+                                                    driver: "agy-native".into(),
+                                                }))
+                                                .await;
+                                            let _ = tx
+                                                .send(send(ServerFrame::Exit {
+                                                    code: Some(42),
+                                                    signal: None,
+                                                }))
+                                                .await;
+                                        }
+                                        "signal-9" => {
+                                            let _ = tx
+                                                .send(send(ServerFrame::Started {
+                                                    run_id: "r-sig".into(),
+                                                    family: "agy".into(),
+                                                    account_id: "a1".into(),
+                                                    driver: "agy-native".into(),
+                                                }))
+                                                .await;
+                                            let _ = tx
+                                                .send(send(ServerFrame::Exit {
+                                                    code: None,
+                                                    signal: Some(9),
+                                                }))
+                                                .await;
+                                        }
+                                        "gateway-err" => {
+                                            let _ = tx
+                                                .send(send(ServerFrame::Error {
+                                                    code: "account_unavailable".into(),
+                                                    message: "all accounts busy".into(),
+                                                }))
+                                                .await;
+                                        }
+                                        other => panic!("unexpected prompt {other}"),
+                                    }
+                                });
+                            }
+                        } else {
+                            status = StatusCode::BAD_REQUEST;
+                            drop(tx);
+                        }
+
+                        let body =
+                            poll_fn(move |cx| match rx.poll_recv(cx) {
+                                std::task::Poll::Ready(Some(b)) => std::task::Poll::Ready(Some(
+                                    Ok::<_, std::io::Error>(Frame::data(b)),
+                                )),
+                                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                                std::task::Poll::Pending => std::task::Poll::Pending,
+                            });
+                        let mut resp = Response::new(StreamBody::new(body));
+                        *resp.status_mut() = status;
+                        if let Some(reason) = err_header {
+                            resp.headers_mut().insert(
+                                symbiotic_harness::protocol::ERROR,
+                                hyper::header::HeaderValue::from_static(reason),
+                            );
+                        }
+                        Ok::<_, hyper::Error>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_symbiotic-harness");
+    let run_native = |prompt: &str, extra: &[&str]| {
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args([
+            "run",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--family",
+            "agy",
+            "--mode",
+            "native",
+            "--prompt",
+            prompt,
+        ]);
+        cmd.args(extra);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), cmd.output())
+                .await
+                .expect("symbiotic-harness native run timed out")
+                .unwrap()
+        }
+    };
+
+    // 1. Raw stdout/stderr with invalid UTF-8, NUL bytes, no final newline; nothing added to stdout.
+    let out_bin = run_native("binary-ok", &[]).await;
+    assert_eq!(out_bin.status.code(), Some(0));
+    assert_eq!(out_bin.stdout, expected_stdout);
+    assert_eq!(out_bin.stderr, expected_stderr);
+
+    // 2. Non-zero exit codes 1 and 42 arrive unchanged with empty stdout/stderr.
+    let out_1 = run_native("exit-1", &[]).await;
+    assert_eq!(out_1.status.code(), Some(1));
+    assert!(out_1.stdout.is_empty());
+    assert!(out_1.stderr.is_empty());
+
+    let out_42 = run_native("exit-42", &[]).await;
+    assert_eq!(out_42.status.code(), Some(42));
+    assert!(out_42.stdout.is_empty());
+    assert!(out_42.stderr.is_empty());
+
+    // 3. Signal termination maps to 128 + signal (128 + 9 = 137).
+    let out_sig = run_native("signal-9", &[]).await;
+    assert_eq!(out_sig.status.code(), Some(128 + 9));
+    assert!(out_sig.stdout.is_empty());
+    assert!(out_sig.stderr.is_empty());
+
+    // 4. Gateway error before program starts goes to stderr, adds nothing to stdout, pins exit 125.
+    let out_err = run_native("gateway-err", &[]).await;
+    assert_eq!(
+        out_err.status.code(),
+        Some(i32::from(NATIVE_GATEWAY_ERROR_EXIT_CODE))
+    );
+    assert!(out_err.stdout.is_empty());
+    let stderr_err = String::from_utf8_lossy(&out_err.stderr);
+    assert!(
+        stderr_err.contains("account_unavailable"),
+        "expected gateway error on stderr, got: {stderr_err}"
+    );
+
+    // 5. HTTP-level pre-start refusal also goes to stderr and pins exit 125.
+    let out_http = run_native("http-refusal", &[]).await;
+    assert_eq!(
+        out_http.status.code(),
+        Some(i32::from(NATIVE_GATEWAY_ERROR_EXIT_CODE))
+    );
+    assert!(out_http.stdout.is_empty());
+    let stderr_http = String::from_utf8_lossy(&out_http.stderr);
+    assert!(
+        stderr_http.contains("gateway_stopping"),
+        "expected HTTP refusal on stderr, got: {stderr_http}"
+    );
+
+    // 6. --json is rejected in native mode with empty stdout and pinned exit 125.
+    let out_json = run_native("binary-ok", &["--json"]).await;
+    assert_eq!(
+        out_json.status.code(),
+        Some(i32::from(NATIVE_GATEWAY_ERROR_EXIT_CODE))
+    );
+    assert!(out_json.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out_json.stderr).contains("takes neither --json"),
+        "expected --json rejection on stderr"
+    );
+
+    server_task.abort();
+}

@@ -29,13 +29,24 @@ pub(crate) fn build_command(
     empty_cwd: &Path,
     schema_path: Option<&Path>,
 ) -> Result<Command, String> {
+    build_command_with_format(ctx, req, empty_cwd, schema_path, "stream-json", "agy-print")
+}
+
+pub(crate) fn build_command_with_format(
+    ctx: &DriverContext,
+    req: &InvokeRequest,
+    empty_cwd: &Path,
+    schema_path: Option<&Path>,
+    output_format: &str,
+    driver_name: &str,
+) -> Result<Command, String> {
     let prompt = match &req.system_prompt_append {
         Some(sys) if !sys.is_empty() => format!("{sys}\n\n{}", req.prompt),
         _ => req.prompt.clone(),
     };
     if prompt.len() > MAX_ARGV_ELEMENT_BYTES {
         return Err(format!(
-            "agy-print prompt exceeds {} byte argv limit ({} bytes); use agy-acp",
+            "{driver_name} prompt exceeds {} byte argv limit ({} bytes); use agy-acp",
             MAX_ARGV_ELEMENT_BYTES,
             prompt.len()
         ));
@@ -54,7 +65,7 @@ pub(crate) fn build_command(
     }
     cmd.arg("--disable-slash-commands")
         .arg("--output-format")
-        .arg("stream-json")
+        .arg(output_format)
         .arg("-p")
         .arg(prompt)
         .current_dir(empty_cwd)
@@ -130,7 +141,7 @@ pub fn parse_stream_line(line: &str) -> Option<AgyPrintEvent> {
     }
 }
 
-fn parse_snake_usage(v: &Value) -> Option<(UsageReport, CliUsage)> {
+pub(crate) fn parse_snake_usage(v: &Value) -> Option<(UsageReport, CliUsage)> {
     if !v.is_object() {
         return None;
     }
@@ -300,6 +311,7 @@ pub(crate) async fn run(
         structured_output,
         usage,
         cli_usage,
+        native_exit: None,
     })
 }
 

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Worker-side sandboxed workspace MCP harness and duplex /agent/streams/harness client"
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
 http-body-util = "0.1"

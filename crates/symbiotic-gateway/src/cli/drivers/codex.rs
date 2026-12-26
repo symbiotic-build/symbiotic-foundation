@@ -157,6 +157,9 @@ pub(crate) async fn run(
     mut cancel: watch::Receiver<bool>,
     latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
+    if req.mode == Mode::Native {
+        return Err("codex-exec does not support native mode".into());
+    }
     let started = Instant::now();
     let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
     let schema_path = if let Some(schema) = &req.json_schema {
@@ -259,6 +262,7 @@ pub(crate) async fn run(
         structured_output,
         usage,
         cli_usage,
+        native_exit: None,
     })
 }
 

@@ -1,5 +1,6 @@
 use super::*;
 
+mod native_mode;
 mod pool_and_config;
 mod quota_and_receipts;
 mod transport_and_edges;

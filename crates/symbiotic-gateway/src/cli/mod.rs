@@ -193,7 +193,10 @@ pub(crate) fn validate(
             return Err(GatewayError::InvalidRequest);
         }
         if acc.api_key_file.is_some()
-            && matches!(acc.driver, DriverKind::AgyAcp | DriverKind::AgyPrint)
+            && matches!(
+                acc.driver,
+                DriverKind::AgyAcp | DriverKind::AgyNative | DriverKind::AgyPrint
+            )
         {
             return Err(GatewayError::InvalidRequest);
         }
@@ -413,7 +416,7 @@ impl CliPool {
                 continue;
             }
             saw_family = true;
-            if req.mode == Mode::McpBridge && !driver_supports_mcp(acc.driver) {
+            if !driver_supports_mode(acc.driver, req.mode) {
                 continue;
             }
             saw_mode_compat = true;
@@ -608,17 +611,24 @@ impl CliPool {
     }
 }
 
-fn driver_supports_mcp(driver: DriverKind) -> bool {
-    matches!(
-        driver,
-        DriverKind::AgyAcp | DriverKind::Claude | DriverKind::Codex
-    )
+fn driver_supports_mode(driver: DriverKind, mode: Mode) -> bool {
+    match mode {
+        Mode::Stateless => matches!(
+            driver,
+            DriverKind::AgyAcp | DriverKind::AgyPrint | DriverKind::Claude | DriverKind::Codex
+        ),
+        Mode::McpBridge => matches!(
+            driver,
+            DriverKind::AgyAcp | DriverKind::Claude | DriverKind::Codex
+        ),
+        Mode::Native => matches!(driver, DriverKind::AgyNative),
+    }
 }
 
 fn driver_supports_json_schema(driver: DriverKind) -> bool {
     matches!(
         driver,
-        DriverKind::AgyPrint | DriverKind::Claude | DriverKind::Codex
+        DriverKind::AgyNative | DriverKind::AgyPrint | DriverKind::Claude | DriverKind::Codex
     )
 }
 
@@ -628,7 +638,9 @@ fn argv_within_bounds(
     claude_schema_cache: &mut Option<Option<String>>,
 ) -> bool {
     match driver {
-        DriverKind::AgyPrint => drivers::agy_print::prompt_bytes_for(req) <= MAX_ARGV_ELEMENT_BYTES,
+        DriverKind::AgyPrint | DriverKind::AgyNative => {
+            drivers::agy_print::prompt_bytes_for(req) <= MAX_ARGV_ELEMENT_BYTES
+        }
         DriverKind::Claude => match &req.json_schema {
             None => true,
             Some(schema) => claude_schema_cache
@@ -1681,14 +1693,23 @@ async fn run_invocation_stream(
             if let Some(proto_msg) = post_dispatch_protocol_err {
                 return Err(("protocol_error".to_string(), proto_msg));
             }
-            let _ = tx
-                .send(ServerFrame::Completed {
-                    status: outcome.status,
-                    response: outcome.response,
-                    structured_output: outcome.structured_output,
-                    usage: outcome.usage,
-                })
-                .await;
+            if let Some(exit) = outcome.native_exit {
+                let _ = tx
+                    .send(ServerFrame::Exit {
+                        code: exit.code,
+                        signal: exit.signal,
+                    })
+                    .await;
+            } else {
+                let _ = tx
+                    .send(ServerFrame::Completed {
+                        status: outcome.status,
+                        response: outcome.response,
+                        structured_output: outcome.structured_output,
+                        usage: outcome.usage,
+                    })
+                    .await;
+            }
             Ok(())
         }
         Err(mut failure) => {

@@ -1,6 +1,7 @@
 //! Native CLI drivers hosted by `symbiotic-gateway::cli`.
 
 pub mod agy_acp;
+pub mod agy_native;
 pub mod agy_print;
 pub mod claude;
 pub mod codex;
@@ -62,6 +63,8 @@ pub(crate) fn encode_bounded_json_string(value: &Value, max_bytes: usize) -> Opt
 pub enum DriverKind {
     #[serde(rename = "agy-acp")]
     AgyAcp,
+    #[serde(rename = "agy-native")]
+    AgyNative,
     #[serde(rename = "agy-print")]
     AgyPrint,
     #[serde(rename = "claude-print")]
@@ -75,6 +78,7 @@ impl DriverKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::AgyAcp => "agy-acp",
+            Self::AgyNative => "agy-native",
             Self::AgyPrint => "agy-print",
             Self::Claude => "claude-print",
             Self::Codex => "codex-exec",
@@ -115,6 +119,13 @@ impl fmt::Debug for DriverContext {
     }
 }
 
+/// Raw process exit status captured by a `Mode::Native` passthrough driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeExit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
 /// Normalized completion summary returned by every CLI driver.
 #[derive(Clone, Debug)]
 pub struct DriverOutcome {
@@ -123,6 +134,7 @@ pub struct DriverOutcome {
     pub structured_output: Option<Value>,
     pub usage: UsageReport,
     pub cli_usage: CliUsage,
+    pub native_exit: Option<NativeExit>,
 }
 
 /// Shared partial-usage tracker updated as streaming usage events arrive, so cancelled or
@@ -145,6 +157,7 @@ pub(crate) async fn run_driver(
 ) -> Result<DriverOutcome, String> {
     match kind {
         DriverKind::AgyAcp => agy_acp::run(ctx, req, tx, cancel, latest_usage).await,
+        DriverKind::AgyNative => agy_native::run(ctx, req, tx, cancel, latest_usage).await,
         DriverKind::AgyPrint => agy_print::run(ctx, req, tx, cancel, latest_usage).await,
         DriverKind::Claude => claude::run(ctx, req, tx, cancel, latest_usage).await,
         DriverKind::Codex => codex::run(ctx, req, tx, cancel, latest_usage).await,

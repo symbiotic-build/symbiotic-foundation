@@ -89,6 +89,9 @@ pub(crate) async fn run(
     mut cancel: watch::Receiver<bool>,
     latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
+    if req.mode == Mode::Native {
+        return Err("agy-acp does not support native mode; use agy-native".into());
+    }
     if req.json_schema.is_some() {
         return Err(
             "agy-acp does not enforce json_schema; use agy-print, claude-print, or codex-exec"
@@ -170,6 +173,9 @@ pub(crate) async fn run(
             return Err("mcp_bridge mode requires an active McpEndpoint".into());
         }
         (Mode::Stateless, _) => json!([]),
+        (Mode::Native, _) => {
+            return Err("agy-acp does not support native mode; use agy-native".into());
+        }
     };
 
     let mut new_params = json!({
@@ -289,6 +295,7 @@ pub(crate) async fn run(
         structured_output: None,
         usage,
         cli_usage,
+        native_exit: None,
     })
 }
 

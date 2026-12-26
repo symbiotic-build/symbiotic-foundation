@@ -1311,6 +1311,11 @@ fn tool_definitions(allow_shell: bool) -> Value {
     Value::Array(tools)
 }
 
+/// Exit code returned by `symbiotic-harness run --mode native` when a local or gateway
+/// error occurs before or during invocation (distinct from normal program exit codes
+/// `0..=124` and signal codes `128 + signal`).
+pub const NATIVE_GATEWAY_ERROR_EXIT_CODE: u8 = 125;
+
 /// Final invocation result returned to the harness caller.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HarnessResult {
@@ -1322,6 +1327,31 @@ pub struct HarnessResult {
     pub response: String,
     pub structured_output: Option<Value>,
     pub usage: UsageReport,
+}
+
+/// Final child process exit result returned by `HarnessClient::invoke_native`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeExitStatus {
+    pub run_id: String,
+    pub family: String,
+    pub account_id: String,
+    pub driver: String,
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl NativeExitStatus {
+    /// Convert the child exit status into a process exit byte: normal exit code as-is,
+    /// or `128 + signal` when a signal ended the program.
+    pub fn process_exit_code(&self) -> u8 {
+        if let Some(code) = self.code {
+            u8::try_from(code).unwrap_or((code & 0xff) as u8)
+        } else if let Some(sig) = self.signal {
+            u8::try_from(128i32.saturating_add(sig)).unwrap_or(1)
+        } else {
+            1
+        }
+    }
 }
 
 /// Client connecting from a worker sandbox over HTTP/2 `h2c` to `harness.sock` or `cli.sock`.
@@ -1437,6 +1467,11 @@ impl HarnessClient {
         mut request: InvokeRequest,
         cancel: F,
     ) -> Result<HarnessResult> {
+        if request.mode == Mode::Native {
+            return Err(HarnessError::InvalidInput(
+                "native mode requires HarnessClient::invoke_native".into(),
+            ));
+        }
         if request.mcp_tools.is_empty() && request.mode == Mode::McpBridge {
             request.mcp_tools = WorkerMcpServer::tool_names_for(allow_shell);
         }
@@ -1623,11 +1658,215 @@ impl HarnessClient {
                 ServerFrame::TextDelta { .. }
                 | ServerFrame::ToolEvent { .. }
                 | ServerFrame::Usage(_) => {}
+                ServerFrame::Stdout { .. }
+                | ServerFrame::Stderr { .. }
+                | ServerFrame::Exit { .. } => {
+                    break Err(HarnessError::Protocol("unexpected_native_frame".into()));
+                }
             }
         };
 
         mcp_tasks.abort_all();
         while mcp_tasks.join_next().await.is_some() {}
+        drop(tx);
+        conn_task.abort();
+        let _ = conn_task.await;
+        final_outcome
+    }
+
+    /// Execute a `Mode::Native` invocation, forwarding raw stdout and stderr chunks
+    /// byte-for-byte to `stdout` and `stderr` as they arrive.
+    pub async fn invoke_native<WOut, WErr>(
+        socket_path: &Path,
+        run_id_header: Option<&str>,
+        request: InvokeRequest,
+        stdout: WOut,
+        stderr: WErr,
+    ) -> Result<NativeExitStatus>
+    where
+        WOut: Write,
+        WErr: Write,
+    {
+        Self::invoke_native_until(
+            socket_path,
+            run_id_header,
+            request,
+            stdout,
+            stderr,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    /// Execute a `Mode::Native` invocation, cancelling the remote program if `cancel`
+    /// completes before `ServerFrame::Exit`.
+    pub async fn invoke_native_until<WOut, WErr, F>(
+        socket_path: &Path,
+        run_id_header: Option<&str>,
+        request: InvokeRequest,
+        mut stdout: WOut,
+        mut stderr: WErr,
+        cancel: F,
+    ) -> Result<NativeExitStatus>
+    where
+        WOut: Write,
+        WErr: Write,
+        F: std::future::Future<Output = ()>,
+    {
+        if request.mode != Mode::Native {
+            return Err(HarnessError::InvalidInput(
+                "invoke_native requires mode=native".into(),
+            ));
+        }
+        request.validate()?;
+        let invoke_line = encode_ndjson_line(&ClientFrame::Invoke(request))?;
+
+        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
+            HarnessError::Protocol(format!("connect {}: {e}", socket_path.display()))
+        })?;
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .map_err(|e| HarnessError::Protocol(format!("h2c handshake failed: {e}")))?;
+        let conn_task = tokio::spawn(conn);
+
+        let (tx, mut rx) = mpsc::channel::<Bytes>(64);
+        let body_stream = poll_fn(move |cx| match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(line)) => {
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(line))))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        });
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(protocol::ROUTE)
+            .header(header::HOST, "localhost")
+            .header("content-type", "application/x-ndjson");
+        if let Some(run) = run_id_header {
+            builder = builder.header(protocol::RUN, run);
+        }
+        let http_req = builder
+            .body(StreamBody::new(body_stream))
+            .map_err(|e| HarnessError::Protocol(format!("build_request: {e}")))?;
+
+        tokio::pin!(cancel);
+
+        tx.send(invoke_line)
+            .await
+            .map_err(|_| HarnessError::Protocol("send_invoke_failed".into()))?;
+
+        let response = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                drop(tx);
+                conn_task.abort();
+                let _ = conn_task.await;
+                return Err(HarnessError::Protocol("cancelled".into()));
+            }
+            res = sender.send_request(http_req) => {
+                res.map_err(|e| HarnessError::Protocol(format!("send_request_failed: {e}")))?
+            }
+        };
+        if response.status() != StatusCode::OK {
+            let reason = response
+                .headers()
+                .get(protocol::ERROR)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("harness_rejected")
+                .to_string();
+            drop(tx);
+            conn_task.abort();
+            let _ = conn_task.await;
+            return Err(HarnessError::Protocol(format!(
+                "http {}: {reason}",
+                response.status()
+            )));
+        }
+
+        let mut reader = NdjsonReader::new(response.into_body(), MAX_NDJSON_FRAME_BYTES);
+        let mut run_id = run_id_header.unwrap_or("unknown").to_string();
+        let mut family = String::new();
+        let mut account_id = String::new();
+        let mut driver = String::new();
+
+        let final_outcome = loop {
+            let next_line = tokio::select! {
+                biased;
+                _ = &mut cancel => {
+                    if let Ok(cancel_line) = encode_ndjson_line(&ClientFrame::Cancel {}) {
+                        let _ = tx.try_send(cancel_line);
+                    }
+                    break Err(HarnessError::Protocol("cancelled".into()));
+                }
+                line = reader.next_line() => match line {
+                    Ok(line) => line,
+                    Err(err) => break Err(err),
+                },
+            };
+            let Some(line) = next_line else {
+                break Err(HarnessError::Protocol("stream_closed_before_exit".into()));
+            };
+            let frame: ServerFrame = match serde_json::from_str(&line) {
+                Ok(frame) => frame,
+                Err(err) => break Err(HarnessError::Json(err)),
+            };
+            match frame {
+                ServerFrame::Started {
+                    run_id: r,
+                    family: f,
+                    account_id: a,
+                    driver: d,
+                } => {
+                    run_id = r;
+                    family = f;
+                    account_id = a;
+                    driver = d;
+                }
+                ServerFrame::Stdout { data } => {
+                    if let Err(err) = stdout.write_all(&data).and_then(|()| stdout.flush()) {
+                        break Err(HarnessError::Io(err));
+                    }
+                }
+                ServerFrame::Stderr { data } => {
+                    if let Err(err) = stderr.write_all(&data).and_then(|()| stderr.flush()) {
+                        break Err(HarnessError::Io(err));
+                    }
+                }
+                ServerFrame::Exit { code, signal } => {
+                    let valid = match (code, signal) {
+                        (Some(_), None) => true,
+                        (None, Some(sig)) => (1..=127).contains(&sig),
+                        _ => false,
+                    };
+                    if !valid {
+                        break Err(HarnessError::Protocol("invalid_exit_frame".into()));
+                    }
+                    break Ok(NativeExitStatus {
+                        run_id,
+                        family,
+                        account_id,
+                        driver,
+                        code,
+                        signal,
+                    });
+                }
+                ServerFrame::Error { code, message } => {
+                    break Err(HarnessError::Remote(format!("{code}: {message}")));
+                }
+                ServerFrame::TextDelta { .. }
+                | ServerFrame::ToolEvent { .. }
+                | ServerFrame::McpRequest { .. }
+                | ServerFrame::Usage(_)
+                | ServerFrame::Completed { .. } => {
+                    break Err(HarnessError::Protocol(
+                        "unexpected_frame_in_native_mode".into(),
+                    ));
+                }
+            }
+        };
+
         drop(tx);
         conn_task.abort();
         let _ = conn_task.await;

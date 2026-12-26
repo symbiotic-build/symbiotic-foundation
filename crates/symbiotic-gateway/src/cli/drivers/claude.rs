@@ -230,6 +230,7 @@ pub(crate) async fn run(
             return Err("mcp_bridge mode requires an active McpEndpoint".into());
         }
         (Mode::Stateless, _) => json!({ "mcpServers": {} }),
+        (Mode::Native, _) => return Err("claude-print does not support native mode".into()),
     };
     let mcp_config_path = ctx.runtime_dir.join("claude-mcp.json");
     let mcp_bytes = serde_json::to_vec(&mcp_config).map_err(|e| e.to_string())?;
@@ -343,6 +344,7 @@ pub(crate) async fn run(
         structured_output,
         usage,
         cli_usage,
+        native_exit: None,
     })
 }
 

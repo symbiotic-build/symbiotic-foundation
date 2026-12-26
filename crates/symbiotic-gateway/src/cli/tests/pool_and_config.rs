@@ -7,6 +7,10 @@ fn driver_kind_deserializes_canonical_documented_names() {
         DriverKind::AgyAcp
     );
     assert_eq!(
+        serde_json::from_str::<DriverKind>(r#""agy-native""#).unwrap(),
+        DriverKind::AgyNative
+    );
+    assert_eq!(
         serde_json::from_str::<DriverKind>(r#""agy-print""#).unwrap(),
         DriverKind::AgyPrint
     );

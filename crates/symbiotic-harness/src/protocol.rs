@@ -32,6 +32,8 @@ pub enum Mode {
     Stateless,
     /// Bidirectional workspace tool calls executed inside the worker sandbox.
     McpBridge,
+    /// Raw stdout/stderr passthrough returning the child CLI's own bytes and exit status.
+    Native,
 }
 
 /// Initial prompt invocation sent by `symbiotic-harness`.
@@ -43,7 +45,7 @@ pub struct InvokeRequest {
     /// Optional explicit model identifier within the family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Stateless structured output or duplex MCP bridge.
+    /// Stateless structured output, duplex MCP bridge, or native raw-stream passthrough.
     pub mode: Mode,
     /// Well-scoped task prompt constructed by the worker harness.
     pub prompt: String,
@@ -235,6 +237,26 @@ pub struct UsageReport {
     pub num_turns: u32,
 }
 
+mod base64_bytes {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
+    }
+}
+
 /// NDJSON frame sent from control (`symbiotic-gateway`) to worker (`symbiotic-harness`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -266,6 +288,23 @@ pub enum ServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         structured_output: Option<serde_json::Value>,
         usage: UsageReport,
+    },
+    /// Raw stdout bytes chunk encoded as standard base64 in `Mode::Native`.
+    Stdout {
+        #[serde(with = "base64_bytes")]
+        data: Vec<u8>,
+    },
+    /// Raw stderr bytes chunk encoded as standard base64 in `Mode::Native`.
+    Stderr {
+        #[serde(with = "base64_bytes")]
+        data: Vec<u8>,
+    },
+    /// Final child process exit status in `Mode::Native` (`code` or terminating `signal`).
+    Exit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<i32>,
     },
     Error {
         code: String,
@@ -401,6 +440,52 @@ mod tests {
                 message: "boom".into(),
             },
         );
+        check(
+            r#"{"type":"invoke","family":"agy","mode":"native","prompt":"hello"}"#,
+            ClientFrame::Invoke(InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Native,
+                prompt: "hello".into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: None,
+                mcp_tools: vec![],
+            }),
+        );
+        check_server(
+            r#"{"type":"stdout","data":"AAEC/w=="}"#,
+            ServerFrame::Stdout {
+                data: vec![0x00, 0x01, 0x02, 0xff],
+            },
+        );
+        check_server(
+            r#"{"type":"stderr","data":"//4="}"#,
+            ServerFrame::Stderr {
+                data: vec![0xff, 0xfe],
+            },
+        );
+        check_server(
+            r#"{"type":"exit","code":0}"#,
+            ServerFrame::Exit {
+                code: Some(0),
+                signal: None,
+            },
+        );
+        check_server(
+            r#"{"type":"exit","code":42}"#,
+            ServerFrame::Exit {
+                code: Some(42),
+                signal: None,
+            },
+        );
+        check_server(
+            r#"{"type":"exit","signal":9}"#,
+            ServerFrame::Exit {
+                code: None,
+                signal: Some(9),
+            },
+        );
         // `#[serde(tag = "type", deny_unknown_fields)]` rejects unknown fields on all payload variants.
         assert!(serde_json::from_str::<ClientFrame>(r#"{"type":"cancel","extra":1}"#).is_err());
         assert!(
@@ -417,6 +502,25 @@ mod tests {
         );
         assert!(
             serde_json::from_str::<ServerFrame>(r#"{"type":"usage","input_tokens":1,"extra":2}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerFrame>(r#"{"type":"stdout","data":"AA==","extra":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerFrame>(r#"{"type":"stderr","data":"AA==","extra":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerFrame>(r#"{"type":"exit","code":0,"extra":1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerFrame>(r#"{"type":"stdout","data":"not!base64!"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ServerFrame>(r#"{"type":"stderr","data":"not!base64!"}"#)
                 .is_err()
         );
         assert!(
