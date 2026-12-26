@@ -140,7 +140,7 @@ async fn run_command_returns_running_and_rejects_a_second_start_without_waiting(
         .write(true)
         .open(gate)
         .unwrap();
-    let running = command_call(
+    let running = tool_call(
         &srv,
         "run_command",
         json!({
@@ -168,7 +168,7 @@ async fn run_command_returns_running_and_rejects_a_second_start_without_waiting(
     let page = json!({"command_id":"c1","page":1});
     let first = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let answer = command_call(&srv, "read_command", page.clone()).await;
+            let answer = tool_call(&srv, "read_command", page.clone()).await;
             if output(&answer).len() == 8000 {
                 break answer;
             }
@@ -179,12 +179,12 @@ async fn run_command_returns_running_and_rejects_a_second_start_without_waiting(
     .unwrap();
     assert!(first.contains("so far"));
     writer.write_all(b"release\n").unwrap();
-    let done = command_call(&srv, "read_command", wait).await;
+    let done = tool_call(&srv, "read_command", wait).await;
     assert!(done.contains("state: exit_code=7\n"));
     assert_eq!(output(&done), "done");
     assert_eq!(
         output(&first),
-        output(&command_call(&srv, "read_command", page).await)
+        output(&tool_call(&srv, "read_command", page).await)
     );
     assert!(!dir.path().join("second").exists());
 }

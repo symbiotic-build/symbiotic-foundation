@@ -135,6 +135,105 @@ async fn worker_mcp_server_exercises_all_tools() {
     assert!(!dir.path().join("report.txt").exists());
 }
 
+async fn collect_pages(srv: &WorkerMcpServer, name: &str, args: Value, id: &str) -> String {
+    let mut reply = tool_call(srv, name, args).await;
+    let mut result = String::new();
+    let mut total = None;
+    let mut page = 1;
+    loop {
+        let (header, content) = reply.split_once("--- answer ---\n").unwrap();
+        assert!(content.len() <= 8000);
+        result.push_str(content);
+        let mut lines = header.lines();
+        assert_eq!(lines.next().unwrap(), format!("answer_id: {id}"));
+        let (number, count) = lines
+            .next()
+            .unwrap()
+            .strip_prefix("page: ")
+            .unwrap()
+            .split_once(" of ")
+            .unwrap();
+        assert_eq!(number.parse::<usize>().unwrap(), page);
+        let count = count.parse::<usize>().unwrap();
+        assert_eq!(*total.get_or_insert(count), count);
+        if page == count {
+            assert_eq!(lines.next(), None);
+            assert!(page > 1);
+            return result;
+        }
+        let next = lines
+            .next()
+            .unwrap()
+            .strip_prefix("next: read_page ")
+            .unwrap();
+        let args: Value = serde_json::from_str(next).unwrap();
+        assert_eq!(args, json!({"answer_id":id,"page":page+1}));
+        assert_eq!(lines.next(), None);
+        reply = tool_call(srv, "read_page", args).await;
+        page += 1;
+    }
+}
+
+#[tokio::test]
+async fn list_dir_pages_reassemble_the_sorted_json_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+    let mut names = Vec::new();
+    for i in 0..300 {
+        let name = format!("{i:03}{}", "🌍".repeat(20));
+        fs::write(dir.path().join(&name), "").unwrap();
+        names.push(name);
+    }
+    let actual = collect_pages(&srv, "list_dir", json!({}), "a1").await;
+    assert_eq!(actual, serde_json::to_string(&names).unwrap());
+}
+
+#[tokio::test]
+async fn short_answers_keep_their_exact_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+    let prefix = r#"{"matches":[{"path":"file","line":1,"text":""#;
+    let suffix = r#""}]}"#;
+    let line = "x".repeat(8000 - prefix.len() - suffix.len());
+    fs::write(dir.path().join("file"), &line).unwrap();
+    assert_eq!(tool_call(&srv, "list_dir", json!({})).await, r#"["file"]"#);
+    assert_eq!(
+        tool_call(&srv, "search_files", json!({"pattern":"x"})).await,
+        format!("{prefix}{line}{suffix}")
+    );
+}
+
+#[tokio::test]
+async fn read_page_keeps_only_the_last_sixteen_long_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+    for i in 1..=17 {
+        fs::write(dir.path().join("file"), format!("{}{i}", "x".repeat(8000))).unwrap();
+        tool_call(&srv, "search_files", json!({"pattern":"x"})).await;
+    }
+    for id in ["a1", "a18"] {
+        let (_, reply) = srv
+            .handle_rpc(&json!({"id":1,"method":"tools/call",
+            "params":{"name":"read_page","arguments":{"answer_id":id,"page":2}}}))
+            .await;
+        assert_eq!(reply["result"]["isError"], true);
+        let error = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            error.contains("answer_unknown") && error.contains("16"),
+            "{error}"
+        );
+    }
+    tool_call(&srv, "list_dir", json!({})).await;
+    let page = tool_call(
+        &srv.clone(),
+        "read_page",
+        json!({"answer_id":"a2","page":2}),
+    )
+    .await;
+    assert!(page.starts_with("answer_id: a2\npage: 2 of 2\n"));
+    assert!(page.ends_with(r#"2"}]}"#));
+}
+
 #[tokio::test]
 async fn search_files_reports_incomplete_when_match_bound_reached() {
     let dir = tempfile::tempdir().unwrap();
@@ -144,11 +243,10 @@ async fn search_files_reports_incomplete_when_match_bound_reached() {
     let mut expected_exact = Vec::with_capacity(200);
     for i in 0..200 {
         exact_lines.push_str(&format!("exact line {i}\n"));
-        expected_exact.push(json!({
-            "path": "exact_dir/exact.txt",
-            "line": i + 1,
-            "text": format!("exact line {i}"),
-        }));
+        expected_exact.push(format!(
+            r#"{{"path":"exact_dir/exact.txt","line":{},"text":"exact line {i}"}}"#,
+            i + 1
+        ));
     }
     fs::write(exact_dir.join("exact.txt"), exact_lines).unwrap();
 
@@ -169,30 +267,26 @@ async fn search_files_reports_incomplete_when_match_bound_reached() {
     fs::write(over_dir.join("many.txt"), over_lines).unwrap();
 
     let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
-    let exact_resp = srv
-        .handle_rpc(&json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "search_files", "arguments": {"pattern": "exact line", "path": "exact_dir"}}
-        }))
-        .await;
-    assert_eq!(exact_resp.1["result"]["isError"], json!(false));
-    let exact_json: Value = serde_json::from_str(
-        exact_resp.1["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
+    let exact = collect_pages(
+        &srv,
+        "search_files",
+        json!({"pattern":"exact line","path":"exact_dir"}),
+        "a1",
     )
-    .unwrap();
-    assert_eq!(exact_json, json!({ "matches": expected_exact }));
+    .await;
+    assert_eq!(
+        exact,
+        format!(r#"{{"matches":[{}]}}"#, expected_exact.join(","))
+    );
 
-    let resp = srv
-        .handle_rpc(&json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "search_files", "arguments": {"pattern": "needle", "path": "over_dir"}}
-        }))
-        .await;
-    assert_eq!(resp.1["result"]["isError"], json!(false));
-    let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
-    let parsed: Value = serde_json::from_str(text).unwrap();
+    let over = collect_pages(
+        &srv,
+        "search_files",
+        json!({"pattern":"needle","path":"over_dir"}),
+        "a2",
+    )
+    .await;
+    let parsed: Value = serde_json::from_str(&over).unwrap();
     assert_eq!(parsed["matches"], Value::Array(expected_over_prefix));
     assert_eq!(
         parsed["incomplete"],
@@ -254,7 +348,7 @@ async fn run_command_returns_failure_first_and_all_pages_in_write_order() {
     let dir = tempfile::tempdir().unwrap();
     let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
     let command = "i=0; while [ $i -lt 2000 ]; do printf 'passed test %s\\n' \"$i\"; i=$((i+1)); done; printf 'failed test\\n' >&2; exit 1";
-    let last = command_call(&srv, "run_command", json!({"command":command})).await;
+    let last = tool_call(&srv, "run_command", json!({"command":command})).await;
     assert!(last.contains("state: exit_code=1\n"), "{last}");
     assert!(output(&last).ends_with("failed test\n"));
     let pages: usize = last
@@ -271,7 +365,7 @@ async fn run_command_returns_failure_first_and_all_pages_in_write_order() {
     let mut combined = String::new();
     for page in 1..pages {
         assert_eq!(args, json!({"command_id":"c1","page":page}));
-        let answer = command_call(&srv, "read_command", args).await;
+        let answer = tool_call(&srv, "read_command", args).await;
         assert!(answer.contains(&format!("page: {page} of {pages}\n")));
         assert!(output(&answer).len() <= 8000);
         combined.push_str(output(&answer));
@@ -293,7 +387,7 @@ async fn run_command_returns_failure_first_and_all_pages_in_write_order() {
 async fn command_pages_keep_utf8_and_count_invalid_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
-    let last = command_call(
+    let last = tool_call(
         &srv,
         "run_command",
         json!({
@@ -303,7 +397,7 @@ async fn command_pages_keep_utf8_and_count_invalid_bytes() {
     .await;
     assert_eq!(output(&last), "🌍???Z");
     assert!(last.contains("invalid_utf8_bytes: 3\n"));
-    let first = command_call(&srv, "read_command", next_call(&last)).await;
+    let first = tool_call(&srv, "read_command", next_call(&last)).await;
     assert_eq!(output(&first), format!("{:07999}", 0));
 }
 
@@ -311,7 +405,7 @@ async fn command_pages_keep_utf8_and_count_invalid_bytes() {
 async fn command_pages_stay_within_limit_after_a_split_character() {
     let dir = tempfile::tempdir().unwrap();
     let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
-    let last = command_call(
+    let last = tool_call(
         &srv,
         "run_command",
         json!({
@@ -319,8 +413,8 @@ async fn command_pages_stay_within_limit_after_a_split_character() {
         }),
     )
     .await;
-    let first = command_call(&srv, "read_command", next_call(&last)).await;
-    let second = command_call(&srv, "read_command", next_call(&first)).await;
+    let first = tool_call(&srv, "read_command", next_call(&last)).await;
+    let second = tool_call(&srv, "read_command", next_call(&first)).await;
     let pages = [output(&first), output(&second), output(&last)];
     assert!(pages.iter().all(|text| text.len() <= 8000));
     assert_eq!(pages.concat(), format!("{:07999}🌍{:08000}", 0, 1));
@@ -336,6 +430,8 @@ async fn shell_tools_are_advertised_and_enabled_together() {
             .await;
         let tools = body["result"]["tools"].as_array().unwrap();
         let names = WorkerMcpServer::tool_names_for(enabled);
+        assert!(names.iter().any(|name| name == "read_page"));
+        assert!(tools.iter().any(|tool| tool["name"] == "read_page"));
         for name in ["run_command", "read_command", "stop_command"] {
             assert_eq!(names.iter().any(|tool| tool == name), enabled);
             assert_eq!(tools.iter().any(|tool| tool["name"] == name), enabled);
