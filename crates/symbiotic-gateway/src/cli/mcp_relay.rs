@@ -304,12 +304,12 @@ impl RelayState {
 
         match tokio::time::timeout(DEFAULT_CALL_TIMEOUT, rx).await {
             Ok(Ok((status, mut body))) => {
-                if let Some(limit) = self.max_answer_bytes {
-                    if let ServerFrame::McpRequest { body: request, .. } = &frame {
-                        let params = &request["params"];
-                        let name = params["name"].as_str().unwrap_or_default();
-                        refuse_long_answer(&mut body, limit, name, &params["arguments"]);
-                    }
+                if let Some(limit) = self.max_answer_bytes
+                    && let ServerFrame::McpRequest { body: request, .. } = &frame
+                {
+                    let params = &request["params"];
+                    let name = params["name"].as_str().unwrap_or_default();
+                    refuse_long_answer(&mut body, limit, name, &params["arguments"]);
                 }
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
                 if status == StatusCode::ACCEPTED {
