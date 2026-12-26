@@ -17,7 +17,7 @@ run = ["cargo fmt --all -- --check"]
 profile = "rust_build"
 needs = ["fmt"]
 caches = ["cargo_registry", "target"]
-paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/**", "examples/**", "fuzz/**"]
+paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/**", "examples/**", "fuzz/**", ".spaceport/pipeline.toml"]
 run = [
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
   "cargo clippy -p symbiotic-model --no-default-features --all-targets --locked -- -D warnings",
@@ -27,8 +27,11 @@ run = [
 profile = "rust_build"
 needs = ["clippy"]
 caches = ["cargo_registry", "target"]
-paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/**", "examples/**", "fuzz/**"]
+paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/**", "examples/**", "fuzz/**", ".spaceport/pipeline.toml"]
+# The disk of a step has a limit. Every run starts fresh, so data for incremental builds is of no use here.
+# Line tables are enough for the file and line of a panic.
 run = [
+  "export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only",
   "cargo test --release --locked -p symbiotic-ai-runtime --test runtime registry_and_limits::production_request_debug_dir_is_refused_at_bind_time -- --exact",
   "cargo test --workspace --locked",
   "cargo test --locked -p symbiotic-credential-process --test egress authority::executable_preserves_numeric_provider_cost_after_restart -- --exact",
