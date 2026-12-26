@@ -96,6 +96,9 @@ async fn execute(
     let mut run_id: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut allow_shell = false;
+    let mut read_only = false;
+    let mut read_dirs = Vec::new();
+    let mut mcp_config = None;
     let mut json_out = false;
 
     while let Some(raw_flag) = args.next() {
@@ -131,6 +134,9 @@ async fn execute(
                 })?);
             }
             "--allow-shell" => allow_shell = true,
+            "--read-only" => read_only = true,
+            "--read-dir" => read_dirs.push(PathBuf::from(next_os(&flag, &mut args)?)),
+            "--mcp-config" => mcp_config = Some(PathBuf::from(next_os(&flag, &mut args)?)),
             "--json" => json_out = true,
             "-h" | "--help" => {
                 print_usage();
@@ -146,9 +152,19 @@ async fn execute(
             "native mode takes no --json".into(),
         ));
     }
+    if read_only && allow_shell {
+        return Err(HarnessError::InvalidInput(
+            "--read-only conflicts with --allow-shell".into(),
+        ));
+    }
     if allow_shell && workspace.is_none() {
         return Err(HarnessError::InvalidInput(
             "--allow-shell requires --workspace".into(),
+        ));
+    }
+    if workspace.is_none() && (read_only || !read_dirs.is_empty() || mcp_config.is_some()) {
+        return Err(HarnessError::InvalidInput(
+            "worker options require --workspace".into(),
         ));
     }
     let family = family.ok_or_else(|| HarnessError::InvalidInput("--family is required".into()))?;
@@ -207,11 +223,36 @@ async fn execute(
         timeout_secs,
         mcp_tools: vec![],
     };
+    request.validate()?;
+    tokio::pin!(cancel);
+    let worker = if let Some(workspace) = workspace {
+        let config = mcp_config
+            .map(|path| {
+                read_bounded_utf8_file(
+                    &path,
+                    MAX_NDJSON_FRAME_BYTES,
+                    "mcp_config file exceeds 16 MiB limit",
+                )
+            })
+            .transpose()?;
+        Some(
+            WorkerMcpServer::with_options(
+                WorkspaceJail::new(workspace)?,
+                allow_shell,
+                read_only,
+                read_dirs
+                    .into_iter()
+                    .map(WorkspaceJail::new)
+                    .collect::<symbiotic_harness::Result<_>>()?,
+                config.as_deref(),
+                cancel.as_mut(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     if *mode == Mode::Native {
-        let worker = workspace
-            .map(WorkspaceJail::new)
-            .transpose()?
-            .map(|jail| WorkerMcpServer::with_shell(jail, allow_shell));
         let exit = HarnessClient::invoke_native_until(
             &socket,
             run_id.as_deref(),
@@ -224,17 +265,11 @@ async fn execute(
         .await?;
         return Ok(Outcome::Native(exit.process_exit_code()));
     }
-    let workspace =
-        workspace.ok_or_else(|| HarnessError::InvalidInput("--workspace is required".into()))?;
-    let result = HarnessClient::invoke_with_shell_until(
-        &socket,
-        &workspace,
-        run_id.as_deref(),
-        allow_shell,
-        request,
-        cancel,
-    )
-    .await?;
+    let worker =
+        worker.ok_or_else(|| HarnessError::InvalidInput("--workspace is required".into()))?;
+    let result =
+        HarnessClient::invoke_worker_until(&socket, run_id.as_deref(), request, worker, cancel)
+            .await?;
 
     let succeeded = matches!(result.status.as_str(), "success" | "end_turn");
     if json_out {
@@ -271,6 +306,6 @@ fn read_bounded_utf8_file(
 #[cfg(unix)]
 fn print_usage() {
     eprintln!(
-        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--allow-shell] [--json]\n  symbiotic-harness run --mode native --socket <path> [--workspace <dir> [--allow-shell]] --family <name> (as above, without --json)\n  symbiotic-harness --version"
+        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--json]\n  symbiotic-harness run --mode native --socket <path> [--workspace <dir>] --family <name> (as above, without --json)\n  With --workspace: [--read-only | --allow-shell] [--read-dir <dir>]... [--mcp-config <file>]\n  symbiotic-harness --version"
     );
 }

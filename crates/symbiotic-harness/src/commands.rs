@@ -309,7 +309,7 @@ pub(super) fn definitions() -> [Value; 3] {
 }
 
 #[cfg(unix)]
-async fn wait_child_exited_no_reap(pid: u32) -> std::io::Result<()> {
+pub(super) async fn wait_child_exited_no_reap(pid: u32) -> std::io::Result<()> {
     let id = pid as libc::id_t;
     tokio::task::spawn_blocking(move || {
         loop {
@@ -333,12 +333,12 @@ async fn wait_child_exited_no_reap(pid: u32) -> std::io::Result<()> {
     .map_err(|e| std::io::Error::other(format!("waitid task failed: {e}")))?
 }
 
-struct ProcessGroupGuard {
+pub(super) struct ProcessGroupGuard {
     pid: Option<u32>,
 }
 
 impl ProcessGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
+    pub(super) fn new(pid: Option<u32>) -> Self {
         Self { pid }
     }
 
@@ -357,7 +357,7 @@ impl ProcessGroupGuard {
         }
     }
 
-    async fn kill_and_drain_before_reap(&mut self) {
+    pub(super) async fn kill_and_drain_before_reap(&mut self) {
         #[cfg(all(unix, not(target_os = "linux")))]
         {
             if let Some(pid) = self.pid.take()

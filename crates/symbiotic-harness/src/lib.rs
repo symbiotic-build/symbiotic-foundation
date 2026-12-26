@@ -8,6 +8,7 @@
 
 mod commands;
 mod pages;
+mod tool_servers;
 pub use commands::parse_run_command_args;
 pub mod ndjson;
 pub mod protocol;
@@ -45,10 +46,18 @@ const MAX_SEARCH_FILES: usize = 2000;
 const MAX_SEARCH_DIR_ENTRIES: usize = 2000;
 const MAX_SEARCH_ENCODED_BYTES: usize = MAX_NDJSON_FRAME_BYTES - 4096;
 const MAX_CONCURRENT_MCP_TASKS: usize = 16;
+const MCP_VERSION: &str = "2024-11-05";
+const WRITE_TOOLS: [&str; 2] = ["write_file", "edit_file"];
 
 /// Unified worker harness errors.
 #[derive(Debug, Error)]
 pub enum HarnessError {
+    /// This worker cannot modify files.
+    #[error("read_only")]
+    ReadOnly,
+    /// A configured tool server closed its connection.
+    #[error("tool_server_ended: {0}")]
+    ToolServerEnded(String),
     /// Invalid request or CLI input.
     #[error("invalid_input:{0}")]
     InvalidInput(String),
@@ -79,6 +88,7 @@ pub type Result<T> = std::result::Result<T, HarnessError>;
 #[derive(Clone, Debug)]
 pub struct WorkspaceJail {
     root: PathBuf,
+    supplied: PathBuf,
 }
 
 impl WorkspaceJail {
@@ -91,7 +101,10 @@ impl WorkspaceJail {
                 "workspace_root_not_directory".into(),
             ));
         }
-        Ok(Self { root: canon })
+        Ok(Self {
+            root: canon,
+            supplied: root.as_ref().to_owned(),
+        })
     }
 
     /// Canonicalized workspace root path.
@@ -194,6 +207,9 @@ impl WorkspaceJail {
 #[derive(Clone)]
 pub struct WorkerMcpServer {
     jail: WorkspaceJail,
+    read_dirs: Arc<[WorkspaceJail]>,
+    read_only: bool,
+    servers: Arc<tool_servers::Servers>,
     file_lock: Arc<Mutex<()>>,
     commands: Arc<Mutex<commands::Commands>>,
     answers: Arc<Mutex<pages::Answers>>,
@@ -214,11 +230,62 @@ impl WorkerMcpServer {
     fn with_output_limit(jail: WorkspaceJail, allow_shell: bool, limit: u64) -> Self {
         Self {
             jail,
+            read_dirs: Arc::default(),
+            read_only: false,
+            servers: Arc::default(),
             file_lock: Arc::new(Mutex::new(())),
             commands: Arc::new(Mutex::new(commands::Commands::new(limit))),
             answers: Arc::default(),
             allow_shell,
         }
+    }
+
+    /// Configure a worker and discover its stdio tools before contacting the gateway.
+    pub async fn with_options(
+        jail: WorkspaceJail,
+        allow_shell: bool,
+        read_only: bool,
+        read_dirs: Vec<WorkspaceJail>,
+        config: Option<&str>,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<Self> {
+        if read_only && allow_shell {
+            return Err(HarnessError::InvalidInput(
+                "--read-only conflicts with --allow-shell".into(),
+            ));
+        }
+        let mut worker = Self::with_shell(jail, allow_shell);
+        worker.read_only = read_only;
+        worker.read_dirs = read_dirs.into();
+        if let Some(config) = config {
+            worker.servers =
+                Arc::new(tool_servers::Servers::start(worker.jail.root(), config, cancel).await?);
+        }
+        Ok(worker)
+    }
+
+    fn read_jail(&self, raw: &str) -> &WorkspaceJail {
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            return &self.jail;
+        }
+        self.read_dirs
+            .iter()
+            .chain(std::iter::once(&self.jail))
+            .filter(|jail| path.starts_with(jail.root()) || path.starts_with(&jail.supplied))
+            .max_by_key(|jail| jail.root().components().count())
+            .unwrap_or(&self.jail)
+    }
+
+    fn writable(&self, path: PathBuf) -> Result<PathBuf> {
+        if self
+            .read_dirs
+            .iter()
+            .any(|jail| path.starts_with(jail.root()))
+        {
+            return Err(HarnessError::ReadOnly);
+        }
+        Ok(path)
     }
 
     /// Advertised default tool names (file-only) sent in `InvokeRequest::mcp_tools`.
@@ -228,18 +295,16 @@ impl WorkerMcpServer {
 
     /// Advertised tool names with optional shell tools.
     pub fn tool_names_for(allow_shell: bool) -> Vec<String> {
-        let mut names = vec![
-            "read_file".into(),
-            "write_file".into(),
-            "edit_file".into(),
-            "list_dir".into(),
-            "search_files".into(),
-            "read_page".into(),
-        ];
-        if allow_shell {
-            names.extend(["run_command", "read_command", "stop_command"].map(String::from));
+        tool_names(&tool_definitions(allow_shell))
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        let mut tools = tool_definitions(self.allow_shell);
+        if self.read_only {
+            tools.retain(|tool| !WRITE_TOOLS.contains(&tool["name"].as_str().unwrap_or_default()));
         }
-        names
+        tools.extend_from_slice(&self.servers.tools);
+        tools
     }
 
     /// Handle a single MCP JSON-RPC request and return `(http_status, response_json)`.
@@ -256,22 +321,19 @@ impl WorkerMcpServer {
         }
         let result = match method {
             "initialize" => Ok(json!({
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": MCP_VERSION,
                 "capabilities": { "tools": {} },
                 "serverInfo": {
                     "name": "symbiotic-worker-mcp",
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             })),
-            "tools/list" => Ok(json!({ "tools": tool_definitions(self.allow_shell) })),
+            "tools/list" => Ok(json!({ "tools": self.definitions() })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").unwrap_or(&Value::Null);
                 match self.call_tool(name, args).await {
-                    Ok(text) => Ok(json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": false,
-                    })),
+                    Ok(result) => Ok(result),
                     Err(HarnessError::ResponseTooLarge) => {
                         Err((-32000, "tool_response_too_large".to_string()))
                     }
@@ -296,8 +358,11 @@ impl WorkerMcpServer {
         (200, body)
     }
 
-    async fn call_tool(&self, name: &str, args: &Value) -> Result<String> {
-        match name {
+    async fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        if self.read_only && WRITE_TOOLS.contains(&name) {
+            return Err(HarnessError::ReadOnly);
+        }
+        let text = match name {
             "read_file" => self.tool_read_file(args),
             "write_file" => self.tool_write_file(args).await,
             "edit_file" => self.tool_edit_file(args).await,
@@ -305,8 +370,9 @@ impl WorkerMcpServer {
             "search_files" => self.save_answer(self.tool_search_files(args)?).await,
             "read_page" => self.read_answer(args).await,
             "run_command" | "read_command" | "stop_command" => self.command_tool(name, args).await,
-            other => Err(HarnessError::Workspace(format!("unknown_tool: {other}"))),
-        }
+            other => return self.servers.call(self, other, args).await,
+        }?;
+        Ok(json!({"content":[{"type":"text","text":text}],"isError":false}))
     }
 
     fn tool_read_file(&self, args: &Value) -> Result<String> {
@@ -323,7 +389,7 @@ impl WorkerMcpServer {
                 "read_file 'start_line' must be <= 'end_line'".into(),
             ));
         }
-        let path = self.jail.resolve_existing(raw)?;
+        let path = self.read_jail(raw).resolve_existing(raw)?;
         let meta = fs::metadata(&path)?;
         if !meta.is_file() {
             return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
@@ -363,7 +429,7 @@ impl WorkerMcpServer {
             ));
         }
         let _lock = self.file_lock.lock().await;
-        let path = self.jail.resolve_for_write(raw)?;
+        let path = self.writable(self.jail.resolve_for_write(raw)?)?;
         let len = content.len();
         let write_bytes = content.as_bytes().to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -396,7 +462,7 @@ impl WorkerMcpServer {
             .and_then(Value::as_str)
             .ok_or_else(|| HarnessError::Workspace("edit_file requires 'replacement'".into()))?;
         let _lock = self.file_lock.lock().await;
-        let path = self.jail.resolve_existing(raw)?;
+        let path = self.writable(self.jail.resolve_existing(raw)?)?;
         let read_path = path.clone();
         let raw_name = raw.to_string();
         let content = tokio::task::spawn_blocking(move || -> Result<String> {
@@ -448,10 +514,18 @@ impl WorkerMcpServer {
 
     fn tool_list_dir(&self, args: &Value) -> Result<String> {
         let raw = parse_optional_path(args, "list_dir")?;
-        let path = self.jail.resolve_existing(raw)?;
+        let jail = self.read_jail(raw);
+        let path = jail.resolve_existing(raw)?;
         if !path.is_dir() {
             return Err(HarnessError::Workspace(format!("not_a_directory: {raw}")));
         }
+        let base = if jail.root() != self.jail.root() {
+            path.as_path()
+        } else if self.read_only || !self.read_dirs.is_empty() {
+            path.strip_prefix(self.jail.root()).unwrap_or(&path)
+        } else {
+            Path::new("")
+        };
         let mut entries = Vec::new();
         let mut encoded_bytes = 2usize; // Outer JSON array delimiters `[` and `]`
         let mut raw_bytes = 2usize;
@@ -462,6 +536,13 @@ impl WorkerMcpServer {
                     "non_utf8_filename: directory '{raw}' contains an entry whose filename is not valid UTF-8"
                 ))
             })?;
+            if !base.as_os_str().is_empty() {
+                name = base
+                    .join(name)
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| HarnessError::Workspace("non_utf8_path".into()))?;
+            }
             if entry.file_type()?.is_dir() {
                 name.push('/');
             }
@@ -500,11 +581,13 @@ impl WorkerMcpServer {
             ));
         }
         let raw = parse_optional_path(args, "search_files")?;
-        let base = self.jail.resolve_existing(raw)?;
+        let jail = self.read_jail(raw);
+        let base = jail.resolve_existing(raw)?;
         let mut writer = OuterJsonBoundedWriter::new(MAX_SEARCH_ENCODED_BYTES - 2);
         writer.write_bytes(b"{\"matches\":[")?;
         let mut stats = SearchStats::default();
-        self.search_walk(&base, pattern, &mut writer, &mut stats)?;
+        let relative = jail.root() == self.jail.root();
+        self.search_walk(&base, relative, pattern, &mut writer, &mut stats)?;
         writer.set_limit(MAX_SEARCH_ENCODED_BYTES);
         if stats.hit_match_limit
             || stats.hit_file_limit
@@ -542,6 +625,7 @@ impl WorkerMcpServer {
     fn search_walk(
         &self,
         dir: &Path,
+        relative: bool,
         pattern: &str,
         writer: &mut OuterJsonBoundedWriter,
         stats: &mut SearchStats,
@@ -585,14 +669,18 @@ impl WorkerMcpServer {
                     stats.skipped_excluded_dirs += 1;
                     continue;
                 }
-                self.search_walk(&path, pattern, writer, stats)?;
+                self.search_walk(&path, relative, pattern, writer, stats)?;
             } else if ft.is_file() {
                 if stats.scanned_files >= MAX_SEARCH_FILES {
                     stats.hit_file_limit = true;
                     break;
                 }
                 stats.scanned_files += 1;
-                let rel = path.strip_prefix(&self.jail.root).unwrap_or(&path);
+                let rel = if relative {
+                    path.strip_prefix(&self.jail.root).unwrap_or(&path)
+                } else {
+                    &path
+                };
                 let Some(rel_str) = rel.to_str() else {
                     stats.skipped_non_utf8_paths += 1;
                     continue;
@@ -975,11 +1063,18 @@ fn append_search_match(
     Ok(true)
 }
 
-fn tool_definitions(allow_shell: bool) -> Value {
+fn tool_names(tools: &[Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(String::from))
+        .collect()
+}
+
+fn tool_definitions(allow_shell: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "read_file",
-            "description": "Read a file inside the worker workspace.",
+            "description": "Read a workspace file or an absolute path in a permitted read folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1017,7 +1112,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "list_dir",
-            "description": "List UTF-8 entries in a directory inside the workspace as a JSON array of strings (directories end with '/'; rejects non-UTF-8 entry names with `non_utf8_filename`).",
+            "description": "List UTF-8 entries in a workspace directory or an absolute path in a permitted read folder as a JSON array of strings (directories end with '/'; rejects non-UTF-8 entry names with `non_utf8_filename`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1039,7 +1134,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "read_page",
-            "description": "Read a page of a long list_dir or search_files answer. Follow the next calls and join the text after each --- answer --- line in order.",
+            "description": "Read a page of a long list_dir, search_files or server answer. Follow the next calls and join the text after each --- answer --- line in order.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1054,7 +1149,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
     if allow_shell {
         tools.extend(commands::definitions());
     }
-    Value::Array(tools)
+    tools
 }
 
 /// Exit code returned by `symbiotic-harness run --mode native` when a local or gateway
@@ -1182,6 +1277,27 @@ struct OpenCall {
 
 impl OpenCall {
     async fn start(
+        socket_path: &Path,
+        run_id_header: Option<&str>,
+        request: InvokeRequest,
+        worker: Option<&WorkerMcpServer>,
+        cancel: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> Result<Self> {
+        let result = async {
+            request.validate()?;
+            let line = encode_ndjson_line(&ClientFrame::Invoke(request))?;
+            Self::connect(socket_path, run_id_header, line, cancel).await
+        }
+        .await;
+        if result.is_err()
+            && let Some(worker) = worker
+        {
+            worker.servers.stop().await;
+        }
+        result
+    }
+
+    async fn connect(
         socket_path: &Path,
         run_id_header: Option<&str>,
         invoke_line: Bytes,
@@ -1346,6 +1462,7 @@ impl ToolAnswers {
         self.running.abort_all();
         while self.running.join_next().await.is_some() {}
         self.server.stop_running().await;
+        self.server.servers.stop().await;
     }
 }
 
@@ -1386,8 +1503,20 @@ impl HarnessClient {
         workspace_root: &Path,
         run_id_header: Option<&str>,
         allow_shell: bool,
-        mut request: InvokeRequest,
+        request: InvokeRequest,
         cancel: F,
+    ) -> Result<HarnessResult> {
+        let worker = WorkerMcpServer::with_shell(WorkspaceJail::new(workspace_root)?, allow_shell);
+        Self::invoke_worker_until(socket_path, run_id_header, request, worker, cancel).await
+    }
+
+    /// Invoke the gateway with an already configured worker.
+    pub async fn invoke_worker_until(
+        socket_path: &Path,
+        run_id_header: Option<&str>,
+        mut request: InvokeRequest,
+        mcp_server: WorkerMcpServer,
+        cancel: impl std::future::Future<Output = ()>,
     ) -> Result<HarnessResult> {
         if request.mode == Mode::Native {
             return Err(HarnessError::InvalidInput(
@@ -1395,16 +1524,17 @@ impl HarnessClient {
             ));
         }
         if request.mcp_tools.is_empty() && request.mode == Mode::McpBridge {
-            request.mcp_tools = WorkerMcpServer::tool_names_for(allow_shell);
+            request.mcp_tools = tool_names(&mcp_server.definitions());
         }
-        request.validate()?;
-        let invoke_line = encode_ndjson_line(&ClientFrame::Invoke(request))?;
-        let jail = WorkspaceJail::new(workspace_root)?;
-        let mcp_server = WorkerMcpServer::with_shell(jail, allow_shell);
-
         tokio::pin!(cancel);
-        let mut open =
-            OpenCall::start(socket_path, run_id_header, invoke_line, cancel.as_mut()).await?;
+        let mut open = OpenCall::start(
+            socket_path,
+            run_id_header,
+            request,
+            Some(&mcp_server),
+            cancel.as_mut(),
+        )
+        .await?;
         let mut run_id = run_id_header.unwrap_or("unknown").to_string();
         let mut family = String::new();
         let mut account_id = String::new();
@@ -1527,15 +1657,18 @@ impl HarnessClient {
                 "invoke_native requires mode=native".into(),
             ));
         }
-        request.mcp_tools = worker.as_ref().map_or_else(Vec::new, |worker| {
-            WorkerMcpServer::tool_names_for(worker.allow_shell)
-        });
-        request.validate()?;
-        let invoke_line = encode_ndjson_line(&ClientFrame::Invoke(request))?;
-
+        request.mcp_tools = worker
+            .as_ref()
+            .map_or_else(Vec::new, |worker| tool_names(&worker.definitions()));
         tokio::pin!(cancel);
-        let mut open =
-            OpenCall::start(socket_path, run_id_header, invoke_line, cancel.as_mut()).await?;
+        let mut open = OpenCall::start(
+            socket_path,
+            run_id_header,
+            request,
+            worker.as_ref(),
+            cancel.as_mut(),
+        )
+        .await?;
         let mut run_id = run_id_header.unwrap_or("unknown").to_string();
         let mut family = String::new();
         let mut account_id = String::new();

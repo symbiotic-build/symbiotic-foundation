@@ -2,7 +2,7 @@ use super::{HarnessError, Result, WorkerMcpServer, validate};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, fs::File, io::Write, os::unix::fs::FileExt, sync::Arc};
 
-const PAGE_BYTES: u64 = 8000;
+pub(super) const PAGE_BYTES: u64 = 8000;
 const KEEP: usize = 16;
 
 #[derive(Default)]

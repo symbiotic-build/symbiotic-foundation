@@ -135,7 +135,12 @@ async fn worker_mcp_server_exercises_all_tools() {
     assert!(!dir.path().join("report.txt").exists());
 }
 
-async fn collect_pages(srv: &WorkerMcpServer, name: &str, args: Value, id: &str) -> String {
+pub(super) async fn collect_pages(
+    srv: &WorkerMcpServer,
+    name: &str,
+    args: Value,
+    id: &str,
+) -> String {
     let mut reply = tool_call(srv, name, args).await;
     let mut result = String::new();
     let mut total = None;

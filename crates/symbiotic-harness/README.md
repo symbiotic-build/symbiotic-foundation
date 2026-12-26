@@ -10,7 +10,7 @@
   - `read_file` (2 MiB cap, optional 1-based `start_line`/`end_line`).
   - `write_file` / `edit_file` (2 MiB cap, serialized under a worker file lock, atomic temp-file + `sync_all` + rename, rejects non-regular targets and ambiguous `edit_file` matches).
   - `list_dir` / `search_files` (incremental frame budgeting, JSON-encoded entries/matches, skips non-UTF-8 / `.git` / `target` in recursive search while reporting counts in metadata).
-  - `read_page` works without shell access. When a list or search exceeds 8 000 bytes, the worker returns page 1. Follow each `next:` call with its `answer_id` and `page`. Join the text after each `--- answer ---` line without adding spaces or newlines. The worker keeps the last 16 long answers in unnamed temporary files. Older IDs return `answer_unknown`.
+  - `read_page` works without shell access. When a list, search or text-only server answer exceeds 8 000 bytes, the worker returns page 1. Follow each `next:` call with its `answer_id` and `page`. Join the text after each `--- answer ---` line without adding spaces or newlines. The worker keeps the last 16 long answers in unnamed temporary files. Older IDs return `answer_unknown`.
   - `run_command` starts one shell command in the workspace. It removes provider and vault keys from the environment. Set `wait_secs` from 0 to 50 to limit the wait for the first reply. The default is 30 s. The command keeps running after the wait.
   - `read_command` takes a `command_id` and returns the last page by default. Set `page` to read a specific page starting at 1. Set `wait_secs` to wait for completion. The default is 0.
   - `stop_command` takes a `command_id`, ends its process group and returns the last page. Ending the session also stops the running command.
@@ -49,6 +49,38 @@ symbiotic-harness run \
 ```
 
 Exits `0` only on remote `success` / `end_turn` status, and non-zero on driver failures, timeouts (`invocation_timed_out`), quota/capacity refusals, or local validation errors.
+
+## Pull request reviews
+
+```sh
+symbiotic-harness run --mode native --socket /path/to/harness.sock \
+  --workspace /path/to/repo --read-only --read-dir /inputs \
+  --mcp-config /inputs/agy-mcp.json --family agy --model "$MODEL" \
+  --timeout-secs 300 --system-prompt-append "Review the changes" --prompt "$PROMPT"
+```
+
+`--read-only` hides `write_file` and `edit_file` and rejects calls to either with `read_only`.
+Combining it with `--allow-shell` returns `invalid_input`.
+
+Repeat `--read-dir DIR` to let `read_file`, `list_dir` and `search_files` use absolute paths inside each folder.
+Each folder has its own `WorkspaceJail`. Relative paths start at the workspace.
+Listings and matches use absolute paths for read folders and workspace-relative paths for the repository.
+
+The `--mcp-config` file defines up to eight trusted local servers under `mcpServers`.
+
+```json
+{"mcpServers":{"fathom":{"type":"stdio","command":"/path/to/fathom","args":["mcp"]}}}
+```
+
+Each server requires `command` and accepts optional string arrays in `args` and string maps in `env`.
+The optional `type` must be `stdio`. Unknown fields and duplicate tool names return `invalid_input`.
+The worker starts each server in the workspace with only `PATH`, `HOME`, `TMPDIR` and its configured environment.
+Use trusted commands inside the sandbox. The read-only setting controls worker tools.
+
+Each server has 60 s to initialize and list its tools before the gateway call.
+The worker discards server diagnostics on standard error and stops the process group when the session ends.
+A line over 16 MiB ends that server. Its tools return `tool_server_ended: <name>` while other tools remain available.
+For text-only results over 8 000 bytes, the worker joins the parts with newlines before paging. Mixed results pass through unchanged.
 
 ## Native Mode (`--mode native`)
 
