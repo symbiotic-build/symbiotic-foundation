@@ -2,7 +2,7 @@
 //! byte-passthrough driver (no MCP bridge).
 
 use super::{
-    DriverContext, DriverOutcome, LatestUsage, NativeExit, prepare_empty_cwd, wait_cancelled,
+    DriverContext, DriverOutcome, LatestUsage, NativeExit, prepare_agy_cwd, wait_cancelled,
     write_private_file,
 };
 use crate::records::CliUsage;
@@ -26,10 +26,9 @@ pub(crate) const NATIVE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Larger outputs still stream byte-for-byte to the caller while usage stays unknown.
 pub(crate) const MAX_USAGE_CAPTURE_BYTES: usize = 1024 * 1024;
 
-/// Session settings that every native call gets. `agy` otherwise follows the settings of the
-/// host, which may allow its own tools; a deny rule wins over them. The prompt can hold text of
-/// strangers, so the program must not read files, run commands or open pages on this host.
-/// Its web search has no deny rule.
+/// Session settings of every native call, the second line behind the agent without own tools.
+/// `agy` otherwise follows the settings of the host, which may allow its own tools; a deny rule
+/// wins over them.
 pub(crate) const NATIVE_SETTINGS: &str = r#"{"useG1Credits":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)"]}}"#;
 
 pub(crate) fn build_command(
@@ -226,7 +225,7 @@ pub(crate) async fn run(
         return Err("cancelled".into());
     }
     let started = Instant::now();
-    let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
+    let empty_cwd = prepare_agy_cwd(&ctx.runtime_dir)?;
     let schema_path = if let Some(schema) = &req.json_schema {
         let p = ctx.runtime_dir.join("agy-output-schema.json");
         let bytes = serde_json::to_vec(schema).map_err(|e| e.to_string())?;
@@ -375,6 +374,10 @@ mod tests {
                 .any(|w| w == ["--model", "gemini-4-carbon-low"])
         );
         assert!(args.windows(2).any(|w| w == ["-p", "hello"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--agent", super::super::AGY_AGENT])
+        );
         let settings: Value =
             serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
                 .unwrap();

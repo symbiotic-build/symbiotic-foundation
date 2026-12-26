@@ -109,6 +109,7 @@ async fn cli_pool_rechecks_quota_and_cooldown_after_selection_delay() {
         let mut cfg = base_gateway_config(
             dir.path(),
             CliConfig {
+                max_queue_wait_seconds: 0,
                 socket_path: dir.path().join("harness.sock"),
                 group_readable: false,
                 max_connections: 16,
@@ -281,6 +282,7 @@ async fn cli_pool_fetches_open_codex_budget_once_per_acquire() {
     let mut cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: dir.path().join("harness.sock"),
             group_readable: false,
             max_connections: 16,
@@ -413,6 +415,7 @@ async fn records_run_skips_startup_quota_lookup_for_ungated_native_accounts() {
     let mut cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: dir.path().join("harness.sock"),
             group_readable: false,
             max_connections: 16,
@@ -488,10 +491,11 @@ async fn gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("c1", DriverKind::Claude);
     acc.family = "claude".into();
-    acc.binary = Some(fake_claude);
+    use_binary(&mut acc, fake_claude);
     let mut agy_acc = test_account("a2", DriverKind::AgyPrint);
-    agy_acc.binary = Some(fake_agy);
+    use_binary(&mut agy_acc, fake_agy);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -596,11 +600,12 @@ async fn gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure() {
 
     let cli_sock = dir.path().join("harness.sock");
     let mut a1 = test_account("a1", DriverKind::AgyPrint);
-    a1.binary = Some(fake_agy.clone());
+    use_binary(&mut a1, fake_agy.clone());
     let mut c2 = test_account("c2", DriverKind::Claude);
     c2.family = "claude".into();
-    c2.binary = Some(fake_agy);
+    use_binary(&mut c2, fake_agy);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -759,15 +764,16 @@ esac
     let cli_sock = dir.path().join("harness.sock");
     let mut c1 = test_account("c1", DriverKind::Claude);
     c1.family = "claude".into();
-    c1.binary = Some(fake_claude.clone());
+    use_binary(&mut c1, fake_claude.clone());
     let mut c2 = test_account("c2", DriverKind::Claude);
     c2.family = "claude".into();
-    c2.binary = Some(fake_claude);
+    use_binary(&mut c2, fake_claude);
     let mut agy1 = test_account("agy1", DriverKind::AgyPrint);
     agy1.family = "agy".into();
     agy1.cooldown_secs = 0;
-    agy1.binary = Some(fake_agy);
+    use_binary(&mut agy1, fake_agy);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -948,8 +954,9 @@ async fn gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown
     let cli_sock = dir.path().join("harness.sock");
     let mut codex = test_account("codex-1", DriverKind::Codex);
     codex.family = "codex".into();
-    codex.binary = Some(fake_codex);
+    use_binary(&mut codex, fake_codex);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -1048,8 +1055,9 @@ async fn gateway_cli_slot_remains_held_while_cooldown_persists() {
     let mut acc = test_account("a1", DriverKind::AgyPrint);
     acc.max_in_flight = 1;
     acc.cooldown_secs = 60;
-    acc.binary = Some(fake_agy);
+    use_binary(&mut acc, fake_agy);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -1257,15 +1265,16 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
     let mut acc1 = test_account("a1", DriverKind::AgyPrint);
     acc1.max_in_flight = 1;
     acc1.cooldown_secs = 60;
-    acc1.binary = Some(fake_agy);
+    use_binary(&mut acc1, fake_agy);
 
     let mut acc2 = test_account("a2", DriverKind::Claude);
     acc2.family = "claude".into();
     acc2.max_in_flight = 1;
     acc2.cooldown_secs = 60;
-    acc2.binary = Some(fake_claude);
+    use_binary(&mut acc2, fake_claude);
 
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,

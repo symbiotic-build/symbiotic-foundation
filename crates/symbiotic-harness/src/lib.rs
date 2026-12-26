@@ -1655,7 +1655,8 @@ impl HarnessClient {
                 ServerFrame::Error { code, message } => {
                     break Err(HarnessError::Remote(format!("{code}: {message}")));
                 }
-                ServerFrame::TextDelta { .. }
+                ServerFrame::Waiting { .. }
+                | ServerFrame::TextDelta { .. }
                 | ServerFrame::ToolEvent { .. }
                 | ServerFrame::Usage(_) => {}
                 ServerFrame::Stdout { .. }
@@ -1824,6 +1825,7 @@ impl HarnessClient {
                     account_id = a;
                     driver = d;
                 }
+                ServerFrame::Waiting { .. } => {}
                 ServerFrame::Stdout { data } => {
                     if let Err(err) = stdout.write_all(&data).and_then(|()| stdout.flush()) {
                         break Err(HarnessError::Io(err));

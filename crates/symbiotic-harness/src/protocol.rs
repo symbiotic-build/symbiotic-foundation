@@ -267,6 +267,10 @@ pub enum ServerFrame {
         account_id: String,
         driver: String,
     },
+    /// The call waits for a free account. It repeats until the call starts or fails.
+    Waiting {
+        waited_secs: u64,
+    },
     TextDelta {
         text: String,
     },
@@ -452,6 +456,10 @@ mod tests {
                 timeout_secs: None,
                 mcp_tools: vec![],
             }),
+        );
+        check_server(
+            r#"{"type":"waiting","waited_secs":30}"#,
+            ServerFrame::Waiting { waited_secs: 30 },
         );
         check_server(
             r#"{"type":"stdout","data":"AAEC/w=="}"#,

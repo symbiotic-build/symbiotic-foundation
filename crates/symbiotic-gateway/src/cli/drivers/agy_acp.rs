@@ -2,12 +2,12 @@
 
 use super::{
     DriverContext, DriverOutcome, LatestUsage, accumulate_cli_usage, accumulate_usage,
-    apply_isolated_env, drain_stderr, prepare_empty_cwd, record_latest_usage, wait_cancelled,
+    apply_isolated_env, drain_stderr, prepare_agy_cwd, record_latest_usage, wait_cancelled,
 };
 use crate::records::CliUsage;
 use serde_json::{Value, json};
 use std::{
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     time::Instant,
 };
@@ -18,43 +18,79 @@ use tokio::{
     sync::watch,
 };
 
-const APP_DATA_DIR_NAME: &str = "antigravity-cli";
+/// The switches of every session, one per line. The marker test reads the same file.
+const ARGS: &str = include_str!("agy_acp.args");
 
-/// Evaluate whether an ACP `session/request_permission` tool request is safe to allow.
+/// Decide an ACP `session/request_permission` request. Only tools of the worker are allowed: `mcp_worker_<tool>`, or
+/// `call_mcp_tool` when `agy` did not give the tools to the model directly.
 ///
-/// Only `call_mcp_tool` (`ServerName == "worker"`) and depth-1 `.json` reads inside
-/// `<app_data_dir>/mcp/worker/` are permitted.
-pub fn evaluate_permission(tool_name: &str, args: &Value, app_data_dir: &Path) -> bool {
-    match tool_name {
-        "call_mcp_tool" => args.get("ServerName").and_then(Value::as_str) == Some("worker"),
-        "read_file" => read_permission_root_check(args, app_data_dir).is_some(),
-        _ => false,
-    }
+/// `agy` must have no other tool ([`super::prepare_agy_cwd`]). This refusal is the second line for the case that an
+/// update brings one back; some of its own tools never asked.
+pub fn evaluate_permission(tool_name: &str, args: &Value) -> bool {
+    tool_name.starts_with("mcp_worker_")
+        || (tool_name == "call_mcp_tool"
+            && args.get("ServerName").and_then(Value::as_str) == Some("worker"))
 }
 
-fn read_permission_root_check(args: &Value, app_data_dir: &Path) -> Option<()> {
-    let raw_path = args.get("Path").and_then(Value::as_str)?;
-    let path = Path::new(raw_path);
-    if !path.is_absolute()
-        || path.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::CurDir | Component::Prefix(_)
-            )
-        })
-        || path.extension().and_then(|e| e.to_str()) != Some("json")
-    {
-        return None;
+/// `agy` 1.6.4 puts a tool answer of more than 10 240 bytes into a file and gives the model only the path. Its
+/// agent here cannot open files, so the model would go on without the answer.
+pub(crate) const MAX_ANSWER_BYTES: usize = 10_000;
+
+/// Make `agy` give the description of every worker tool to the model directly. By default it writes them to files
+/// that the model must open. The agent here cannot open files, so the model would guess the parameters. `agy` gives
+/// them directly when it cannot write the files (<https://antigravity.google/docs/mcp#tool-loading-lazy-vs-eager>),
+/// so an empty file takes the place of their folder.
+fn give_tools_directly(home: &Path) -> std::io::Result<()> {
+    let descriptions = home.join(".gemini/antigravity-cli/mcp");
+    std::fs::create_dir_all(&descriptions)?;
+    let worker = descriptions.join("worker");
+    if worker.is_dir() {
+        // Another call may do the same now. If a folder is still there, the next line reports it.
+        let _ = std::fs::remove_dir_all(&worker);
     }
-    let allowed_root = std::fs::canonicalize(app_data_dir.join("mcp").join("worker")).ok()?;
-    let canon_target = std::fs::canonicalize(path).ok()?;
-    if !canon_target.is_file() {
-        return None;
+    std::fs::File::create(worker).map(drop)
+}
+
+/// Delete what `agy` stored about one session: the task, every tool answer and the model's text. `agy` has no
+/// switch that turns this off, and its ACP server has no call that deletes it. Its login lies in the same folder.
+async fn forget_session(home: &Path, session_id: &str) -> std::io::Result<()> {
+    if uuid::Uuid::parse_str(session_id).is_err() {
+        return Err(std::io::Error::other("the session id is not a UUID"));
     }
-    let rel = canon_target.strip_prefix(&allowed_root).ok()?;
-    (rel.components().count() == 1
-        && canon_target.extension().and_then(|e| e.to_str()) == Some("json"))
-    .then_some(())
+    let data = home.join(".gemini/antigravity-cli");
+    let gone = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    gone(tokio::fs::remove_dir_all(data.join("brain").join(session_id)).await)?;
+    gone(tokio::fs::remove_file(data.join(format!("annotations/{session_id}.pbtxt"))).await)?;
+    for end in ["db", "db-wal", "db-shm"] {
+        gone(tokio::fs::remove_file(data.join(format!("conversations/{session_id}.{end}"))).await)?;
+    }
+    Ok(())
+}
+
+/// Deletes the stored session when the call ends, also when a time limit drops the call. Keep it before the child
+/// process: the child is then dropped, and so killed, first.
+struct StoredSession {
+    home: Option<PathBuf>,
+    id: Option<String>,
+}
+
+impl Drop for StoredSession {
+    fn drop(&mut self) {
+        let (Some(home), Some(id)) = (self.home.take(), self.id.take()) else {
+            return;
+        };
+        tokio::spawn(async move {
+            // The second pass catches what the dying process still wrote during the first.
+            let _ = forget_session(&home, &id).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if let Err(error) = forget_session(&home, &id).await {
+                tracing::warn!(code = "agy_session_not_deleted", session = %id, %error, "agy's stored session stays on disk");
+            }
+        });
+    }
 }
 
 pub(crate) fn build_command(ctx: &DriverContext, empty_cwd: &Path) -> Command {
@@ -64,12 +100,7 @@ pub(crate) fn build_command(ctx: &DriverContext, empty_cwd: &Path) -> Command {
         ctx.binary.as_path()
     };
     let mut cmd = Command::new(binary);
-    cmd.arg("acp")
-        .arg("--stdio")
-        .arg("--disable-telemetry")
-        .arg("--include-default-customizations=false")
-        .arg("--app-data-dir")
-        .arg(APP_DATA_DIR_NAME)
+    cmd.args(ARGS.lines())
         .arg("--cli_log_file")
         .arg(ctx.runtime_dir.join("agy-acp.log"));
 
@@ -99,19 +130,20 @@ pub(crate) async fn run(
         );
     }
     let started = Instant::now();
-    let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
-    let effective_home = ctx
-        .home_dir
-        .clone()
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| ctx.runtime_dir.clone());
-    let app_data_dir = effective_home.join(".gemini").join(APP_DATA_DIR_NAME);
+    let empty_cwd = prepare_agy_cwd(&ctx.runtime_dir)?;
     let _ = std::fs::File::create(ctx.runtime_dir.join("agy-acp.log"));
 
     let binary = if ctx.binary.as_os_str().is_empty() {
         PathBuf::from("agy")
     } else {
         ctx.binary.clone()
+    };
+    if let Some(home) = &ctx.home_dir {
+        give_tools_directly(home).map_err(|e| format!("prepare the worker's tools: {e}"))?;
+    }
+    let mut stored = StoredSession {
+        home: ctx.home_dir.clone(),
+        id: None,
     };
     let mut cmd = build_command(ctx, &empty_cwd);
     let mut child = cmd
@@ -149,7 +181,6 @@ pub(crate) async fn run(
         &mut lines,
         &mut stdin,
         init_id,
-        &app_data_dir,
         &tx,
         &mut usage,
         &mut cli_usage,
@@ -198,7 +229,6 @@ pub(crate) async fn run(
         &mut lines,
         &mut stdin,
         new_id,
-        &app_data_dir,
         &tx,
         &mut usage,
         &mut cli_usage,
@@ -212,6 +242,7 @@ pub(crate) async fn run(
         .and_then(Value::as_str)
         .ok_or_else(|| format!("acp session/new missing sessionId: {new_res}"))?
         .to_string();
+    stored.id = Some(session_id.clone());
 
     if let Some(model) = req.model.as_deref().or(ctx.default_model.as_deref()) {
         let model_id = alloc_id(&mut next_id);
@@ -226,7 +257,6 @@ pub(crate) async fn run(
             &mut lines,
             &mut stdin,
             model_id,
-            &app_data_dir,
             &tx,
             &mut usage,
             &mut cli_usage,
@@ -252,7 +282,6 @@ pub(crate) async fn run(
         &mut lines,
         &mut stdin,
         prompt_id,
-        &app_data_dir,
         &tx,
         &mut usage,
         &mut cli_usage,
@@ -368,7 +397,7 @@ pub enum AcpLineEvent {
 }
 
 /// Decode one raw ACP stdout line into a typed correlation, update, or permission event.
-pub fn decode_acp_line(raw_line: &str, expected_id: u64, app_data_dir: &Path) -> AcpLineEvent {
+pub fn decode_acp_line(raw_line: &str, expected_id: u64) -> AcpLineEvent {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() || !trimmed.starts_with('{') {
         return AcpLineEvent::Ignore;
@@ -440,7 +469,7 @@ pub fn decode_acp_line(raw_line: &str, expected_id: u64, app_data_dir: &Path) ->
                 return AcpLineEvent::Ignore;
             };
             let (tool_name, args) = extract_tool_call(params);
-            let allowed = evaluate_permission(tool_name, args, app_data_dir);
+            let allowed = evaluate_permission(tool_name, args);
             let option_id = pick_permission_option(params, allowed);
             let status = if allowed { "allowed" } else { "denied" };
             AcpLineEvent::PermissionRequest {
@@ -479,7 +508,6 @@ async fn wait_for_response(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     stdin: &mut ChildStdin,
     expected_id: u64,
-    app_data_dir: &Path,
     tx: &crate::cli::FrameSender,
     usage: &mut UsageReport,
     cli_usage: &mut CliUsage,
@@ -502,7 +530,7 @@ async fn wait_for_response(
                 "agy acp stdout closed before response id={expected_id}"
             ));
         };
-        match decode_acp_line(&raw_line, expected_id, app_data_dir) {
+        match decode_acp_line(&raw_line, expected_id) {
             AcpLineEvent::Ignore => {}
             AcpLineEvent::Response(res) => return res,
             AcpLineEvent::UpdateText(text) => {
@@ -657,64 +685,36 @@ mod tests {
     };
 
     #[test]
-    fn evaluate_permission_only_allows_worker_mcp_and_local_worker_schemas() {
-        let dir = tempfile::tempdir().unwrap();
-        let app_data = dir.path().join("app-data");
-        std::fs::create_dir_all(app_data.join("mcp").join("worker")).unwrap();
-        let schema_path = app_data.join("mcp").join("worker").join("read_file.json");
-        std::fs::write(&schema_path, b"{}").unwrap();
-
+    fn only_tools_of_the_worker_are_allowed() {
+        let call = |server: &str| json!({ "ServerName": server, "ToolName": "read_file" });
+        assert!(evaluate_permission("call_mcp_tool", &call("worker")));
+        assert!(!evaluate_permission("call_mcp_tool", &call("other")));
+        assert!(!evaluate_permission("call_mcp_tool", &json!({})));
         assert!(evaluate_permission(
-            "call_mcp_tool",
-            &json!({ "ServerName": "worker", "ToolName": "read_file" }),
-            &app_data
+            "mcp_worker_read_file",
+            &json!({ "path": "a.rs" })
         ));
-        assert!(!evaluate_permission(
-            "call_mcp_tool",
-            &json!({ "ServerName": "other", "ToolName": "read_file" }),
-            &app_data
-        ));
-        assert!(!evaluate_permission(
+        for own in [
+            "read_file",
             "write_file",
-            &json!({ "TargetFile": "/etc/passwd" }),
-            &app_data
-        ));
-        assert!(!evaluate_permission(
             "run_command",
-            &json!({ "CommandLine": "id" }),
-            &app_data
-        ));
+            "invoke_subagent",
+            "mcp_other_read_file",
+            "mcp_worker",
+        ] {
+            assert!(!evaluate_permission(own, &call("worker")), "{own}");
+        }
+    }
 
-        assert!(evaluate_permission(
-            "read_file",
-            &json!({ "Path": schema_path }),
-            &app_data
-        ));
-        assert!(!evaluate_permission(
-            "read_file",
-            &json!({ "Path": format!("{}/../secrets.json", app_data.join("mcp/worker").display()) }),
-            &app_data
-        ));
-        assert!(!evaluate_permission(
-            "read_file",
-            &json!({ "Path": app_data.join("mcp/worker/nested/read_file.json") }),
-            &app_data
-        ));
-        assert!(!evaluate_permission(
-            "read_file",
-            &json!({ "Path": "/etc/passwd" }),
-            &app_data
-        ));
-
-        let secret = dir.path().join("secret.json");
-        std::fs::write(&secret, b"{\"secret\":true}").unwrap();
-        let sym = app_data.join("mcp").join("worker").join("evil.json");
-        std::os::unix::fs::symlink(&secret, &sym).unwrap();
-        assert!(!evaluate_permission(
-            "read_file",
-            &json!({ "Path": sym }),
-            &app_data
-        ));
+    #[test]
+    fn the_session_starts_as_the_agent_without_own_tools() {
+        let args: Vec<&str> = ARGS.lines().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--agent", super::super::AGY_AGENT])
+        );
+        assert!(args.contains(&"--include-default-customizations=false"));
+        assert!(!args.contains(&"--dangerously-skip-permissions"));
     }
 
     #[tokio::test]
@@ -813,5 +813,117 @@ done
             }
         }
         assert_eq!(saw_text, "hello worker");
+    }
+
+    #[tokio::test]
+    async fn a_finished_and_a_dropped_call_leave_no_session_behind() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const ID: &str = "0a1088e4-711e-421f-9f26-ca8b2c2c0283";
+        const OTHER: &str = "4cfc6d8b-6cca-460b-ab35-78fb8a0dbfd2";
+        for (prompt, finishes) in [("answer", true), ("hang", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime_dir = dir.path().join("run");
+            let home = dir.path().join("home");
+            let data = home.join(".gemini/antigravity-cli");
+            std::fs::create_dir_all(&runtime_dir).unwrap();
+            for folder in ["annotations", "brain", "conversations"] {
+                std::fs::create_dir_all(data.join(folder)).unwrap();
+            }
+            let files = |id: &str| {
+                [
+                    data.join(format!("annotations/{id}.pbtxt")),
+                    data.join(format!("brain/{id}/steps/output.txt")),
+                    data.join(format!("conversations/{id}.db")),
+                    data.join(format!("conversations/{id}.db-wal")),
+                ]
+            };
+            std::fs::create_dir_all(data.join("mcp/worker")).unwrap();
+            std::fs::write(data.join("mcp/worker/read_file.json"), "{}").unwrap();
+            let login = data.join("login");
+            std::fs::write(&login, "synthetic").unwrap();
+            for file in files(OTHER) {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "another call").unwrap();
+            }
+            let fake_agy = dir.path().join("fake-agy.sh");
+            let script = format!(
+                r#"#!/bin/sh
+D="$HOME/.gemini/antigravity-cli"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{ID}"}}}}' ;;
+    *'"method":"session/prompt"'*)
+      mkdir -p "$D/brain/{ID}/steps"
+      for f in annotations/{ID}.pbtxt brain/{ID}/steps/output.txt conversations/{ID}.db conversations/{ID}.db-wal; do echo code > "$D/$f"; done
+      case "$line" in *hang*) sleep 30 ;; esac
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}' ;;
+  esac
+done
+"#
+            );
+            std::fs::write(&fake_agy, script).unwrap();
+            std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let ctx = DriverContext {
+                binary: fake_agy,
+                runtime_dir,
+                home_dir: Some(home),
+                api_key: None,
+                env: BTreeMap::new(),
+                egress_proxy: None,
+                mcp_endpoint: None,
+                default_model: None,
+                claude_json_schema: None,
+            };
+            let request = InvokeRequest {
+                family: "agy".into(),
+                model: None,
+                mode: Mode::Stateless,
+                prompt: prompt.into(),
+                system_prompt_append: None,
+                json_schema: None,
+                timeout_secs: None,
+                mcp_tools: vec![],
+            };
+            let (tx, _rx) = crate::cli::frame_channel(32);
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let call = run(&ctx, &request, tx, cancel_rx, Arc::new(Mutex::new(None)));
+            let written = async {
+                while !files(ID)[3].exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                if !finishes {
+                    return;
+                }
+                std::future::pending::<()>().await;
+            };
+            let finished = tokio::select! {
+                outcome = call => outcome.unwrap().status == "success",
+                () = written => false,
+            };
+            assert_eq!(finished, finishes);
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            for file in files(ID) {
+                assert!(!file.exists(), "{prompt}: {}", file.display());
+            }
+            assert!(!data.join("brain").join(ID).exists());
+            for file in files(OTHER) {
+                assert!(file.exists(), "{prompt}: {}", file.display());
+            }
+            assert!(login.exists());
+            assert!(data.join("mcp/worker").is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_uuid_names_a_session_to_delete() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(data.join("brain/keep")).unwrap();
+        for id in ["", ".", "..", "../brain", "keep", "/"] {
+            assert!(forget_session(home.path(), id).await.is_err(), "{id}");
+        }
+        assert!(data.join("brain/keep").exists());
     }
 }

@@ -84,6 +84,11 @@ impl DriverKind {
             Self::Codex => "codex-exec",
         }
     }
+
+    /// `agy` keeps tools of its own unless the marker test proved a version free of them.
+    pub(crate) fn is_agy(self) -> bool {
+        matches!(self, Self::AgyAcp | Self::AgyNative | Self::AgyPrint)
+    }
 }
 
 /// Runtime inputs supplied by `cli` for a single isolated CLI invocation.
@@ -219,6 +224,19 @@ pub(crate) fn prepare_empty_cwd(runtime_dir: &Path) -> Result<PathBuf, String> {
     Ok(cwd)
 }
 
+/// Name of the agent without `agy`'s own tools. Files and commands exist only as tools of the worker.
+pub(crate) const AGY_AGENT: &str = "worker-only";
+const AGY_AGENT_DEFINITION: &str = include_str!("worker_only_agent.md");
+
+/// Create the working folder of an `agy` session. It holds nothing but the agent's definition.
+pub(crate) fn prepare_agy_cwd(runtime_dir: &Path) -> Result<PathBuf, String> {
+    let agents = runtime_dir.join("empty-cwd/.agents/agents");
+    std::fs::create_dir_all(&agents).map_err(|e| format!("create agent folder: {e}"))?;
+    std::fs::write(agents.join(format!("{AGY_AGENT}.md")), AGY_AGENT_DEFINITION)
+        .map_err(|e| format!("write agent: {e}"))?;
+    prepare_empty_cwd(runtime_dir)
+}
+
 /// Write a `0600` private file using the shared `symbiotic-model` atomic private-file writer.
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -321,6 +339,23 @@ pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agy_folder_holds_only_the_agent_without_own_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = prepare_agy_cwd(dir.path()).unwrap();
+        let definition =
+            std::fs::read_to_string(cwd.join(format!(".agents/agents/{AGY_AGENT}.md"))).unwrap();
+        let header = definition.split("---").nth(1).unwrap();
+        for line in [
+            "name: worker-only",
+            "excludeDefaultComponents: true",
+            "mainAgent: true",
+        ] {
+            assert!(header.lines().any(|l| l == line), "{line}");
+        }
+        assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 1);
+    }
 
     #[test]
     fn apply_isolated_env_prefers_egress_proxy_over_account_env() {

@@ -3,7 +3,7 @@
 
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_ARGV_ELEMENT_BYTES, accumulate_cli_usage,
-    accumulate_usage, apply_isolated_env, drain_stderr, prepare_empty_cwd, record_latest_usage,
+    accumulate_usage, apply_isolated_env, drain_stderr, prepare_agy_cwd, record_latest_usage,
     try_extract_structured_output, wait_cancelled, write_private_file,
 };
 use crate::records::CliUsage;
@@ -63,7 +63,9 @@ pub(crate) fn build_command_with_format(
     if let Some(schema) = schema_path {
         cmd.arg("--json-schema").arg(schema);
     }
-    cmd.arg("--disable-slash-commands")
+    cmd.arg("--agent")
+        .arg(super::AGY_AGENT)
+        .arg("--disable-slash-commands")
         .arg("--output-format")
         .arg(output_format)
         .arg("-p")
@@ -206,7 +208,7 @@ pub(crate) async fn run(
         );
     }
     let started = Instant::now();
-    let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
+    let empty_cwd = prepare_agy_cwd(&ctx.runtime_dir)?;
     let schema_path = if let Some(schema) = &req.json_schema {
         let p = ctx.runtime_dir.join("agy-output-schema.json");
         let bytes = serde_json::to_vec(schema).map_err(|e| e.to_string())?;

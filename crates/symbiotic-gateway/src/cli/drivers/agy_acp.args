@@ -1,0 +1,8 @@
+acp
+--stdio
+--disable-telemetry
+--include-default-customizations=false
+--app-data-dir
+antigravity-cli
+--agent
+worker-only

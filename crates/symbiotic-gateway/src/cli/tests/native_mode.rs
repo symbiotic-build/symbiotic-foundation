@@ -6,6 +6,7 @@ fn cli_config_rejects_api_key_file_for_agy_native() {
     let mut acc = test_account("a1", DriverKind::AgyNative);
     acc.api_key_file = Some(dir.path().join("unused.key"));
     let cli = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
         max_connections: 16,
@@ -36,6 +37,7 @@ async fn cli_pool_routes_native_mode_exclusively_to_agy_native() {
     let a_print = test_account("agy-print-1", DriverKind::AgyPrint);
     let a_native = test_account("agy-native-1", DriverKind::AgyNative);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
         max_connections: 16,
@@ -169,13 +171,14 @@ esac
     fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut acc = test_account("agy-native-1", DriverKind::AgyNative);
-    acc.binary = Some(fake_agy);
+    use_binary(&mut acc, fake_agy);
     acc.max_in_flight = 1;
     acc.cooldown_secs = 60;
 
     let cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
@@ -499,11 +502,12 @@ async fn gateway_cli_native_mode_timeout_kills_program_and_children() {
     fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut acc = test_account("agy-native-timeout", DriverKind::AgyNative);
-    acc.binary = Some(fake_agy);
+    use_binary(&mut acc, fake_agy);
 
     let cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,

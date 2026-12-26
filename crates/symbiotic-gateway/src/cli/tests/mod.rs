@@ -2,6 +2,7 @@ use super::*;
 
 mod native_mode;
 mod pool_and_config;
+mod queue;
 mod quota_and_receipts;
 mod transport_and_edges;
 
@@ -15,6 +16,7 @@ fn test_account(id: &str, driver: DriverKind) -> CliAccountConfig {
         family: "agy".into(),
         driver,
         binary: None,
+        tested_binary_sha256: None,
         home_dir: None,
         api_key_file: None,
         default_model: None,
@@ -24,6 +26,15 @@ fn test_account(id: &str, driver: DriverKind) -> CliAccountConfig {
         cooldown_secs: 60,
         enabled: true,
     }
+}
+
+/// Use a program of the test and name its content as tested.
+fn use_binary(account: &mut CliAccountConfig, binary: std::path::PathBuf) {
+    use sha2::Digest;
+    account.tested_binary_sha256 = Some(hex::encode(sha2::Sha256::digest(
+        fs::read(&binary).unwrap(),
+    )));
+    account.binary = Some(binary);
 }
 
 fn base_gateway_config(dir: &Path, cli: CliConfig) -> GatewayConfig {

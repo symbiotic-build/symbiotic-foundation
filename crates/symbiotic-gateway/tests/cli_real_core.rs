@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -854,6 +855,7 @@ done
                 "family": "agy",
                 "driver": "agy-acp",
                 "binary": fake_agy,
+                "tested_binary_sha256": hex::encode(Sha256::digest(fs::read(&fake_agy).unwrap())),
                 "home_dir": agy_home
             }]
         }
