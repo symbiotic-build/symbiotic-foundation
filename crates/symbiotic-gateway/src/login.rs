@@ -19,10 +19,11 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use symbiotic_ai_runtime::model::SecretValue;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 const CODEX_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const GROK_CLIENT: &str = "b1a00492-073a-47ea-816f-4c329264a828";
@@ -264,7 +265,13 @@ impl Login {
     /// Open a protected, bounded store and take its nonblocking lifetime lock.
     /// A set renewal fence opens in `login_required` and never exchanges a token.
     pub fn open(path: &Path, family: LoginFamily, max_secret_bytes: usize) -> Result<Self> {
-        Self::open_with_proxy(path, family, max_secret_bytes, None)
+        Self::open_with_proxy(
+            path,
+            family,
+            max_secret_bytes,
+            None,
+            Arc::new(Semaphore::new(crate::cli::default_max_exit_connections())),
+        )
     }
 
     pub(crate) fn open_with_proxy(
@@ -272,6 +279,7 @@ impl Login {
         family: LoginFamily,
         max_secret_bytes: usize,
         proxy: Option<&str>,
+        exit_places: Arc<Semaphore>,
     ) -> Result<Self> {
         crate::process_security::require_protection().map_err(|_| UNAVAILABLE)?;
         if max_secret_bytes == 0 {
@@ -306,7 +314,7 @@ impl Login {
                 generation: 0,
                 retry_renewal: false,
             }),
-            http: Http::new(proxy)?,
+            http: Http::new(proxy, exit_places)?,
             #[cfg(test)]
             fail_install: std::sync::atomic::AtomicBool::new(false),
         })
@@ -849,8 +857,8 @@ struct Http {
     wire_base: Option<String>,
 }
 impl Http {
-    fn new(proxy: Option<&str>) -> Result<Self> {
-        let bridge = crate::unix_egress::bridge(proxy).map_err(|_| UNAVAILABLE)?;
+    fn new(proxy: Option<&str>, exit_places: Arc<Semaphore>) -> Result<Self> {
+        let bridge = crate::unix_egress::bridge(proxy, exit_places).map_err(|_| UNAVAILABLE)?;
         Ok(Self {
             client: Self::client(bridge.as_ref())?,
             _egress_bridge: bridge,
@@ -1045,6 +1053,7 @@ mod tests {
             LoginFamily::XaiGrok,
             LIMIT,
             Some(&format!("unix://{}", socket.display())),
+            Arc::new(Semaphore::new(1)),
         )
         .unwrap();
         let task = tokio::spawn(async move {
@@ -1798,6 +1807,7 @@ mod tests {
             LoginFamily::AnthropicClaude,
             LIMIT,
             Some(&format!("unix://{}", socket.display())),
+            Arc::new(Semaphore::new(1)),
         )
         .unwrap();
         let task = tokio::spawn(async move {

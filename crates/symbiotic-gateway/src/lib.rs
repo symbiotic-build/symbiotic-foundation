@@ -108,11 +108,27 @@ impl Gateway {
             ) => GatewayError::UnsupportedQueueSchema,
             _ => GatewayError::StateUnavailable,
         })?;
-        let passthrough = passthrough::Passthrough::open(&config, &runtime, clock)?;
+        let exit_places = Arc::new(tokio::sync::Semaphore::new(
+            config
+                .cli
+                .as_ref()
+                .map_or_else(cli::default_max_exit_connections, |cli| {
+                    cli.max_exit_connections
+                }),
+        ));
+        let passthrough = passthrough::Passthrough::open(&config, &runtime, clock, &exit_places)?;
         let cli = config
             .cli
             .as_ref()
-            .map(|c| cli::CliState::open(&config, c, &runtime, passthrough.records_handle()))
+            .map(|c| {
+                cli::CliState::open(
+                    &config,
+                    c,
+                    &runtime,
+                    passthrough.records_handle(),
+                    exit_places,
+                )
+            })
             .transpose()?;
         Ok(Self {
             inner: Arc::new(Inner {
