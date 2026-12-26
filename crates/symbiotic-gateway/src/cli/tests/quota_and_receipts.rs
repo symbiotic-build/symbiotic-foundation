@@ -478,7 +478,7 @@ async fn gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_
         "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":5,\"num_turns\":1,\"result\":\"ok\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}'\n",
     )
     .unwrap();
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_claude);
 
     let fake_agy = dir.path().join("fake-agy-ok.sh");
     fs::write(
@@ -486,7 +486,7 @@ async fn gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_
         "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"event\":\"complete\",\"status\":\"success\",\"response\":\"ok\"}'\n",
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("c1", DriverKind::Claude);
@@ -596,7 +596,7 @@ async fn gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure() {
         started_flag.display()
     );
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut a1 = test_account("a1", DriverKind::AgyPrint);
@@ -739,7 +739,7 @@ esac
         log = args_log.display()
     );
     fs::write(&fake_claude, claude_script).unwrap();
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_claude);
 
     let fake_agy = dir.path().join("fake-agy-schema.sh");
     let agy_script = r#"#!/bin/sh
@@ -759,7 +759,7 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"ok","u
 esac
 "#;
     fs::write(&fake_agy, agy_script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut c1 = test_account("c1", DriverKind::Claude);
@@ -949,7 +949,7 @@ async fn gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown
         spawns_log.display()
     );
     fs::write(&fake_codex, script).unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_codex);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut codex = test_account("codex-1", DriverKind::Codex);
@@ -1049,7 +1049,7 @@ async fn gateway_cli_slot_remains_held_while_cooldown_persists() {
     fs::create_dir_all(&ws).unwrap();
     let fake_agy = dir.path().join("fake-agy-fail.sh");
     fs::write(&fake_agy, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("a1", DriverKind::AgyPrint);
@@ -1209,7 +1209,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         log = invocations_log.display()
     );
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let fake_claude = dir.path().join("fake-claude-independent-ok.sh");
     fs::write(
@@ -1217,7 +1217,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":5,\"num_turns\":1,\"result\":\"independent-cli-ok\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}'\n",
     )
     .unwrap();
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_claude);
 
     let key_path_a1 = dir.path().join("pass_a1.key");
     fs::write(&key_path_a1, "secret-token-a1").unwrap();

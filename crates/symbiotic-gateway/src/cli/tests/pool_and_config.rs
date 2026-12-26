@@ -302,7 +302,7 @@ print(urllib.request.urlopen(req).read().decode(), end="")' "$MCP_URL" '{"jsonrp
 done
 "#;
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -562,7 +562,7 @@ done
         payload = payload_file.display()
     );
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -692,7 +692,7 @@ done
         status_capture = status_capture.display(),
     );
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -804,7 +804,7 @@ esac
         release = release_dir.display()
     );
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -935,7 +935,7 @@ sleep 10
         log = spawns_log.display()
     );
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -1189,7 +1189,7 @@ async fn gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_rest
 
     let fake_codex = dir.path().join("fake-codex-offline.sh");
     fs::write(&fake_codex, "#!/bin/sh\necho should not run\nexit 1\n").unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_codex);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -1320,7 +1320,7 @@ printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"ACT
 sleep 10
 "#;
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -1420,7 +1420,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"s
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}'
 "#;
     fs::write(&fake_codex, script).unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_codex);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();

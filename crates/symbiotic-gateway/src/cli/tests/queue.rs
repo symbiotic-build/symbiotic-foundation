@@ -22,7 +22,7 @@ pub(super) fn serve(
         dir.path().join("log").display()
     );
     fs::write(&program, script).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&program);
     let sockets = dir.path().join("sock");
     fs::create_dir_all(&sockets).unwrap();
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o700)).unwrap();

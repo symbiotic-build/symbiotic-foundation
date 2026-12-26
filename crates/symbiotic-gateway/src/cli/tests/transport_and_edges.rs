@@ -26,7 +26,7 @@ async fn gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent()
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("agy-1", DriverKind::AgyPrint);
@@ -226,7 +226,7 @@ async fn gateway_cli_stalled_initial_upload_times_out_and_releases_connection_pe
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("agy-1", DriverKind::AgyPrint);
@@ -724,7 +724,7 @@ async fn gateway_cli_rejects_malformed_post_dispatch_frame_cancels_driver_and_pe
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("agy-1", DriverKind::AgyPrint);
@@ -890,7 +890,7 @@ async fn gateway_cli_skips_codex_launch_when_caller_disconnects_during_core_look
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_codex);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -1140,7 +1140,7 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"egress
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();

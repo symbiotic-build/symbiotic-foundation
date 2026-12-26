@@ -722,7 +722,7 @@ mod tests {
 
     #[tokio::test]
     async fn acp_stdio_session_gates_permissions_and_collects_usage() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::cli::make_program::make_program;
 
         let dir = tempfile::tempdir().unwrap();
         let runtime_dir = dir.path().join("run");
@@ -762,7 +762,7 @@ done
             log = log_perm.display()
         );
         std::fs::write(&fake_agy, script).unwrap();
-        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_program(&fake_agy);
 
         let ctx = DriverContext {
             binary: fake_agy,
@@ -820,7 +820,7 @@ done
 
     #[tokio::test]
     async fn a_finished_and_a_dropped_call_leave_no_session_behind() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::cli::make_program::make_program;
 
         const ID: &str = "0a1088e4-711e-421f-9f26-ca8b2c2c0283";
         const OTHER: &str = "4cfc6d8b-6cca-460b-ab35-78fb8a0dbfd2";
@@ -867,7 +867,7 @@ done
 "#
             );
             std::fs::write(&fake_agy, script).unwrap();
-            std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+            make_program(&fake_agy);
             let ctx = DriverContext {
                 binary: fake_agy,
                 runtime_dir,

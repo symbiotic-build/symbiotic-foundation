@@ -269,7 +269,8 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::Arc};
+    use crate::cli::make_program::make_program;
+    use std::{collections::BTreeMap, sync::Arc};
 
     #[tokio::test]
     async fn codex_driver_disables_shell_reads_stdin_and_uses_read_only_sandbox() {
@@ -290,7 +291,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tok
             stdin = stdin_log.display()
         );
         std::fs::write(&fake_codex, script).unwrap();
-        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_program(&fake_codex);
 
         let ctx = DriverContext {
             binary: fake_codex,

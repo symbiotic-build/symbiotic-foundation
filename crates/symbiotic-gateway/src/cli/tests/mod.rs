@@ -6,6 +6,7 @@ mod queue;
 mod quota_and_receipts;
 mod transport_and_edges;
 
+use super::make_program::make_program;
 use symbiotic_ai_runtime::RuntimeConfig;
 use symbiotic_harness::{HarnessClient, protocol::InvokeRequest};
 

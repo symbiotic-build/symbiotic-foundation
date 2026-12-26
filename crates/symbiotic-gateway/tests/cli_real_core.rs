@@ -14,6 +14,10 @@ use symbiotic_harness::{
     protocol::{InvokeRequest, Mode},
 };
 
+#[path = "../src/cli/make_program.rs"]
+mod make_program;
+use make_program::make_program;
+
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
@@ -190,7 +194,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_codex);
 
     let cli_sock = gw_run.join("harness.sock");
     let gw_cfg_path = dir.path().join("gateway.json");
@@ -830,7 +834,7 @@ done
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = gw_run.join("harness.sock");
     let gw_cfg_path = dir.path().join("gateway.json");

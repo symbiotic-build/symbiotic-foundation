@@ -1917,4 +1917,6 @@ pub async fn query_agy_quota(binary: Option<&Path>) -> Result<serde_json::Value,
 }
 
 #[cfg(test)]
+pub(crate) mod make_program;
+#[cfg(test)]
 mod tests;

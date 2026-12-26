@@ -356,6 +356,7 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
     use crate::cli::OutboundFrame;
+    use crate::cli::make_program::make_program;
     use std::{
         os::unix::fs::PermissionsExt,
         sync::{Arc, Mutex},
@@ -392,7 +393,7 @@ mod tests {
     fn program(dir: &Path, script: &str) -> std::path::PathBuf {
         let path = dir.join("fake-agy.sh");
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_program(&path);
         path
     }
 
@@ -610,7 +611,7 @@ mod tests {
             pid_file.display()
         );
         std::fs::write(&fake_agy, script).unwrap();
-        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_program(&fake_agy);
 
         let ctx = test_ctx(fake_agy, runtime_dir);
         let (tx, mut rx) = crate::cli::frame_channel(16);
