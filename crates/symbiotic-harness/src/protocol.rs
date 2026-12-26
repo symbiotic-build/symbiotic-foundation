@@ -71,7 +71,8 @@ pub struct InvokeRequest {
     /// Optional execution deadline in seconds (`1..=3600`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
-    /// Advertised worker MCP tool names (informational / preflight check).
+    /// Names of the worker tools that the caller answers. In `native` mode the program gets worker tools only
+    /// when this list is not empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_tools: Vec<String>,
 }

@@ -454,7 +454,6 @@ fn cli_config_validates_shared_account_policies_with_passthrough() {
 
     let make_cfg = |rpm: Option<u32>, route_max: usize, cli_max: usize| -> GatewayConfig {
         let mut acc = test_account("shared-1", DriverKind::AgyPrint);
-        acc.binary = Some("/unused/agy".into());
         acc.tenant = "tenant".into();
         acc.max_in_flight = cli_max;
         let mut cfg: GatewayConfig = serde_json::from_value(serde_json::json!({

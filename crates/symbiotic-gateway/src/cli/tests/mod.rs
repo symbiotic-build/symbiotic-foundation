@@ -15,7 +15,7 @@ fn test_account(id: &str, driver: DriverKind) -> CliAccountConfig {
         id: id.into(),
         family: "agy".into(),
         driver,
-        binary: None,
+        binary: Some("/unused/agy".into()),
         tested_binary_sha256: None,
         home_dir: None,
         api_key_file: None,

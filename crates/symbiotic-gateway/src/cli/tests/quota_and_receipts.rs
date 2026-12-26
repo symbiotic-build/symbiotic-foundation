@@ -411,8 +411,7 @@ async fn records_run_skips_startup_quota_lookup_for_ungated_native_accounts() {
         }
     });
 
-    let mut agy = test_account("agy-1", DriverKind::AgyAcp);
-    agy.binary = Some("/unused/agy".into());
+    let agy = test_account("agy-1", DriverKind::AgyAcp);
     let mut cfg = base_gateway_config(
         dir.path(),
         CliConfig {

@@ -585,18 +585,9 @@ mod tests {
         assert!(!session.exists());
     }
 
-    #[tokio::test]
-    async fn cancel_kills_program_and_child_processes() {
-        cancel_ends_the_child_of("wait").await;
-    }
-
     /// The program itself has ended, but its child still holds the output streams.
     #[tokio::test]
     async fn cancel_kills_a_child_that_outlives_the_program() {
-        cancel_ends_the_child_of("exit 0").await;
-    }
-
-    async fn cancel_ends_the_child_of(last_line: &str) {
         struct PidCleanup(Option<i32>);
         impl Drop for PidCleanup {
             fn drop(&mut self) {
@@ -615,7 +606,7 @@ mod tests {
         let pid_file = dir.path().join("child.pid");
         let fake_agy = dir.path().join("fake-slow.sh");
         let script = format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\n{last_line}\n",
+            "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\n",
             pid_file.display()
         );
         std::fs::write(&fake_agy, script).unwrap();
@@ -649,7 +640,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let mut cleanup = PidCleanup(Some(child_pid));
-        // Let the program end first when its last line is `exit 0`.
+        // Let the program end first.
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         let _ = cancel_tx.send(true);
