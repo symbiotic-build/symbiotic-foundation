@@ -80,7 +80,7 @@ async fn scrub_and_pgroup_child_entrypoint() {
     let stopped = tool_call(&srv, "stop_command", json!({"command_id":"c2"})).await;
     assert!(stopped.contains("state: stopped\n"));
     assert_eq!(output(&stopped), "ready");
-    assert_eq!(fifo.read(&mut [0]).unwrap(), 0, "child still holds FIFO");
+    wait_until_closed(&mut fifo).await;
 }
 
 async fn start_with_fifo(server: &WorkerMcpServer, root: &Path) -> fs::File {
@@ -125,6 +125,18 @@ async fn start_with_fifo(server: &WorkerMcpServer, root: &Path) -> fs::File {
     fifo
 }
 
+/// Linux ends each process of a killed group on its own, so a descendant can close its files just after the shell.
+async fn wait_until_closed(fifo: &mut fs::File) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Err(err) = fifo.read(&mut [0]) {
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a descendant still holds the FIFO");
+}
+
 #[tokio::test]
 async fn ending_session_or_dropping_last_server_closes_descendant_fifo() {
     for end_session in [true, false] {
@@ -140,18 +152,10 @@ async fn ending_session_or_dropping_last_server_closes_descendant_fifo() {
         if end_session {
             let (tx, _rx) = mpsc::channel(1);
             ToolAnswers::new(other.clone(), tx).stop().await;
-            assert_eq!(fifo.read(&mut [0]).unwrap(), 0);
         } else {
             drop(other);
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while let Err(err) = fifo.read(&mut [0]) {
-                    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
         }
+        wait_until_closed(&mut fifo).await;
     }
 }
 
