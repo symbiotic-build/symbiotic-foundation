@@ -411,7 +411,8 @@ async fn records_run_skips_startup_quota_lookup_for_ungated_native_accounts() {
         }
     });
 
-    let agy = test_account("agy-1", DriverKind::AgyAcp);
+    let mut agy = test_account("agy-1", DriverKind::AgyAcp);
+    agy.binary = Some("/unused/agy".into());
     let mut cfg = base_gateway_config(
         dir.path(),
         CliConfig {
@@ -743,7 +744,7 @@ esac
 
     let fake_agy = dir.path().join("fake-agy-schema.sh");
     let agy_script = r#"#!/bin/sh
-case "$*" in
+case "$(cat)" in
   *raw-null*)
 printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"null","usage":{"input_tokens":3,"output_tokens":2}}}'
 ;;

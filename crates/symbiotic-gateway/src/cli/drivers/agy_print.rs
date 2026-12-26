@@ -1,86 +1,23 @@
-//! `agy --disable-slash-commands --output-format stream-json -p <prompt>` driver
-//! for fast stateless prompt-in / JSON-out tasks (no MCP bridge).
+//! Driver for fast stateless prompt-in / JSON-out tasks (no MCP bridge). It starts `agy` as `agy_native` does and
+//! turns its output into frames.
 
 use super::{
-    DriverContext, DriverOutcome, LatestUsage, MAX_ARGV_ELEMENT_BYTES, accumulate_cli_usage,
-    accumulate_usage, apply_isolated_env, drain_stderr, prepare_agy_cwd, record_latest_usage,
-    try_extract_structured_output, wait_cancelled, write_private_file,
+    DriverContext, DriverOutcome, LatestUsage, accumulate_cli_usage, accumulate_usage,
+    agy_acp::StoredSession, agy_native, drain_stderr, record_latest_usage,
+    try_extract_structured_output, wait_cancelled,
 };
 use crate::records::CliUsage;
 use serde_json::Value;
-use std::{path::Path, process::Stdio, time::Instant};
+use std::time::Instant;
 use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::Command,
     sync::watch,
 };
 
-pub(crate) fn prompt_bytes_for(req: &InvokeRequest) -> usize {
-    match &req.system_prompt_append {
-        Some(sys) if !sys.is_empty() => sys.len() + 2 + req.prompt.len(),
-        _ => req.prompt.len(),
-    }
-}
-
-pub(crate) fn build_command(
-    ctx: &DriverContext,
-    req: &InvokeRequest,
-    empty_cwd: &Path,
-    schema_path: Option<&Path>,
-) -> Result<Command, String> {
-    build_command_with_format(ctx, req, empty_cwd, schema_path, "stream-json", "agy-print")
-}
-
-pub(crate) fn build_command_with_format(
-    ctx: &DriverContext,
-    req: &InvokeRequest,
-    empty_cwd: &Path,
-    schema_path: Option<&Path>,
-    output_format: &str,
-    driver_name: &str,
-) -> Result<Command, String> {
-    let prompt = match &req.system_prompt_append {
-        Some(sys) if !sys.is_empty() => format!("{sys}\n\n{}", req.prompt),
-        _ => req.prompt.clone(),
-    };
-    if prompt.len() > MAX_ARGV_ELEMENT_BYTES {
-        return Err(format!(
-            "{driver_name} prompt exceeds {} byte argv limit ({} bytes); use agy-acp",
-            MAX_ARGV_ELEMENT_BYTES,
-            prompt.len()
-        ));
-    }
-    let binary = if ctx.binary.as_os_str().is_empty() {
-        Path::new("agy")
-    } else {
-        ctx.binary.as_path()
-    };
-    let mut cmd = Command::new(binary);
-    if let Some(model) = req.model.as_deref().or(ctx.default_model.as_deref()) {
-        cmd.arg("--model").arg(model);
-    }
-    if let Some(schema) = schema_path {
-        cmd.arg("--json-schema").arg(schema);
-    }
-    cmd.arg("--agent")
-        .arg(super::AGY_AGENT)
-        .arg("--disable-slash-commands")
-        .arg("--output-format")
-        .arg(output_format)
-        .arg("-p")
-        .arg(prompt)
-        .current_dir(empty_cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_isolated_env(&mut cmd, ctx, &[]);
-    Ok(cmd)
-}
-
 #[derive(Debug)]
 pub enum AgyPrintEvent {
+    Session(String),
     TextDelta(String),
     Usage(UsageReport, CliUsage),
     Result {
@@ -95,6 +32,10 @@ pub fn parse_stream_line(line: &str) -> Option<AgyPrintEvent> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let event = v.get("event").and_then(Value::as_str)?;
     match event {
+        "init" => {
+            let id = v.get("conversation_id").and_then(Value::as_str)?;
+            Some(AgyPrintEvent::Session(id.to_string()))
+        }
         "step_update" => {
             let su = v.get("step_update")?;
             if let Some(delta) = su.get("text_delta").and_then(Value::as_str)
@@ -208,25 +149,12 @@ pub(crate) async fn run(
         );
     }
     let started = Instant::now();
-    let empty_cwd = prepare_agy_cwd(&ctx.runtime_dir)?;
-    let schema_path = if let Some(schema) = &req.json_schema {
-        let p = ctx.runtime_dir.join("agy-output-schema.json");
-        let bytes = serde_json::to_vec(schema).map_err(|e| e.to_string())?;
-        write_private_file(&p, &bytes)?;
-        Some(p)
-    } else {
-        None
-    };
-
-    let binary = if ctx.binary.as_os_str().is_empty() {
-        std::path::PathBuf::from("agy")
-    } else {
-        ctx.binary.clone()
-    };
-    let mut cmd = build_command(ctx, req, &empty_cwd, schema_path.as_deref())?;
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
+    let mut stored = StoredSession::of(ctx);
+    let mut child = agy_native::start(ctx, req)?;
+    tokio::spawn(agy_native::send_prompt(
+        child.stdin.take(),
+        agy_native::prompt_message(req),
+    ));
     let stdout = child
         .stdout
         .take()
@@ -260,6 +188,7 @@ pub(crate) async fn run(
             break;
         };
         match parse_stream_line(&line) {
+            Some(AgyPrintEvent::Session(id)) => stored.id = Some(id),
             Some(AgyPrintEvent::TextDelta(text)) => {
                 full_response.push_str(&text);
                 let _ = tx.send(ServerFrame::TextDelta { text }).await;

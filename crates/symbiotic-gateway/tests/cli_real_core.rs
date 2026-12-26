@@ -685,7 +685,8 @@ async fn gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_event
                 "tenant": "default",
                 "id": "agy-1",
                 "family": "agy",
-                "driver": "agy-print"
+                "driver": "agy-print",
+                "binary": "/unused/agy"
             }]
         }
     }))
@@ -1037,7 +1038,8 @@ async fn gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_
                 "tenant": "default",
                 "id": "agy-1",
                 "family": "agy",
-                "driver": "agy-print"
+                "driver": "agy-print",
+                "binary": "/unused/agy"
             }]
         }
     }))

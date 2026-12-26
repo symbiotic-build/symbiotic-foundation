@@ -1,0 +1,1 @@
+{"useG1Credits": false, "permissions": {"allow": ["mcp(worker/*)"], "deny": ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]}}

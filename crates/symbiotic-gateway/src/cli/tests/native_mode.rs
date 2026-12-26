@@ -1,24 +1,34 @@
 use super::*;
 
 #[test]
-fn cli_config_rejects_api_key_file_for_agy_native() {
+fn an_agy_account_needs_a_program_and_takes_no_api_key() {
     let dir = tempfile::tempdir().unwrap();
-    let mut acc = test_account("a1", DriverKind::AgyNative);
-    acc.api_key_file = Some(dir.path().join("unused.key"));
-    let cli = CliConfig {
-        max_queue_wait_seconds: 0,
-        socket_path: dir.path().join("cli.sock"),
-        group_readable: false,
-        max_connections: 16,
-        runtime_root: dir.path().join("runtime"),
-        egress_proxy: None,
-        accounts: vec![acc],
-    };
-    assert!(
+    let accepted = |change: fn(&mut CliAccountConfig)| {
+        let mut acc = test_account("a1", DriverKind::AgyNative);
+        acc.binary = Some("/opt/agy".into());
+        change(&mut acc);
+        let cli = CliConfig {
+            max_queue_wait_seconds: 0,
+            socket_path: dir.path().join("cli.sock"),
+            group_readable: false,
+            max_connections: 16,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![acc],
+        };
         base_gateway_config(dir.path(), cli)
             .validate_routes()
-            .is_err()
-    );
+            .is_ok()
+    };
+    assert!(accepted(|_| ()));
+    assert!(!accepted(
+        |acc| acc.api_key_file = Some("/unused.key".into())
+    ));
+    assert!(!accepted(|acc| acc.binary = None));
+    assert!(accepted(|acc| {
+        acc.binary = None;
+        acc.enabled = false;
+    }));
 }
 
 #[tokio::test]
@@ -80,506 +90,158 @@ async fn cli_pool_routes_native_mode_exclusively_to_agy_native() {
     assert_eq!(code, "unsupported_mode");
 }
 
-#[tokio::test]
-async fn gateway_cli_native_mode_streams_binary_exit_codes_signal_usage_and_cancel() {
-    let dir = tempfile::tempdir().unwrap();
-
-    let len = 1024 * 1024 + 65_543;
-    let mut expected_out = Vec::with_capacity(len);
-    let mut expected_err = Vec::with_capacity(len);
-    for i in 0..len {
-        expected_out.push(match i % 6 {
-            0 => 0x00,
-            1 => 0xff,
-            2 => 0xfe,
-            3 => 0x80,
-            _ => ((i * 29) & 0xff) as u8,
-        });
-        expected_err.push(match i % 5 {
-            0 => 0xff,
-            1 => 0x00,
-            2 => 0xc2,
-            _ => ((i * 19 + 3) & 0xff) as u8,
-        });
-    }
-    *expected_out.last_mut().unwrap() = 0xfe;
-    *expected_err.last_mut().unwrap() = 0x00;
-
-    let bin_out_path = dir.path().join("out.bin");
-    let bin_err_path = dir.path().join("err.bin");
-    let valid_json_path = dir.path().join("valid.json");
-    let broken_json_path = dir.path().join("broken.bin");
-    let cancel_pid_path = dir.path().join("cancel.pid");
-
-    let valid_json_bytes = br#"{"status":"SUCCESS","response":"ok","usage":{"input_tokens":15,"output_tokens":6,"thinking_tokens":2,"cache_read_tokens":4,"total_tokens":27}}"#;
-    let broken_json_bytes = b"{\"usage\": {broken\x00\xff";
-
-    fs::write(&bin_out_path, &expected_out).unwrap();
-    fs::write(&bin_err_path, &expected_err).unwrap();
-    fs::write(&valid_json_path, valid_json_bytes).unwrap();
-    fs::write(&broken_json_path, broken_json_bytes).unwrap();
-
-    let fake_agy = dir.path().join("fake-agy-native.sh");
-    let script = format!(
-        r#"#!/bin/sh
-case "$*" in
-  *binary-1mib*)
-    cat "{bin_out}" &
-    p1=$!
-    cat "{bin_err}" >&2 &
-    p2=$!
-    wait "$p1" && wait "$p2"
-    exit 0
-    ;;
-  *exit-1*)
-    printf 'err-one' >&2
-    exit 1
-    ;;
-  *exit-42*)
-    printf 'out-42'
-    exit 42
-    ;;
-  *kill-self*)
-    kill -KILL $$
-    ;;
-  *valid-usage*)
-    cat "{valid_json}"
-    exit 0
-    ;;
-  *broken-usage*)
-    cat "{broken_json}"
-    exit 0
-    ;;
-  *slow-cancel*)
-    sleep 30 &
-    echo $! > "{cancel_pid}"
-    wait
-    ;;
-esac
-"#,
-        bin_out = bin_out_path.display(),
-        bin_err = bin_err_path.display(),
-        valid_json = valid_json_path.display(),
-        broken_json = broken_json_path.display(),
-        cancel_pid = cancel_pid_path.display(),
-    );
-    fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let sock_dir = dir.path().join("sock");
-    fs::create_dir_all(&sock_dir).unwrap();
-    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
-
-    let mut acc = test_account("agy-native-1", DriverKind::AgyNative);
-    use_binary(&mut acc, fake_agy);
-    acc.max_in_flight = 1;
-    acc.cooldown_secs = 60;
-
-    let cfg = base_gateway_config(
-        dir.path(),
-        CliConfig {
-            max_queue_wait_seconds: 0,
-            socket_path: sock_dir.join("harness.sock"),
-            group_readable: false,
-            max_connections: 16,
-            runtime_root: dir.path().join("runtime"),
-            egress_proxy: None,
-            accounts: vec![acc],
-        },
-    );
-    let sock = cfg.cli.as_ref().unwrap().socket_path.clone();
-    let gateway = Gateway::open(cfg).unwrap();
-    let listener = bind(&gateway).unwrap().unwrap();
-    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let gw_clone = gateway.clone();
-    let srv_task = tokio::spawn(async move {
-        serve_until(
-            gw_clone,
-            listener,
-            async move {
-                let _ = (&mut stop_rx).await;
-                Ok(())
-            },
-            false,
-        )
-        .await
-    });
-
-    let pop_record = |gw: &Gateway| {
-        let records = gw.cli_state().unwrap().records.clone();
-        async move {
-            records.outbox.flush().await.unwrap();
-            let (seq, raw) = records
-                .outbox
-                .first()
-                .await
-                .unwrap()
-                .expect("expected outbox record");
-            records.outbox.delete(seq).await.unwrap();
-            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
-        }
-    };
-
-    // 1. >1 MiB binary with invalid UTF-8, NUL bytes, no final newline on both streams.
-    let mut got_out = Vec::new();
-    let mut got_err = Vec::new();
-    let st = HarnessClient::invoke_native(
-        &sock,
-        Some("native-bin"),
-        InvokeRequest {
-            family: "agy".into(),
-            model: None,
-            mode: Mode::Native,
-            prompt: "binary-1mib".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: Some(15),
-            mcp_tools: vec![],
-        },
-        &mut got_out,
-        &mut got_err,
+/// One call through the gateway: the exit status, the output and the error output, or the refusal.
+async fn call(
+    server: &queue::Server,
+    prompt: &str,
+    timeout_secs: u64,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<(symbiotic_harness::NativeExitStatus, Vec<u8>, Vec<u8>), String> {
+    let mut request = test_invoke("agy", Mode::Native);
+    request.prompt = prompt.into();
+    request.timeout_secs = Some(timeout_secs);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let exit = HarnessClient::invoke_native_until(
+        &server.socket,
+        None,
+        request,
+        None,
+        &mut out,
+        &mut err,
+        cancel,
     )
     .await
-    .unwrap();
-    assert_eq!(st.code, Some(0));
-    assert_eq!(st.signal, None);
-    assert_eq!(st.driver, "agy-native");
-    assert_eq!(got_out, expected_out);
-    assert_eq!(got_err, expected_err);
-    let rec_bin = pop_record(&gateway).await;
-    assert_eq!(rec_bin["status"], 200);
-    assert!(rec_bin["usage"].is_null());
-
-    // 2. Exit codes 1, 42, and signal kill all arrive as normal outcomes without triggering cooldown.
-    let mut out_1 = Vec::new();
-    let mut err_1 = Vec::new();
-    let st1 = HarnessClient::invoke_native(
-        &sock,
-        Some("native-exit-1"),
-        InvokeRequest {
-            family: "agy".into(),
-            model: None,
-            mode: Mode::Native,
-            prompt: "exit-1".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: Some(10),
-            mcp_tools: vec![],
-        },
-        &mut out_1,
-        &mut err_1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(st1.code, Some(1));
-    assert_eq!(st1.signal, None);
-    assert_eq!(st1.process_exit_code(), 1);
-    assert!(out_1.is_empty());
-    assert_eq!(err_1, b"err-one");
-    let _ = pop_record(&gateway).await;
-
-    let mut out_42 = Vec::new();
-    let mut err_42 = Vec::new();
-    let st42 = HarnessClient::invoke_native(
-        &sock,
-        Some("native-exit-42"),
-        InvokeRequest {
-            family: "agy".into(),
-            model: None,
-            mode: Mode::Native,
-            prompt: "exit-42".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: Some(10),
-            mcp_tools: vec![],
-        },
-        &mut out_42,
-        &mut err_42,
-    )
-    .await
-    .unwrap();
-    assert_eq!(st42.code, Some(42));
-    assert_eq!(st42.signal, None);
-    assert_eq!(st42.process_exit_code(), 42);
-    assert_eq!(out_42, b"out-42");
-    assert!(err_42.is_empty());
-    let _ = pop_record(&gateway).await;
-
-    let mut out_sig = Vec::new();
-    let mut err_sig = Vec::new();
-    let st_sig = HarnessClient::invoke_native(
-        &sock,
-        Some("native-sig"),
-        InvokeRequest {
-            family: "agy".into(),
-            model: None,
-            mode: Mode::Native,
-            prompt: "kill-self".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: Some(10),
-            mcp_tools: vec![],
-        },
-        &mut out_sig,
-        &mut err_sig,
-    )
-    .await
-    .unwrap();
-    assert_eq!(st_sig.code, None);
-    assert_eq!(st_sig.signal, Some(libc::SIGKILL));
-    assert_eq!(st_sig.process_exit_code(), (128 + libc::SIGKILL) as u8);
-    let _ = pop_record(&gateway).await;
-
-    // 3. Valid JSON records usage into gateway outbox while keeping caller bytes exact.
-    let mut out_valid = Vec::new();
-    let mut err_valid = Vec::new();
-    let st_valid = HarnessClient::invoke_native(
-        &sock,
-        Some("native-valid-usage"),
-        InvokeRequest {
-            family: "agy".into(),
-            model: None,
-            mode: Mode::Native,
-            prompt: "valid-usage".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: Some(10),
-            mcp_tools: vec![],
-        },
-        &mut out_valid,
-        &mut err_valid,
-    )
-    .await
-    .unwrap();
-    assert_eq!(st_valid.code, Some(0));
-    assert_eq!(out_valid, valid_json_bytes);
-    let rec_valid = pop_record(&gateway).await;
-    assert_eq!(rec_valid["usage"]["normalized"]["input_tokens"], 19);
-    assert_eq!(rec_valid["usage"]["normalized"]["cached_input_tokens"], 4);
-    assert_eq!(rec_valid["usage"]["normalized"]["output_tokens"], 8);
-    assert_eq!(rec_valid["usage"]["normalized"]["reasoning_tokens"], 2);
-    assert_eq!(rec_valid["usage"]["provider"]["input_tokens"], 15);
-
-    // 4. Broken JSON leaves usage unknown in gateway outbox and changes nothing for caller.
-    let mut out_broken = Vec::new();
-    let mut err_broken = Vec::new();
-    let st_broken = HarnessClient::invoke_native(
-        &sock,
-        Some("native-broken-usage"),
-        InvokeRequest {
-            family: "agy".into(),
-            model: None,
-            mode: Mode::Native,
-            prompt: "broken-usage".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: Some(10),
-            mcp_tools: vec![],
-        },
-        &mut out_broken,
-        &mut err_broken,
-    )
-    .await
-    .unwrap();
-    assert_eq!(st_broken.code, Some(0));
-    assert_eq!(out_broken, broken_json_bytes);
-    let rec_broken = pop_record(&gateway).await;
-    assert_eq!(rec_broken["status"], 200);
-    assert!(rec_broken["usage"].is_null());
-
-    // 5. Cancel ends the running program and its children.
-    struct PidCleanup(Option<i32>);
-    impl Drop for PidCleanup {
-        fn drop(&mut self) {
-            if let Some(pid) = self.0 {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    let cancel_sock = sock.clone();
-    let invoke_task = tokio::spawn(async move {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        HarnessClient::invoke_native_until(
-            &cancel_sock,
-            Some("native-cancel"),
-            InvokeRequest {
-                family: "agy".into(),
-                model: None,
-                mode: Mode::Native,
-                prompt: "slow-cancel".into(),
-                system_prompt_append: None,
-                json_schema: None,
-                timeout_secs: Some(30),
-                mcp_tools: vec![],
-            },
-            &mut out,
-            &mut err,
-            async move {
-                let _ = cancel_rx.await;
-            },
-        )
-        .await
-    });
-
-    let pid_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let child_pid = loop {
-        if let Ok(raw) = fs::read_to_string(&cancel_pid_path)
-            && let Some(line) = raw.lines().next()
-            && let Ok(pid) = line.trim().parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < pid_deadline,
-            "timed out waiting for cancel.pid"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    let mut cleanup = PidCleanup(Some(child_pid));
-
-    let _ = cancel_tx.send(());
-    let cancel_err = tokio::time::timeout(Duration::from_secs(5), invoke_task)
-        .await
-        .expect("cancelled native invocation must finish promptly")
-        .unwrap()
-        .unwrap_err()
-        .to_string();
-    assert!(
-        cancel_err.contains("cancelled"),
-        "expected cancelled error, got: {cancel_err}"
-    );
-
-    let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let rc = unsafe { libc::kill(child_pid, 0) };
-        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            cleanup.0 = None;
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < kill_deadline,
-            "cancelled child pid {child_pid} stayed alive"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let _ = stop_tx.send(());
-    srv_task.await.unwrap().unwrap();
+    .map_err(|error| error.to_string())?;
+    Ok((exit, out, err))
 }
 
 #[tokio::test]
-async fn gateway_cli_native_mode_timeout_kills_program_and_children() {
-    struct PidCleanup(Option<i32>);
-    impl Drop for PidCleanup {
-        fn drop(&mut self) {
-            if let Some(pid) = self.0 {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
+async fn output_and_exit_code_reach_the_caller_unchanged() {
+    let server = queue::serve(
+        r#"case "$PROMPT" in
+  bytes) cat "$LOG.out" & cat "$LOG.err" >&2; wait ;;
+  exit) printf partial; exit 42 ;;
+  signal) kill -KILL $$ ;;
+esac"#,
+        1,
+        60,
+        0,
+    );
+    // Zero bytes, invalid UTF-8 and no line end, more than one frame holds.
+    let bytes = |factor: usize| -> Vec<u8> {
+        (0..1_114_119)
+            .map(|i| {
+                if i % 5 < 2 {
+                    [0, 0xff][i % 5]
+                } else {
+                    (i * factor) as u8
                 }
-            }
-        }
+            })
+            .collect()
+    };
+    let (out, err) = (bytes(29), bytes(19));
+    fs::write(server.path("log.out"), &out).unwrap();
+    fs::write(server.path("log.err"), &err).unwrap();
+    for (prompt, code, signal, stdout, stderr) in [
+        ("bytes", Some(0), None, &out[..], &err[..]),
+        ("exit", Some(42), None, b"partial", b""),
+        ("signal", None, Some(libc::SIGKILL), b"", b""),
+    ] {
+        // The account has one place and a long cooldown, so a call that counts as failed stops the next one.
+        let (exit, got_out, got_err) = call(&server, prompt, 15, std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!((exit.code, exit.signal), (code, signal), "{prompt}");
+        assert_eq!(exit.driver, "agy-native");
+        assert!(got_out == stdout && got_err == stderr, "{prompt}");
     }
+    server.no_folder_is_left().await;
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let child_pid_path = dir.path().join("timeout.pid");
-    let fake_agy = dir.path().join("fake-agy-timeout.sh");
-    let script = format!(
-        "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
-        child_pid_path.display()
+/// The caller cancels, or the time limit ends the call. Neither may leave a process behind.
+#[tokio::test]
+async fn an_ended_call_leaves_no_process_behind() {
+    for (timeout_secs, cancelled, reason) in
+        [(30, true, "cancelled"), (1, false, "invocation_timed_out")]
+    {
+        let server = queue::serve("sleep 30 & echo $! > \"$LOG\"; wait", 1, 60, 0);
+        let log = server.path("log");
+        let child = || fs::read_to_string(&log).ok()?.trim().parse::<i32>().ok();
+        let started = queue::until("the program starts a child", || child().is_some());
+        let cancel = async {
+            started.await;
+            if !cancelled {
+                std::future::pending::<()>().await;
+            }
+        };
+        let error = call(&server, "slow", timeout_secs, cancel)
+            .await
+            .unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        let child = child().expect("the program wrote the id of its child");
+        // SAFETY: signal 0 only asks whether the process exists.
+        queue::until("the child ends", || unsafe { libc::kill(child, 0) } == -1).await;
+    }
+}
+
+/// The program finds the worker in its working folder, as `agy` does, and reads a file there. Its output still
+/// reaches the caller unchanged.
+#[tokio::test]
+async fn a_native_call_uses_the_tools_of_the_worker() {
+    let workspace = tempfile::tempdir().unwrap();
+    let marker = uuid::Uuid::new_v4().to_string();
+    fs::write(workspace.path().join("note.txt"), &marker).unwrap();
+    fs::write(workspace.path().join("long.txt"), "x".repeat(20_000)).unwrap();
+    let server = queue::serve(
+        r#"python3 -I - <<'END'
+import json, urllib.request
+worker = json.load(open('.agents/mcp_config.json'))['mcpServers']['worker']
+def read(path):
+    call = {'jsonrpc': '2.0', 'id': path, 'method': 'tools/call', 'params': {'name': 'read_file', 'arguments': {'path': path}}}
+    request = urllib.request.Request(worker['serverUrl'], json.dumps(call).encode(), {**worker['headers'], 'Content-Type': 'application/json'})
+    return json.load(urllib.request.urlopen(request))['result']
+print(sorted(worker['tools']))
+print(read('note.txt')['content'][0]['text'])
+print(read('long.txt').get('isError'))
+END"#,
+        1,
+        1,
+        0,
     );
-    fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let sock_dir = dir.path().join("sock");
-    fs::create_dir_all(&sock_dir).unwrap();
-    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
-
-    let mut acc = test_account("agy-native-timeout", DriverKind::AgyNative);
-    use_binary(&mut acc, fake_agy);
-
-    let cfg = base_gateway_config(
-        dir.path(),
-        CliConfig {
-            max_queue_wait_seconds: 0,
-            socket_path: sock_dir.join("harness.sock"),
-            group_readable: false,
-            max_connections: 16,
-            runtime_root: dir.path().join("runtime"),
-            egress_proxy: None,
-            accounts: vec![acc],
-        },
-    );
-    let sock = cfg.cli.as_ref().unwrap().socket_path.clone();
-    let gateway = Gateway::open(cfg).unwrap();
-    let listener = bind(&gateway).unwrap().unwrap();
-    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let gw_clone = gateway.clone();
-    let srv_task = tokio::spawn(async move {
-        serve_until(
-            gw_clone,
-            listener,
-            async move {
-                let _ = (&mut stop_rx).await;
-                Ok(())
-            },
-            false,
-        )
-        .await
-    });
-
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let timeout_err = HarnessClient::invoke_native(
-        &sock,
-        Some("native-timeout"),
-        InvokeRequest {
-            family: "agy".into(),
-            model: None,
-            mode: Mode::Native,
-            prompt: "slow".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: Some(1),
-            mcp_tools: vec![],
-        },
+    let jail = symbiotic_harness::WorkspaceJail::new(workspace.path()).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let exit = HarnessClient::invoke_native_until(
+        &server.socket,
+        None,
+        test_invoke("agy", Mode::Native),
+        Some(symbiotic_harness::WorkerMcpServer::new(jail)),
         &mut out,
         &mut err,
+        std::future::pending(),
     )
     .await
-    .unwrap_err()
-    .to_string();
-    assert!(
-        timeout_err.contains("invocation_timed_out:"),
-        "expected invocation_timed_out, got: {timeout_err}"
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!(
+            "['edit_file', 'list_dir', 'read_file', 'search_files', 'write_file']\n{marker}\nTrue\n"
+        ),
+        "{}",
+        String::from_utf8_lossy(&err)
     );
+    assert_eq!(exit.code, Some(0));
+}
 
-    if let Ok(raw) = fs::read_to_string(&child_pid_path)
-        && let Some(line) = raw.lines().next()
-        && let Ok(child_pid) = line.trim().parse::<i32>()
-    {
-        let mut cleanup = PidCleanup(Some(child_pid));
-        let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let rc = unsafe { libc::kill(child_pid, 0) };
-            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                cleanup.0 = None;
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < kill_deadline,
-                "timed-out child pid {child_pid} stayed alive"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    let _ = stop_tx.send(());
-    srv_task.await.unwrap().unwrap();
+#[tokio::test]
+async fn a_prompt_that_agy_would_shorten_is_refused() {
+    let server = queue::serve("true", 1, 1, 0);
+    let longest = "x".repeat(160 * 1024);
+    let (exit, ..) = call(&server, &longest, 15, std::future::pending())
+        .await
+        .unwrap();
+    assert_eq!(exit.code, Some(0));
+    let error = call(&server, &(longest + "x"), 15, std::future::pending())
+        .await
+        .unwrap_err();
+    assert!(error.contains("invalid_input"), "{error}");
 }

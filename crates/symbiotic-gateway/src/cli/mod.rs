@@ -89,7 +89,7 @@ pub struct CliConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy: Option<String>,
     /// How long a call waits when every matching account is busy or on cooldown. `0` refuses it at once.
-    /// Calls of one family are served in the order in which they came.
+    /// Calls that the same accounts can serve start in the order in which they came.
     #[serde(default)]
     pub max_queue_wait_seconds: u64,
     /// Configured native CLI account pool entries.
@@ -207,7 +207,9 @@ pub(crate) fn validate(
         {
             return Err(GatewayError::InvalidRequest);
         }
-        if acc.api_key_file.is_some() && acc.driver.is_agy() {
+        if acc.driver.is_agy()
+            && (acc.api_key_file.is_some() || acc.enabled && acc.binary.is_none())
+        {
             return Err(GatewayError::InvalidRequest);
         }
         if let Some(ref key_file) = acc.api_key_file
@@ -275,8 +277,8 @@ pub(crate) struct CliPool {
     cursor: Arc<AtomicUsize>,
     /// Told whenever a place becomes free.
     released: Arc<Notify>,
-    /// One line of waiting calls for each family. The holder is the next to get a place.
-    lines: Arc<HashMap<String, tokio::sync::Mutex<()>>>,
+    /// The lines of waiting calls, by the accounts that can serve them. The holder of a line is the next to get a place.
+    lines: Arc<Mutex<Lines>>,
 }
 
 /// A held place of an account. It tells the waiting calls when it becomes free.
@@ -381,11 +383,13 @@ async fn closed_native_account(
     }
 }
 
+type AcquireError = (&'static str, String, Option<QuotaRefusalScope>);
+type Lines = HashMap<Vec<usize>, Arc<tokio::sync::Mutex<()>>>;
+
 impl CliPool {
     /// Register every CLI account with the gateway's shared `Runtime`.
     pub fn open(accounts: &[CliAccountConfig], runtime: &Runtime) -> Result<Self, GatewayError> {
         let mut slots = Vec::with_capacity(accounts.len());
-        let mut lines = HashMap::new();
         for acc in accounts {
             let identity = acc.identity();
             let policy = ModelQueueConfig {
@@ -395,7 +399,6 @@ impl CliPool {
             let admission = runtime
                 .account_admission(&identity, None, policy)
                 .map_err(|_| GatewayError::InvalidRequest)?;
-            lines.entry(acc.family.clone()).or_default();
             slots.push(AccountSlot {
                 config: acc.clone(),
                 admission,
@@ -406,59 +409,90 @@ impl CliPool {
             slots: Arc::new(slots),
             cursor: Arc::new(AtomicUsize::new(0)),
             released: Arc::default(),
-            lines: Arc::new(lines),
+            lines: Arc::default(),
         })
     }
 
-    /// Select an eligible account slot, checking mode, schema, argv bounds, quota gate, and cooldown.
+    /// The accounts that can serve the request at some time, whether they are free now or not.
+    fn matching(
+        &self,
+        req: &InvokeRequest,
+        claude_schema_cache: &mut Option<Option<String>>,
+    ) -> Result<Vec<usize>, AcquireError> {
+        let family = &req.family;
+        let mut refusal = (
+            "family_not_configured",
+            format!("no enabled account for family {family}"),
+        );
+        let mut matching: Vec<usize> = (0..self.slots.len())
+            .filter(|&idx| {
+                let acc = &self.slots[idx].config;
+                acc.enabled && acc.family == *family
+            })
+            .collect();
+        let mut keep = |code, reason: &str, fits: &mut dyn FnMut(DriverKind) -> bool| {
+            if !matching.is_empty() {
+                refusal = (
+                    code,
+                    format!("no enabled account for family {family} {reason}"),
+                );
+                matching.retain(|&idx| fits(self.slots[idx].config.driver));
+            }
+        };
+        keep(
+            "unsupported_mode",
+            "supports requested mode",
+            &mut |driver| driver_supports_mode(driver, req.mode),
+        );
+        keep(
+            "unsupported_json_schema",
+            "enforces json_schema",
+            &mut |driver| req.json_schema.is_none() || driver_supports_json_schema(driver),
+        );
+        keep(
+            "invalid_input",
+            "takes a prompt or a schema of this length",
+            &mut |driver| prompt_within_bounds(driver, req, claude_schema_cache),
+        );
+        if matching.is_empty() {
+            return Err((refusal.0, refusal.1, None));
+        }
+        Ok(matching)
+    }
+
+    /// The line in which a request waits. Requests that the same accounts can serve share one line, so none waits
+    /// behind a request for another account.
+    fn line(&self, req: &InvokeRequest) -> Result<Arc<tokio::sync::Mutex<()>>, AcquireError> {
+        let matching = self.matching(req, &mut None)?;
+        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(lines.entry(matching).or_default().clone())
+    }
+
+    /// Select an eligible account slot, checking mode, schema, length, quota gate, and cooldown.
     pub async fn acquire(
         &self,
         req: &InvokeRequest,
         records: &Records,
         passthrough: Option<&crate::passthrough::Passthrough>,
-    ) -> Result<CliLease, (&'static str, String, Option<QuotaRefusalScope>)> {
+    ) -> Result<CliLease, AcquireError> {
+        let mut claude_schema_cache: Option<Option<String>> = None;
+        let matching = self.matching(req, &mut claude_schema_cache)?;
         let len = self.slots.len();
-        if len == 0 {
-            return Err((
-                "family_not_configured",
-                format!("no accounts configured for family {}", req.family),
-                None,
-            ));
-        }
-
         let start = self.cursor.load(Ordering::Relaxed) % len;
         let now = (records.clock)();
-        let mut saw_family = false;
-        let mut saw_mode_compat = false;
-        let mut saw_schema_compat = false;
-        let mut saw_argv_ok = false;
         let mut saw_quota_open = false;
         let mut saw_non_quota_rejection = false;
         let mut saw_cooldown_persist_failed = false;
         let mut exhausted_account: Option<QuotaRefusalScope> = None;
         let mut candidates: Vec<(u8, usize, usize, bool)> = Vec::new();
-        let mut claude_schema_cache: Option<Option<String>> = None;
 
         for offset in 0..len {
             let idx = (start + offset) % len;
+            if !matching.contains(&idx) {
+                continue;
+            }
             let slot = &self.slots[idx];
             let acc = &slot.config;
-            if !acc.enabled || acc.family != req.family {
-                continue;
-            }
-            saw_family = true;
-            if !driver_supports_mode(acc.driver, req.mode) {
-                continue;
-            }
-            saw_mode_compat = true;
-            if req.json_schema.is_some() && !driver_supports_json_schema(acc.driver) {
-                continue;
-            }
-            saw_schema_compat = true;
-            if !argv_within_bounds(acc.driver, req, &mut claude_schema_cache) {
-                continue;
-            }
-            saw_argv_ok = true;
 
             if slot.admission.is_cooldown_write_failed() {
                 saw_cooldown_persist_failed = true;
@@ -584,43 +618,6 @@ impl CliPool {
             });
         }
 
-        if !saw_family {
-            return Err((
-                "family_not_configured",
-                format!("no enabled account for family {}", req.family),
-                None,
-            ));
-        }
-        if !saw_mode_compat {
-            return Err((
-                "unsupported_mode",
-                format!(
-                    "no enabled account for family {} supports requested mode",
-                    req.family
-                ),
-                None,
-            ));
-        }
-        if !saw_schema_compat {
-            return Err((
-                "unsupported_json_schema",
-                format!(
-                    "no enabled account for family {} enforces json_schema",
-                    req.family
-                ),
-                None,
-            ));
-        }
-        if !saw_argv_ok {
-            return Err((
-                "invalid_input",
-                format!(
-                    "request exceeds command-line argument limit for family {}",
-                    req.family
-                ),
-                None,
-            ));
-        }
         if saw_cooldown_persist_failed && !saw_non_quota_rejection && exhausted_account.is_none() {
             return Err((
                 "cooldown_persist_failed",
@@ -667,14 +664,19 @@ fn driver_supports_json_schema(driver: DriverKind) -> bool {
     )
 }
 
-fn argv_within_bounds(
+/// `agy` 1.6.4 cuts a message after about 191 KB. The model sees a remark about it, but the caller does not: the call
+/// ends with exit code 0. Longer material belongs into the files of the worker, which `agy` can read completely.
+const MAX_AGY_PROMPT_BYTES: usize = 160 * 1024;
+
+fn prompt_within_bounds(
     driver: DriverKind,
     req: &InvokeRequest,
     claude_schema_cache: &mut Option<Option<String>>,
 ) -> bool {
     match driver {
-        DriverKind::AgyPrint | DriverKind::AgyNative => {
-            drivers::agy_print::prompt_bytes_for(req) <= MAX_ARGV_ELEMENT_BYTES
+        DriverKind::AgyAcp | DriverKind::AgyNative | DriverKind::AgyPrint => {
+            let before = req.system_prompt_append.as_deref().map_or(0, str::len);
+            before + req.prompt.len() <= MAX_AGY_PROMPT_BYTES
         }
         DriverKind::Claude => match &req.json_schema {
             None => true,
@@ -684,7 +686,7 @@ fn argv_within_bounds(
                 })
                 .is_some(),
         },
-        DriverKind::AgyAcp | DriverKind::Codex => true,
+        DriverKind::Codex => true,
     }
 }
 
@@ -1238,8 +1240,6 @@ async fn persist_quota_refusal(
     }
 }
 
-type AcquireError = (&'static str, String, Option<QuotaRefusalScope>);
-
 /// Get a place, or wait for one in the order of arrival for at most `max_queue_wait_seconds`.
 async fn acquire_in_turn(
     state: &CliState,
@@ -1250,12 +1250,10 @@ async fn acquire_in_turn(
 ) -> Result<CliLease, AcquireError> {
     let try_now = || state.pool.acquire(invoke, &state.records, passthrough);
     let limit = Duration::from_secs(state.config.max_queue_wait_seconds);
-    let Some(line) = state.pool.lines.get(&invoke.family) else {
-        return try_now().await;
-    };
     if limit.is_zero() {
         return try_now().await;
     }
+    let line = state.pool.line(invoke)?;
     if let Ok(_first) = line.try_lock() {
         match try_now().await {
             Err((ACCOUNT_UNAVAILABLE, ..)) => {}
@@ -1428,17 +1426,24 @@ async fn run_invocation_stream(
 
     let api_key = state.api_keys.get(&lease.account.id).cloned();
 
-    let (relay, relay_handle): (Option<McpRelay>, Option<McpRelayHandle>) =
-        if invoke.mode == Mode::McpBridge {
-            let max_answer_bytes = matches!(lease.account.driver, DriverKind::AgyAcp)
-                .then_some(drivers::agy_acp::MAX_ANSWER_BYTES);
-            let (r, h) = McpRelay::start(tx.clone(), max_answer_bytes)
-                .await
-                .map_err(|e| ("mcp_relay_failed".to_string(), e.to_string()))?;
-            (Some(r), Some(h))
-        } else {
-            (None, None)
-        };
+    let worker_tools = match invoke.mode {
+        Mode::McpBridge => true,
+        Mode::Native => !invoke.mcp_tools.is_empty(),
+        Mode::Stateless => false,
+    };
+    let (relay, relay_handle): (Option<McpRelay>, Option<McpRelayHandle>) = if worker_tools {
+        let max_answer_bytes = lease
+            .account
+            .driver
+            .is_agy()
+            .then_some(drivers::agy_acp::MAX_ANSWER_BYTES);
+        let (r, h) = McpRelay::start(tx.clone(), max_answer_bytes)
+            .await
+            .map_err(|e| ("mcp_relay_failed".to_string(), e.to_string()))?;
+        (Some(r), Some(h))
+    } else {
+        (None, None)
+    };
     let mcp_endpoint: Option<McpEndpoint> = relay.as_ref().map(|r| r.endpoint().clone());
 
     let raw_egress_proxy = lease
@@ -1489,7 +1494,6 @@ async fn run_invocation_stream(
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let protocol_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mode = invoke.mode;
     let cancel_reader_tx = cancel_tx.clone();
     let reader_protocol_err = Arc::clone(&protocol_err);
     let reader_task = tokio::spawn(async move {
@@ -1530,9 +1534,9 @@ async fn run_invocation_stream(
                 ClientFrame::Invoke(_) => {}
             }
         }
-        // In McpBridge mode, request-body EOF means no future McpResponse can arrive;
-        // abort cleanly rather than holding the account slot waiting until timeout.
-        if mode == Mode::McpBridge {
+        // The caller's stream has ended, so no answer of a worker tool can arrive any more. Abort
+        // cleanly rather than holding the account slot waiting until timeout.
+        if worker_tools {
             let _ = cancel_reader_tx.send(true);
         }
     });

@@ -454,6 +454,7 @@ fn cli_config_validates_shared_account_policies_with_passthrough() {
 
     let make_cfg = |rpm: Option<u32>, route_max: usize, cli_max: usize| -> GatewayConfig {
         let mut acc = test_account("shared-1", DriverKind::AgyPrint);
+        acc.binary = Some("/unused/agy".into());
         acc.tenant = "tenant".into();
         acc.max_in_flight = cli_max;
         let mut cfg: GatewayConfig = serde_json::from_value(serde_json::json!({
@@ -786,7 +787,7 @@ async fn gateway_cli_socket_enforces_saturation_and_cooldown_refusals() {
     let script = format!(
         r#"#!/bin/sh
 mkdir -p "{started}" "{release}"
-case "$*" in
+case "$(cat)" in
   *fail-first*)
 touch "{started}/fail"
 while [ ! -f "{release}/fail_go" ]; do sleep 0.05; done

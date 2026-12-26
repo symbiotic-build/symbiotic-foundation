@@ -1,62 +1,174 @@
-//! `agy --disable-slash-commands --output-format json -p <prompt>` native
-//! byte-passthrough driver (no MCP bridge).
+//! `agy --input-format stream-json --output-format stream-json` driver. The caller gets the program's output byte
+//! by byte. The gateway reads a copy of it for the usage and for the name of the stored session.
 
 use super::{
-    DriverContext, DriverOutcome, LatestUsage, NativeExit, prepare_agy_cwd, wait_cancelled,
-    write_private_file,
+    DriverContext, DriverOutcome, LatestUsage, NativeExit,
+    agy_acp::StoredSession,
+    agy_print::{AgyPrintEvent, parse_snake_usage, parse_stream_line},
+    apply_isolated_env, prepare_agy_cwd, record_latest_usage, wait_cancelled, write_private_file,
 };
 use crate::records::CliUsage;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-use std::{path::Path, time::Instant};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Instant};
 use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
-    io::AsyncReadExt,
-    process::{Child, ChildStderr, ChildStdout, Command},
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     sync::watch,
-    task::JoinHandle,
 };
+
+/// Switches of every call, also for `scripts/agy-marker-test.py`. The prompt goes to standard input: a command
+/// line may hold 128 KiB on Linux, and every user of the host can read it.
+const ARGS: &str = include_str!("agy_native.args");
+
+/// Session settings of every call, also for the marker test. `agy` asks nobody in this mode, so the worker's tools
+/// need an allow rule. The deny rules are the second line behind the agent without own tools: `agy` otherwise
+/// follows the settings of the host, which may allow its own tools, and a deny rule wins over them.
+const SETTINGS: &str = include_str!("agy_native_settings.json");
 
 /// Maximum raw byte slice per `ServerFrame::Stdout` / `ServerFrame::Stderr` frame.
 /// 64 KiB raw encodes to ~85 KiB base64 JSON, well below `MAX_NDJSON_FRAME_BYTES` (16 MiB).
 pub(crate) const NATIVE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Upper bound on the stdout copy retained for post-exit gateway usage parsing.
-/// Larger outputs still stream byte-for-byte to the caller while usage stays unknown.
-pub(crate) const MAX_USAGE_CAPTURE_BYTES: usize = 1024 * 1024;
+/// Longest output line that the gateway reads for itself. The caller gets longer lines as well.
+pub(crate) const MAX_READ_LINE_BYTES: usize = 1024 * 1024;
 
-/// Session settings of every native call, the second line behind the agent without own tools.
-/// `agy` otherwise follows the settings of the host, which may allow its own tools; a deny rule
-/// wins over them.
-pub(crate) const NATIVE_SETTINGS: &str = r#"{"useG1Credits":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)"]}}"#;
-
-pub(crate) fn build_command(
+fn build_command(
     ctx: &DriverContext,
     req: &InvokeRequest,
-    empty_cwd: &Path,
+    cwd: &Path,
     schema_path: Option<&Path>,
-) -> Result<Command, String> {
-    let mut cmd = super::agy_print::build_command_with_format(
-        ctx,
-        req,
-        empty_cwd,
-        schema_path,
-        "json",
-        "agy-native",
-    )?;
-    cmd.arg("--settings").arg(NATIVE_SETTINGS);
+) -> Command {
+    let mut cmd = Command::new(&ctx.binary);
+    cmd.args(ARGS.lines())
+        .arg("--settings")
+        .arg(SETTINGS.trim())
+        .arg("--log-file")
+        .arg(ctx.runtime_dir.join("agy-native.log"));
+    if let Some(model) = req.model.as_deref().or(ctx.default_model.as_deref()) {
+        cmd.arg("--model").arg(model);
+    }
+    if let Some(schema) = schema_path {
+        cmd.arg("--json-schema").arg(schema);
+    }
+    cmd.current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_isolated_env(&mut cmd, ctx, &[]);
     #[cfg(unix)]
     cmd.process_group(0);
-    Ok(cmd)
+    cmd
 }
 
-/// Best-effort post-exit extraction of `agy --output-format json` usage for gateway records.
-pub(crate) fn parse_native_usage(bytes: &[u8]) -> Option<CliUsage> {
-    let v: Value = serde_json::from_slice(bytes).ok()?;
-    let usage_val = v.get("usage").or_else(|| v.pointer("/result/usage"))?;
-    let (_, cli_usage) = super::agy_print::parse_snake_usage(usage_val)?;
-    (!cli_usage.is_empty()).then_some(cli_usage)
+/// Give the worker's tools to the session. `eager` puts their descriptions into the model's context. By default
+/// the model gets only their names and must open a file for the rest, which the agent here cannot do.
+fn write_tool_config(ctx: &DriverContext, req: &InvokeRequest, cwd: &Path) -> Result<(), String> {
+    let Some(endpoint) = &ctx.mcp_endpoint else {
+        return Ok(());
+    };
+    let tools: Map<String, Value> = req
+        .mcp_tools
+        .iter()
+        .map(|name| (name.clone(), json!({ "eager": true })))
+        .collect();
+    let config = json!({ "mcpServers": { "worker": {
+        "serverUrl": endpoint.url,
+        "headers": { "Authorization": format!("Bearer {}", endpoint.bearer_token) },
+        "tools": tools,
+    }}});
+    write_private_file(
+        &cwd.join(".agents/mcp_config.json"),
+        config.to_string().as_bytes(),
+    )
+}
+
+/// Start `agy` for one call, with its working folder, the worker's tools and the schema.
+pub(crate) fn start(ctx: &DriverContext, req: &InvokeRequest) -> Result<Child, String> {
+    let cwd = prepare_agy_cwd(&ctx.runtime_dir)?;
+    write_tool_config(ctx, req, &cwd)?;
+    let schema = ctx.runtime_dir.join("agy-output-schema.json");
+    if let Some(content) = &req.json_schema {
+        write_private_file(&schema, content.to_string().as_bytes())?;
+    }
+    build_command(
+        ctx,
+        req,
+        &cwd,
+        req.json_schema.as_ref().map(|_| schema.as_path()),
+    )
+    .spawn()
+    .map_err(|e| format!("spawn {}: {e}", ctx.binary.display()))
+}
+
+/// The prompt as `agy` reads it. These modes have no switch for an addition to the system prompt, so it stands
+/// before the prompt.
+pub(crate) fn prompt_message(req: &InvokeRequest) -> String {
+    let prompt = match &req.system_prompt_append {
+        Some(sys) if !sys.is_empty() => format!("{sys}\n\n{}", req.prompt),
+        _ => req.prompt.clone(),
+    };
+    json!({ "event": "user", "message": { "content": prompt } }).to_string() + "\n"
+}
+
+/// Write the prompt and close the stream, so `agy` ends after this one turn. A failure needs no report here: `agy`
+/// has then ended, and its exit code tells the caller.
+pub(crate) async fn send_prompt(stdin: Option<ChildStdin>, message: String) {
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.write_all(message.as_bytes()).await;
+    }
+}
+
+/// What the gateway reads from its copy of the output: the name of the stored session from the first line and the
+/// usage. A final line holds the sum of the whole call. Without one, the finished steps count.
+struct OutputReader<'a> {
+    line: Vec<u8>,
+    too_long: bool,
+    stored: &'a mut StoredSession,
+    latest: &'a LatestUsage,
+    steps: BTreeMap<String, u64>,
+    usage: CliUsage,
+}
+
+impl OutputReader<'_> {
+    fn read(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            self.too_long |= self.line.len() + part.len() > MAX_READ_LINE_BYTES;
+            if self.too_long {
+                self.line = Vec::new();
+            } else {
+                self.line.extend_from_slice(part);
+            }
+            if part.ends_with(b"\n") {
+                self.end_line();
+            }
+        }
+    }
+
+    fn end_line(&mut self) {
+        self.too_long = false;
+        let line = std::mem::take(&mut self.line);
+        match std::str::from_utf8(&line).ok().and_then(parse_stream_line) {
+            Some(AgyPrintEvent::Session(id)) => self.stored.id = Some(id),
+            Some(AgyPrintEvent::Usage(_, step)) => {
+                for (name, value) in step.raw_provider.as_object().into_iter().flatten() {
+                    *self.steps.entry(name.clone()).or_default() += value.as_u64().unwrap_or(0);
+                }
+                if let Some((_, sum)) = parse_snake_usage(&json!(self.steps)) {
+                    self.usage = sum;
+                }
+            }
+            Some(AgyPrintEvent::Result {
+                usage: Some((_, sum)),
+                ..
+            }) => self.usage = sum,
+            _ => return,
+        }
+        record_latest_usage(self.latest, &self.usage);
+    }
 }
 
 struct ManagedChild {
@@ -115,66 +227,25 @@ impl Drop for ManagedChild {
     }
 }
 
-struct AbortOnDrop<T>(Option<JoinHandle<T>>);
-
-impl<T> AbortOnDrop<T> {
-    fn new(handle: JoinHandle<T>) -> Self {
-        Self(Some(handle))
-    }
-
-    async fn join(&mut self) -> Result<T, tokio::task::JoinError> {
-        let handle = self.0.as_mut().expect("join called once");
-        let res = handle.await;
-        self.0 = None;
-        res
-    }
-
-    fn abort(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.abort();
-    }
-}
-
-struct StdoutCapture {
-    bytes: Vec<u8>,
-    overflowed: bool,
-}
-
 async fn copy_stdout(
     mut stdout: ChildStdout,
-    tx: crate::cli::FrameSender,
-) -> Result<StdoutCapture, String> {
+    tx: &crate::cli::FrameSender,
+    mut reader: OutputReader<'_>,
+) -> Result<CliUsage, String> {
     let mut buf = vec![0u8; NATIVE_STREAM_CHUNK_BYTES];
-    let mut capture = Vec::new();
-    let mut overflowed = false;
     loop {
         let n = stdout
             .read(&mut buf)
             .await
             .map_err(|e| format!("read child stdout: {e}"))?;
         if n == 0 {
-            break;
+            reader.end_line();
+            return Ok(reader.usage);
         }
-        let chunk = &buf[..n];
-        if !overflowed {
-            if capture.len().saturating_add(n) <= MAX_USAGE_CAPTURE_BYTES {
-                capture.extend_from_slice(chunk);
-            } else {
-                overflowed = true;
-                capture.clear();
-                capture.shrink_to_fit();
-            }
-        }
+        reader.read(&buf[..n]);
         if tx
             .send(ServerFrame::Stdout {
-                data: chunk.to_vec(),
+                data: buf[..n].to_vec(),
             })
             .await
             .is_err()
@@ -182,13 +253,9 @@ async fn copy_stdout(
             return Err("cancelled".into());
         }
     }
-    Ok(StdoutCapture {
-        bytes: capture,
-        overflowed,
-    })
 }
 
-async fn copy_stderr(mut stderr: ChildStderr, tx: crate::cli::FrameSender) -> Result<(), String> {
+async fn copy_stderr(mut stderr: ChildStderr, tx: &crate::cli::FrameSender) -> Result<(), String> {
     let mut buf = vec![0u8; NATIVE_STREAM_CHUNK_BYTES];
     loop {
         let n = stderr
@@ -216,7 +283,7 @@ pub(crate) async fn run(
     req: &InvokeRequest,
     tx: crate::cli::FrameSender,
     mut cancel: watch::Receiver<bool>,
-    _latest_usage: LatestUsage,
+    latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
     if req.mode != Mode::Native {
         return Err("agy-native driver only supports native mode".into());
@@ -225,70 +292,44 @@ pub(crate) async fn run(
         return Err("cancelled".into());
     }
     let started = Instant::now();
-    let empty_cwd = prepare_agy_cwd(&ctx.runtime_dir)?;
-    let schema_path = if let Some(schema) = &req.json_schema {
-        let p = ctx.runtime_dir.join("agy-output-schema.json");
-        let bytes = serde_json::to_vec(schema).map_err(|e| e.to_string())?;
-        write_private_file(&p, &bytes)?;
-        Some(p)
-    } else {
-        None
-    };
-
-    let binary = if ctx.binary.as_os_str().is_empty() {
-        std::path::PathBuf::from("agy")
-    } else {
-        ctx.binary.clone()
-    };
-    let mut cmd = build_command(ctx, req, &empty_cwd, schema_path.as_deref())?;
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "missing child stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "missing child stderr".to_string())?;
-
+    let mut stored = StoredSession::of(ctx);
+    let mut child = start(ctx, req)?;
+    let missing = |name: &str| format!("missing child {name}");
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or_else(|| missing("stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| missing("stderr"))?;
     let mut managed = ManagedChild::new(child);
-    let mut stdout_task = AbortOnDrop::new(tokio::spawn(copy_stdout(stdout, tx.clone())));
-    let mut stderr_task = AbortOnDrop::new(tokio::spawn(copy_stderr(stderr, tx)));
-
-    if *cancel.borrow() {
-        managed.kill_and_wait().await;
-        stdout_task.abort();
-        stderr_task.abort();
-        return Err("cancelled".into());
-    }
+    let reader = OutputReader {
+        line: Vec::new(),
+        too_long: false,
+        stored: &mut stored,
+        latest: &latest_usage,
+        steps: BTreeMap::new(),
+        usage: CliUsage::default(),
+    };
 
     let finished = tokio::select! {
         biased;
         _ = wait_cancelled(&mut cancel) => None,
-        res = async {
-            tokio::join!(managed.wait(), stdout_task.join(), stderr_task.join())
-        } => Some(res),
+        ended = async {
+            tokio::join!(
+                managed.wait(),
+                copy_stdout(stdout, &tx, reader),
+                copy_stderr(stderr, &tx),
+                send_prompt(stdin, prompt_message(req)),
+            )
+        } => Some(ended),
     };
-    let Some((status_res, stdout_res, stderr_res)) = finished else {
+    let Some((status, cli_usage, stderr, ())) = finished else {
         managed.kill_and_wait().await;
-        stdout_task.abort();
-        stderr_task.abort();
         return Err("cancelled".into());
     };
 
     managed.finished();
 
-    let status = status_res.map_err(|e| e.to_string())?;
-    let capture = stdout_res.map_err(|e| format!("stdout task failed: {e}"))??;
-    stderr_res.map_err(|e| format!("stderr task failed: {e}"))??;
-
-    let cli_usage = if capture.overflowed {
-        CliUsage::default()
-    } else {
-        parse_native_usage(&capture.bytes).unwrap_or_default()
-    };
+    let status = status.map_err(|e| e.to_string())?;
+    let cli_usage = cli_usage?;
+    stderr?;
 
     let code = status.code();
     #[cfg(unix)]
@@ -316,12 +357,10 @@ mod tests {
     use super::*;
     use crate::cli::OutboundFrame;
     use std::{
-        collections::BTreeMap,
         os::unix::fs::PermissionsExt,
         sync::{Arc, Mutex},
         time::Duration,
     };
-    use symbiotic_harness::protocol::MAX_NDJSON_FRAME_BYTES;
 
     fn test_ctx(binary: std::path::PathBuf, runtime_dir: std::path::PathBuf) -> DriverContext {
         DriverContext {
@@ -350,37 +389,39 @@ mod tests {
         }
     }
 
+    fn program(dir: &Path, script: &str) -> std::path::PathBuf {
+        let path = dir.join("fake-agy.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
     #[test]
-    fn build_command_uses_json_format_isolated_env_and_prompt_limit() {
+    fn only_the_worker_is_allowed_and_the_prompt_is_not_on_the_command_line() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ctx = test_ctx(
-            std::path::PathBuf::from("/bin/true"),
-            dir.path().to_path_buf(),
-        );
+        let mut ctx = test_ctx("/bin/true".into(), dir.path().to_path_buf());
         ctx.egress_proxy = Some("http://sp:secret@127.0.0.1:4321".into());
         ctx.default_model = Some("gemini-4-carbon-low".into());
-
-        let req = native_req("hello");
-        let cmd = build_command(&ctx, &req, dir.path(), None).unwrap();
+        let cmd = build_command(&ctx, &native_req("hello"), dir.path(), None);
         let args: Vec<String> = cmd
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(args.contains(&"--disable-slash-commands".to_string()));
-        assert!(args.windows(2).any(|w| w == ["--output-format", "json"]));
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--model", "gemini-4-carbon-low"])
-        );
-        assert!(args.windows(2).any(|w| w == ["-p", "hello"]));
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--agent", super::super::AGY_AGENT])
-        );
+        for pair in [
+            ["--agent", super::super::AGY_AGENT],
+            ["--input-format", "stream-json"],
+            ["--output-format", "stream-json"],
+            ["--model", "gemini-4-carbon-low"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?}");
+        }
+        assert!(args.contains(&"--no-server".to_string()));
+        assert!(!args.iter().any(|a| a.contains("hello")));
         let settings: Value =
             serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
                 .unwrap();
+        assert_eq!(settings["permissions"]["allow"], json!(["mcp(worker/*)"]));
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         for tool in [
             "read_file",
@@ -392,204 +433,65 @@ mod tests {
         ] {
             assert!(deny.contains(&Value::from(format!("{tool}(*)"))), "{tool}");
         }
-        assert_eq!(settings["permissions"].get("allow"), None);
-
-        let envs: BTreeMap<String, String> = cmd
+        let proxy = cmd
             .as_std()
             .get_envs()
-            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
-            .collect();
+            .find(|(name, _)| *name == "HTTPS_PROXY");
         assert_eq!(
-            envs.get("HTTPS_PROXY").map(String::as_str),
+            proxy.unwrap().1.unwrap().to_str(),
             Some("http://sp:secret@127.0.0.1:4321")
         );
-
-        let oversized = native_req(&"a".repeat(super::super::MAX_ARGV_ELEMENT_BYTES + 1));
-        assert!(build_command(&ctx, &oversized, dir.path(), None).is_err());
     }
 
     #[test]
-    fn parse_native_usage_handles_valid_nested_and_broken_inputs() {
-        let valid = br#"{"status":"SUCCESS","response":"OK","usage":{"input_tokens":10,"output_tokens":2,"thinking_tokens":4,"cache_read_tokens":1,"cache_creation_tokens":3,"total_tokens":20}}"#;
-        let cu = parse_native_usage(valid).expect("valid JSON usage must parse");
-        assert_eq!(cu.input_tokens, Some(14));
-        assert_eq!(cu.cached_input_tokens, Some(1));
-        assert_eq!(cu.cache_write_tokens, Some(3));
-        assert_eq!(cu.output_tokens, Some(6));
-        assert_eq!(cu.reasoning_tokens, Some(4));
-
-        let nested = br#"{"result":{"usage":{"input_tokens":5,"output_tokens":7}}}"#;
-        let cu_nested = parse_native_usage(nested).expect("nested result.usage must parse");
-        assert_eq!(cu_nested.input_tokens, Some(5));
-        assert_eq!(cu_nested.output_tokens, Some(7));
-
-        assert!(parse_native_usage(b"{\"usage\":").is_none());
-        assert!(parse_native_usage(b"\xff\xfe\x00not-json").is_none());
-        assert!(parse_native_usage(b"{\"status\":\"SUCCESS\"}").is_none());
-        assert!(parse_native_usage(b"{\"usage\":{}}").is_none());
-    }
-
-    #[tokio::test]
-    async fn streams_binary_invalid_utf8_nul_no_newline_over_1mib_on_both_streams() {
+    fn the_worker_is_the_only_tool_server_and_its_token_is_private() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime_dir = dir.path().join("run");
-        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let cwd = prepare_agy_cwd(dir.path()).unwrap();
+        let file = cwd.join(".agents/mcp_config.json");
+        let mut ctx = test_ctx("/bin/true".into(), dir.path().to_path_buf());
+        let mut req = native_req("hello");
+        write_tool_config(&ctx, &req, &cwd).unwrap();
+        assert!(!file.exists());
 
-        let len = 1024 * 1024 + 131_077;
-        let mut expected_out = Vec::with_capacity(len);
-        let mut expected_err = Vec::with_capacity(len);
-        for i in 0..len {
-            // Mix NUL bytes, invalid UTF-8 lead/continuation bytes, and arbitrary bytes; end without '\n'.
-            expected_out.push(match i % 7 {
-                0 => 0x00,
-                1 => 0xff,
-                2 => 0xfe,
-                3 => 0x80,
-                _ => ((i * 31) & 0xff) as u8,
-            });
-            expected_err.push(match i % 5 {
-                0 => 0xff,
-                1 => 0x00,
-                2 => 0xc3,
-                _ => ((i * 17 + 9) & 0xff) as u8,
-            });
-        }
-        *expected_out.last_mut().unwrap() = 0xff;
-        *expected_err.last_mut().unwrap() = 0x00;
-
-        let out_file = dir.path().join("stdout.bin");
-        let err_file = dir.path().join("stderr.bin");
-        std::fs::write(&out_file, &expected_out).unwrap();
-        std::fs::write(&err_file, &expected_err).unwrap();
-
-        let fake_agy = dir.path().join("fake-agy-bin.sh");
-        let script = format!(
-            "#!/bin/sh\ncat \"{out}\" &\np1=$!\ncat \"{err}\" >&2 &\np2=$!\nwait \"$p1\" && wait \"$p2\"\n",
-            out = out_file.display(),
-            err = err_file.display(),
-        );
-        std::fs::write(&fake_agy, script).unwrap();
-        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let ctx = test_ctx(fake_agy, runtime_dir);
-        let req = native_req("stream binary");
-        let (tx, mut rx) = crate::cli::frame_channel(64);
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let latest = Arc::new(Mutex::new(None));
-
-        let drain = tokio::spawn(async move {
-            let mut got_out = Vec::new();
-            let mut got_err = Vec::new();
-            let mut max_frame_bytes = 0usize;
-            while let Some(outbound) = rx.recv().await {
-                let OutboundFrame::Frame(frame) = outbound else {
-                    panic!("unexpected pre-encoded frame");
-                };
-                let encoded = symbiotic_harness::encode_ndjson_line(&frame).unwrap();
-                max_frame_bytes = max_frame_bytes.max(encoded.len());
-                match frame {
-                    ServerFrame::Stdout { data } => got_out.extend_from_slice(&data),
-                    ServerFrame::Stderr { data } => got_err.extend_from_slice(&data),
-                    other => panic!("unexpected frame in native driver: {other:?}"),
-                }
-            }
-            (got_out, got_err, max_frame_bytes)
+        ctx.mcp_endpoint = Some(crate::cli::mcp_relay::McpEndpoint {
+            url: "http://127.0.0.1:9999/mcp".into(),
+            bearer_token: "tok".into(),
         });
-
-        let outcome = run(&ctx, &req, tx, cancel_rx, latest).await.unwrap();
-        let (got_out, got_err, max_frame_bytes) = drain.await.unwrap();
-
-        assert_eq!(got_out, expected_out);
-        assert_eq!(got_err, expected_err);
-        assert!(
-            max_frame_bytes < MAX_NDJSON_FRAME_BYTES / 16,
-            "chunk frame must stay well below MAX_NDJSON_FRAME_BYTES, got {max_frame_bytes}"
-        );
+        req.mcp_tools = vec!["read_file".into()];
+        write_tool_config(&ctx, &req, &cwd).unwrap();
+        let config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(
-            outcome.native_exit,
-            Some(NativeExit {
-                code: Some(0),
-                signal: None,
-            })
+            config,
+            json!({ "mcpServers": { "worker": {
+                "serverUrl": "http://127.0.0.1:9999/mcp",
+                "headers": { "Authorization": "Bearer tok" },
+                "tools": { "read_file": { "eager": true } },
+            }}})
         );
-        assert!(
-            outcome.cli_usage.is_empty(),
-            "output exceeding usage capture bound must leave usage unknown"
-        );
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
-    #[tokio::test]
-    async fn preserves_exit_codes_and_signal_termination_as_normal_outcomes() {
-        let dir = tempfile::tempdir().unwrap();
-        for exit_code in [0, 1, 42] {
-            let runtime_dir = dir.path().join(format!("run-exit-{exit_code}"));
-            std::fs::create_dir_all(&runtime_dir).unwrap();
-            let fake_agy = dir.path().join(format!("fake-exit-{exit_code}.sh"));
-            std::fs::write(&fake_agy, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
-            std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    const ID: &str = "0a1088e4-711e-421f-9f26-ca8b2c2c0283";
 
-            let ctx = test_ctx(fake_agy, runtime_dir);
-            let (tx, mut rx) = crate::cli::frame_channel(16);
-            let (_cancel_tx, cancel_rx) = watch::channel(false);
-            let latest = Arc::new(Mutex::new(None));
-            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-            let outcome = run(&ctx, &native_req("exit"), tx, cancel_rx, latest)
-                .await
-                .expect("non-zero exit must be a normal outcome in native mode");
-            drain.await.unwrap();
-            assert_eq!(
-                outcome.native_exit,
-                Some(NativeExit {
-                    code: Some(exit_code),
-                    signal: None,
-                })
-            );
-        }
-
-        let runtime_dir = dir.path().join("run-signal");
-        std::fs::create_dir_all(&runtime_dir).unwrap();
-        let fake_sig = dir.path().join("fake-signal.sh");
-        std::fs::write(&fake_sig, "#!/bin/sh\nkill -KILL $$\n").unwrap();
-        std::fs::set_permissions(&fake_sig, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let ctx = test_ctx(fake_sig, runtime_dir);
-        let (tx, mut rx) = crate::cli::frame_channel(16);
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let latest = Arc::new(Mutex::new(None));
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-        let outcome = run(&ctx, &native_req("signal"), tx, cancel_rx, latest)
-            .await
-            .expect("signal termination must be a normal outcome in native mode");
-        drain.await.unwrap();
-        assert_eq!(
-            outcome.native_exit,
-            Some(NativeExit {
-                code: None,
-                signal: Some(libc::SIGKILL),
-            })
-        );
+    /// The lines of a real call with one tool, shortened. The last line holds the sum of both steps.
+    fn output_lines() -> [String; 4] {
+        let step = |input: u32, output: u32| {
+            format!(
+                r#"{{"event":"step_update","step_update":{{"conversation_id":"{ID}","state":"DONE","usage":{{"input_tokens":{input},"output_tokens":{output}}}}}}}"#
+            )
+        };
+        [
+            format!(r#"{{"event":"init","conversation_id":"{ID}","init":{{"cwd":"/work"}}}}"#),
+            step(843, 92),
+            step(2464, 28),
+            format!(
+                r#"{{"event":"result","result":{{"conversation_id":"{ID}","status":"SUCCESS","response":"OK","usage":{{"input_tokens":3307,"output_tokens":120}}}}}}"#
+            ),
+        ]
     }
 
-    #[tokio::test]
-    async fn records_usage_from_valid_json_and_ignores_broken_json() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // 1. Valid JSON: usage recorded in DriverOutcome.cli_usage, raw bytes unchanged, no Usage frame sent.
-        let valid_payload = br#"{"status":"SUCCESS","response":"hi","usage":{"input_tokens":12,"output_tokens":5,"thinking_tokens":3,"cache_read_tokens":2,"total_tokens":22}}"#;
-        let valid_file = dir.path().join("valid.json");
-        std::fs::write(&valid_file, valid_payload).unwrap();
-        let fake_valid = dir.path().join("fake-valid.sh");
-        std::fs::write(
-            &fake_valid,
-            format!("#!/bin/sh\ncat \"{}\"\n", valid_file.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_valid, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let rt_valid = dir.path().join("rt-valid");
-        std::fs::create_dir_all(&rt_valid).unwrap();
+    async fn call(ctx: &DriverContext, prompt: &str) -> (DriverOutcome, Vec<u8>) {
         let (tx, mut rx) = crate::cli::frame_channel(16);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let drain = tokio::spawn(async move {
@@ -602,67 +504,85 @@ mod tests {
             }
             out
         });
-        let outcome = run(
-            &test_ctx(fake_valid, rt_valid),
-            &native_req("valid"),
-            tx,
-            cancel_rx,
-            Arc::new(Mutex::new(None)),
-        )
-        .await
-        .unwrap();
-        let got_valid = drain.await.unwrap();
-        assert_eq!(got_valid, valid_payload);
-        assert_eq!(outcome.cli_usage.input_tokens, Some(14));
-        assert_eq!(outcome.cli_usage.cached_input_tokens, Some(2));
-        assert_eq!(outcome.cli_usage.output_tokens, Some(8));
-        assert_eq!(outcome.cli_usage.reasoning_tokens, Some(3));
+        let outcome = run(ctx, &native_req(prompt), tx, cancel_rx, Default::default())
+            .await
+            .unwrap();
+        (outcome, drain.await.unwrap())
+    }
 
-        // 2. Broken JSON: caller still receives exact bytes and exit 0, usage stays empty/unknown.
-        let broken_payload = b"{\"usage\": {broken\x00\xff";
-        let broken_file = dir.path().join("broken.bin");
-        std::fs::write(&broken_file, broken_payload).unwrap();
-        let fake_broken = dir.path().join("fake-broken.sh");
-        std::fs::write(
-            &fake_broken,
-            format!("#!/bin/sh\ncat \"{}\"\n", broken_file.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_broken, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let rt_broken = dir.path().join("rt-broken");
-        std::fs::create_dir_all(&rt_broken).unwrap();
-        let (tx2, mut rx2) = crate::cli::frame_channel(16);
-        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
-        let drain2 = tokio::spawn(async move {
-            let mut out = Vec::new();
-            while let Some(OutboundFrame::Frame(frame)) = rx2.recv().await {
-                match frame {
-                    ServerFrame::Stdout { data } => out.extend_from_slice(&data),
-                    other => panic!("unexpected frame: {other:?}"),
-                }
-            }
-            out
-        });
-        let outcome2 = run(
-            &test_ctx(fake_broken, rt_broken),
-            &native_req("broken"),
-            tx2,
-            cancel_rx2,
-            Arc::new(Mutex::new(None)),
-        )
-        .await
-        .unwrap();
-        let got_broken = drain2.await.unwrap();
-        assert_eq!(got_broken, broken_payload);
-        assert_eq!(
-            outcome2.native_exit,
-            Some(NativeExit {
-                code: Some(0),
-                signal: None,
-            })
+    #[tokio::test]
+    async fn the_whole_prompt_arrives_and_the_final_line_gives_the_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = "a \"quoted\" line\n".repeat(9_000);
+        let output = output_lines().join("\n");
+        let script = format!(
+            "cat > '{}'\ncat <<'END'\n{output}\nEND",
+            dir.path().join("prompt.json").display()
         );
-        assert!(outcome2.cli_usage.is_empty());
+        let runtime_dir = dir.path().join("run");
+        let ctx = test_ctx(program(dir.path(), &script), runtime_dir);
+        let (outcome, got) = call(&ctx, &prompt).await;
+        assert_eq!(got, format!("{output}\n").as_bytes());
+        assert_eq!(outcome.cli_usage.input_tokens, Some(3307));
+        assert_eq!(outcome.cli_usage.output_tokens, Some(120));
+        let sent: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("prompt.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            sent,
+            json!({ "event": "user", "message": { "content": prompt } })
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_and_very_long_lines_reach_the_caller_and_leave_the_usage_unknown() {
+        for output in [
+            b"{\"usage\": {broken\x00\xff".to_vec(),
+            [
+                br#"{"event":"result","result":{"usage":{"input_tokens":1},"response":""#.to_vec(),
+                vec![b'x'; MAX_READ_LINE_BYTES],
+                br#""}}"#.to_vec(),
+            ]
+            .concat(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("output");
+            std::fs::write(&file, &output).unwrap();
+            let fake_agy = program(dir.path(), &format!("cat '{}'", file.display()));
+            let ctx = test_ctx(fake_agy, dir.path().join("run"));
+            let (outcome, got) = call(&ctx, "hello").await;
+            assert!(got == output);
+            assert!(outcome.cli_usage.is_empty());
+            assert_eq!(outcome.native_exit.unwrap().code, Some(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_keeps_its_usage_and_leaves_no_session_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let data = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(data.join("conversations")).unwrap();
+        let session = data.join(format!("conversations/{ID}.db"));
+        let script = format!(
+            "echo code > '{}'\ncat <<'END'\n{}\nEND\nsleep 30",
+            session.display(),
+            output_lines()[..3].join("\n"),
+        );
+        let mut ctx = test_ctx(program(dir.path(), &script), dir.path().join("run"));
+        ctx.home_dir = Some(home);
+        let (tx, mut rx) = crate::cli::frame_channel(16);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let latest: LatestUsage = Default::default();
+        let request = native_req("hang");
+        tokio::select! {
+            _ = run(&ctx, &request, tx, cancel_rx, latest.clone()) => panic!("the call ended"),
+            _ = rx.recv() => {}
+        }
+        let usage = latest.lock().unwrap().clone().unwrap();
+        assert_eq!(usage.input_tokens, Some(3307));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!session.exists());
     }
 
     #[tokio::test]

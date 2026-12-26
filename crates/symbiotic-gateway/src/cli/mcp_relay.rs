@@ -348,7 +348,8 @@ fn refuse_long_answer(body: &mut Value, limit: usize) {
     }
     let text = format!(
         "This answer has {bytes} bytes and was not passed on. At most {limit} bytes fit into one answer. \
-         Ask again for a smaller part, for example fewer lines, and then for the rest."
+         The call itself has run. Ask again for a smaller part, for example fewer lines, and then for the rest. \
+         Do not repeat a command that changes something: write its output to a file and read that in parts."
     );
     body["result"] = serde_json::json!({
         "isError": true,

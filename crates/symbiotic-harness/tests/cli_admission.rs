@@ -539,278 +539,202 @@ async fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non
     }
 }
 
+/// A gateway that answers every call with the same frames, or refuses it with a reason when there are none. It
+/// sends the final frame only after the caller has answered each tool request, and returns those answers.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn harness_binary_native_mode_streams_raw_bytes_exit_codes_and_gateway_errors() {
-    use bytes::Bytes;
-    use futures_util::stream::poll_fn;
-    use http_body_util::StreamBody;
-    use hyper::{
-        Request, Response, StatusCode,
-        body::{Frame, Incoming},
-        service::service_fn,
-    };
+async fn answer_one_call(
+    listener: tokio::net::UnixListener,
+    frames: Vec<symbiotic_harness::protocol::ServerFrame>,
+) -> Vec<serde_json::Value> {
+    use hyper::{Response, body::Frame, service::service_fn};
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use std::time::Duration;
-    use symbiotic_harness::{
-        NATIVE_GATEWAY_ERROR_EXIT_CODE, encode_ndjson_line,
-        ndjson::NdjsonReader,
-        protocol::{ClientFrame, MAX_NDJSON_FRAME_BYTES, Mode, ServerFrame},
-    };
-    use tokio::{net::UnixListener, sync::mpsc};
+    use symbiotic_harness::{encode_ndjson_line, ndjson::NdjsonReader, protocol};
 
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("native.sock");
-    let listener = UnixListener::bind(&sock).unwrap();
-
-    let expected_stdout: Vec<u8> = vec![0x00, 0xff, 0xfe, 0x80, b'o', b'u', b't', 0x00, 0xc3];
-    let expected_stderr: Vec<u8> = vec![0x80, 0x00, b'e', b'r', b'r', 0xff];
-    let srv_stdout = expected_stdout.clone();
-    let srv_stderr = expected_stderr.clone();
-
-    let server_task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let out_bytes = srv_stdout.clone();
-            let err_bytes = srv_stderr.clone();
+    let (answered, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let (stream, _) = listener.accept().await.unwrap();
+    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+        let (frames, answered) = (frames.clone(), answered.clone());
+        async move {
+            let mut reader =
+                NdjsonReader::new(request.into_body(), protocol::MAX_NDJSON_FRAME_BYTES);
+            let invoke = reader.next_line().await.unwrap().unwrap();
+            assert!(invoke.contains(r#""mode":"native""#), "{invoke}");
+            let mut response = Response::builder();
+            if frames.is_empty() {
+                response = response
+                    .status(503)
+                    .header(protocol::ERROR, "gateway_stopping");
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
             tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let out_bytes = out_bytes.clone();
-                    let err_bytes = err_bytes.clone();
-                    async move {
-                        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
-                        let mut reader = NdjsonReader::new(req.into_body(), MAX_NDJSON_FRAME_BYTES);
-                        let mut status = StatusCode::OK;
-                        let mut err_header: Option<&'static str> = None;
-
-                        if let Some(line) = reader.next_line().await.ok().flatten() {
-                            let frame: ClientFrame = serde_json::from_str(&line).unwrap();
-                            let ClientFrame::Invoke(invoke) = frame else {
-                                panic!("expected ClientFrame::Invoke, got {frame:?}");
-                            };
-                            assert_eq!(invoke.mode, Mode::Native);
-
-                            if invoke.prompt == "http-refusal" {
-                                status = StatusCode::SERVICE_UNAVAILABLE;
-                                err_header = Some("gateway_stopping");
-                                drop(tx);
-                            } else {
-                                tokio::spawn(async move {
-                                    let send = |f: ServerFrame| encode_ndjson_line(&f).unwrap();
-                                    match invoke.prompt.as_str() {
-                                        "binary-ok" => {
-                                            let _ = tx
-                                                .send(send(ServerFrame::Started {
-                                                    run_id: "r-bin".into(),
-                                                    family: "agy".into(),
-                                                    account_id: "a1".into(),
-                                                    driver: "agy-native".into(),
-                                                }))
-                                                .await;
-                                            let _ = tx
-                                                .send(send(ServerFrame::Stdout {
-                                                    data: out_bytes[..4].to_vec(),
-                                                }))
-                                                .await;
-                                            let _ = tx
-                                                .send(send(ServerFrame::Stderr {
-                                                    data: err_bytes[..3].to_vec(),
-                                                }))
-                                                .await;
-                                            let _ = tx
-                                                .send(send(ServerFrame::Stdout {
-                                                    data: out_bytes[4..].to_vec(),
-                                                }))
-                                                .await;
-                                            let _ = tx
-                                                .send(send(ServerFrame::Stderr {
-                                                    data: err_bytes[3..].to_vec(),
-                                                }))
-                                                .await;
-                                            let _ = tx
-                                                .send(send(ServerFrame::Exit {
-                                                    code: Some(0),
-                                                    signal: None,
-                                                }))
-                                                .await;
-                                        }
-                                        "exit-1" => {
-                                            let _ = tx
-                                                .send(send(ServerFrame::Started {
-                                                    run_id: "r-1".into(),
-                                                    family: "agy".into(),
-                                                    account_id: "a1".into(),
-                                                    driver: "agy-native".into(),
-                                                }))
-                                                .await;
-                                            let _ = tx
-                                                .send(send(ServerFrame::Exit {
-                                                    code: Some(1),
-                                                    signal: None,
-                                                }))
-                                                .await;
-                                        }
-                                        "exit-42" => {
-                                            let _ = tx
-                                                .send(send(ServerFrame::Started {
-                                                    run_id: "r-42".into(),
-                                                    family: "agy".into(),
-                                                    account_id: "a1".into(),
-                                                    driver: "agy-native".into(),
-                                                }))
-                                                .await;
-                                            let _ = tx
-                                                .send(send(ServerFrame::Exit {
-                                                    code: Some(42),
-                                                    signal: None,
-                                                }))
-                                                .await;
-                                        }
-                                        "signal-9" => {
-                                            let _ = tx
-                                                .send(send(ServerFrame::Started {
-                                                    run_id: "r-sig".into(),
-                                                    family: "agy".into(),
-                                                    account_id: "a1".into(),
-                                                    driver: "agy-native".into(),
-                                                }))
-                                                .await;
-                                            let _ = tx
-                                                .send(send(ServerFrame::Exit {
-                                                    code: None,
-                                                    signal: Some(9),
-                                                }))
-                                                .await;
-                                        }
-                                        "gateway-err" => {
-                                            let _ = tx
-                                                .send(send(ServerFrame::Error {
-                                                    code: "account_unavailable".into(),
-                                                    message: "all accounts busy".into(),
-                                                }))
-                                                .await;
-                                        }
-                                        other => panic!("unexpected prompt {other}"),
-                                    }
-                                });
-                            }
-                        } else {
-                            status = StatusCode::BAD_REQUEST;
-                            drop(tx);
-                        }
-
-                        let body =
-                            poll_fn(move |cx| match rx.poll_recv(cx) {
-                                std::task::Poll::Ready(Some(b)) => std::task::Poll::Ready(Some(
-                                    Ok::<_, std::io::Error>(Frame::data(b)),
-                                )),
-                                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-                                std::task::Poll::Pending => std::task::Poll::Pending,
-                            });
-                        let mut resp = Response::new(StreamBody::new(body));
-                        *resp.status_mut() = status;
-                        if let Some(reason) = err_header {
-                            resp.headers_mut().insert(
-                                symbiotic_harness::protocol::ERROR,
-                                hyper::header::HeaderValue::from_static(reason),
-                            );
-                        }
-                        Ok::<_, hyper::Error>(resp)
+                for frame in frames {
+                    let is_request = matches!(frame, protocol::ServerFrame::McpRequest { .. });
+                    let _ = tx.send(encode_ndjson_line(&frame).unwrap()).await;
+                    if is_request && let Ok(Some(line)) = reader.next_line().await {
+                        let _ = answered.send(serde_json::from_str(&line).unwrap());
                     }
-                });
-                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
+                }
             });
+            let body = futures_util::stream::poll_fn(move |cx| {
+                rx.poll_recv(cx)
+                    .map(|line| line.map(|line| Ok::<_, std::io::Error>(Frame::data(line))))
+            });
+            Ok::<_, hyper::Error>(
+                response
+                    .body(http_body_util::StreamBody::new(body))
+                    .unwrap(),
+            )
         }
     });
+    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+    let mut seen = Vec::new();
+    while let Ok(answer) = answers.try_recv() {
+        seen.push(answer);
+    }
+    seen
+}
 
-    let bin = env!("CARGO_BIN_EXE_symbiotic-harness");
-    let run_native = |prompt: &str, extra: &[&str]| {
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.args([
-            "run",
-            "--socket",
-            sock.to_str().unwrap(),
-            "--family",
-            "agy",
-            "--mode",
-            "native",
-            "--prompt",
-            prompt,
-        ]);
-        cmd.args(extra);
-        async move {
-            tokio::time::timeout(Duration::from_secs(10), cmd.output())
-                .await
-                .expect("symbiotic-harness native run timed out")
-                .unwrap()
-        }
+/// Run the program in native mode against `answer_one_call`.
+#[cfg(unix)]
+async fn run_native(
+    frames: Vec<symbiotic_harness::protocol::ServerFrame>,
+    extra: &[&str],
+) -> (std::process::Output, Vec<serde_json::Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("native.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(answer_one_call(listener, frames));
+    let mut program = tokio::process::Command::new(env!("CARGO_BIN_EXE_symbiotic-harness"));
+    program.arg("run").arg("--socket").arg(&socket);
+    program.args(["--family", "agy", "--mode", "native", "--prompt", "hi"]);
+    let limit = std::time::Duration::from_secs(10);
+    let output = tokio::time::timeout(limit, program.args(extra).output())
+        .await
+        .expect("the program did not end")
+        .unwrap();
+    // This ends a server that the program never called.
+    let _ = tokio::net::UnixStream::connect(&socket).await;
+    (output, server.await.unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_mode_passes_on_output_and_exit_code_and_keeps_its_own_errors_apart() {
+    use symbiotic_harness::protocol::ServerFrame::{Error, Exit, Stderr, Stdout};
+
+    let exit = |code, signal| Exit { code, signal };
+    let raw = vec![
+        Stdout {
+            data: vec![0, 0xff, 0xfe, b'o'],
+        },
+        Stderr {
+            data: vec![0x80, 0, b'e'],
+        },
+        Stdout {
+            data: vec![b'u', 0, 0xc3],
+        },
+        Stderr { data: vec![0xff] },
+        exit(Some(0), None),
+    ];
+    let busy = Error {
+        code: "account_unavailable".into(),
+        message: "all accounts busy".into(),
     };
-
-    // 1. Raw stdout/stderr with invalid UTF-8, NUL bytes, no final newline; nothing added to stdout.
-    let out_bin = run_native("binary-ok", &[]).await;
-    assert_eq!(out_bin.status.code(), Some(0));
-    assert_eq!(out_bin.stdout, expected_stdout);
-    assert_eq!(out_bin.stderr, expected_stderr);
-
-    // 2. Non-zero exit codes 1 and 42 arrive unchanged with empty stdout/stderr.
-    let out_1 = run_native("exit-1", &[]).await;
-    assert_eq!(out_1.status.code(), Some(1));
-    assert!(out_1.stdout.is_empty());
-    assert!(out_1.stderr.is_empty());
-
-    let out_42 = run_native("exit-42", &[]).await;
-    assert_eq!(out_42.status.code(), Some(42));
-    assert!(out_42.stdout.is_empty());
-    assert!(out_42.stderr.is_empty());
-
-    // 3. Signal termination maps to 128 + signal (128 + 9 = 137).
-    let out_sig = run_native("signal-9", &[]).await;
-    assert_eq!(out_sig.status.code(), Some(128 + 9));
-    assert!(out_sig.stdout.is_empty());
-    assert!(out_sig.stderr.is_empty());
-
-    // 4. Gateway error before program starts goes to stderr, adds nothing to stdout, pins exit 125.
-    let out_err = run_native("gateway-err", &[]).await;
-    assert_eq!(
-        out_err.status.code(),
-        Some(i32::from(NATIVE_GATEWAY_ERROR_EXIT_CODE))
+    let own = i32::from(symbiotic_harness::NATIVE_GATEWAY_ERROR_EXIT_CODE);
+    // The frames, more switches, and the program's exit code, output and error text.
+    type Case<'a> = (
+        Vec<symbiotic_harness::protocol::ServerFrame>,
+        &'a [&'a str],
+        i32,
+        &'a [u8],
+        &'a [u8],
     );
-    assert!(out_err.stdout.is_empty());
-    let stderr_err = String::from_utf8_lossy(&out_err.stderr);
-    assert!(
-        stderr_err.contains("account_unavailable"),
-        "expected gateway error on stderr, got: {stderr_err}"
-    );
+    let cases: [Case; 7] = [
+        (
+            raw.clone(),
+            &[],
+            0,
+            &[0, 0xff, 0xfe, b'o', b'u', 0, 0xc3],
+            &[0x80, 0, b'e', 0xff],
+        ),
+        (vec![exit(Some(42), None)], &[], 42, b"", b""),
+        (vec![exit(None, Some(9))], &[], 128 + 9, b"", b""),
+        (vec![busy], &[], own, b"", b"account_unavailable"),
+        (vec![], &[], own, b"", b"gateway_stopping"),
+        (
+            raw.clone(),
+            &["--json"],
+            own,
+            b"",
+            b"native mode takes no --json",
+        ),
+        (
+            raw,
+            &["--allow-shell"],
+            own,
+            b"",
+            b"--allow-shell requires --workspace",
+        ),
+    ];
+    for (frames, extra, code, stdout, stderr) in cases {
+        let (output, _) = run_native(frames, extra).await;
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{text}");
+        assert_eq!(output.stdout, stdout, "{text}");
+        if code == own {
+            assert!(
+                text.contains(std::str::from_utf8(stderr).unwrap()),
+                "{text}"
+            );
+        } else {
+            assert_eq!(output.stderr, stderr);
+        }
+    }
+}
 
-    // 5. HTTP-level pre-start refusal also goes to stderr and pins exit 125.
-    let out_http = run_native("http-refusal", &[]).await;
-    assert_eq!(
-        out_http.status.code(),
-        Some(i32::from(NATIVE_GATEWAY_ERROR_EXIT_CODE))
-    );
-    assert!(out_http.stdout.is_empty());
-    let stderr_http = String::from_utf8_lossy(&out_http.stderr);
-    assert!(
-        stderr_http.contains("gateway_stopping"),
-        "expected HTTP refusal on stderr, got: {stderr_http}"
-    );
+#[cfg(unix)]
+#[tokio::test]
+async fn native_mode_answers_tool_requests_from_the_workspace() {
+    use symbiotic_harness::protocol::ServerFrame::{Exit, McpRequest};
 
-    // 6. --json is rejected in native mode with empty stdout and pinned exit 125.
-    let out_json = run_native("binary-ok", &["--json"]).await;
-    assert_eq!(
-        out_json.status.code(),
-        Some(i32::from(NATIVE_GATEWAY_ERROR_EXIT_CODE))
-    );
-    assert!(out_json.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&out_json.stderr).contains("takes neither --json"),
-        "expected --json rejection on stderr"
-    );
-
-    server_task.abort();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "marker 7391").unwrap();
+    let folder = workspace.path().to_str().unwrap();
+    let request = |tool: &str, arguments: serde_json::Value| McpRequest {
+        id: tool.into(),
+        body: serde_json::json!({
+            "jsonrpc": "2.0", "id": tool, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }),
+    };
+    let frames = vec![
+        request("read_file", serde_json::json!({ "path": "note.txt" })),
+        request(
+            "run_command",
+            serde_json::json!({ "command": "cat note.txt" }),
+        ),
+        Exit {
+            code: Some(0),
+            signal: None,
+        },
+    ];
+    for (extra, commands_run) in [
+        (vec!["--workspace", folder], false),
+        (vec!["--workspace", folder, "--allow-shell"], true),
+    ] {
+        let (output, answers) = run_native(frames.clone(), &extra).await;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        let texts: Vec<String> = answers.iter().map(ToString::to_string).collect();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("marker 7391"), "{}", texts[0]);
+        assert_eq!(
+            texts[1].contains("marker 7391"),
+            commands_run,
+            "{}",
+            texts[1]
+        );
+    }
 }

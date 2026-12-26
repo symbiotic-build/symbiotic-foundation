@@ -48,7 +48,7 @@ async fn execute(
 ) -> symbiotic_harness::Result<Outcome> {
     use std::{env, ffi::OsString, path::PathBuf};
     use symbiotic_harness::{
-        HarnessClient, HarnessError,
+        HarnessClient, HarnessError, WorkerMcpServer, WorkspaceJail,
         protocol::{InvokeRequest, MAX_NDJSON_FRAME_BYTES, MAX_PROMPT_BYTES, Mode},
     };
 
@@ -141,9 +141,14 @@ async fn execute(
     }
 
     let socket = socket.ok_or_else(|| HarnessError::InvalidInput("--socket is required".into()))?;
-    if *mode == Mode::Native && (json_out || workspace.is_some()) {
+    if *mode == Mode::Native && json_out {
         return Err(HarnessError::InvalidInput(
-            "native mode takes neither --json nor --workspace".into(),
+            "native mode takes no --json".into(),
+        ));
+    }
+    if allow_shell && workspace.is_none() {
+        return Err(HarnessError::InvalidInput(
+            "--allow-shell requires --workspace".into(),
         ));
     }
     let family = family.ok_or_else(|| HarnessError::InvalidInput("--family is required".into()))?;
@@ -203,10 +208,15 @@ async fn execute(
         mcp_tools: vec![],
     };
     if *mode == Mode::Native {
+        let worker = workspace
+            .map(WorkspaceJail::new)
+            .transpose()?
+            .map(|jail| WorkerMcpServer::with_shell(jail, allow_shell));
         let exit = HarnessClient::invoke_native_until(
             &socket,
             run_id.as_deref(),
             request,
+            worker,
             std::io::stdout(),
             std::io::stderr(),
             cancel,
@@ -261,6 +271,6 @@ fn read_bounded_utf8_file(
 #[cfg(unix)]
 fn print_usage() {
     eprintln!(
-        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless|native] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--allow-shell] [--json]\n  symbiotic-harness --version"
+        "Usage:\n  symbiotic-harness run --socket <path> --workspace <dir> --family <name> [--model <m>] [--mode mcp-bridge|stateless] (--prompt <text> | --prompt-file <path>) [--system-prompt-append <text>] [--json-schema <file>] [--run-id <id>] [--timeout-secs <n>] [--allow-shell] [--json]\n  symbiotic-harness run --mode native --socket <path> [--workspace <dir> [--allow-shell]] --family <name> (as above, without --json)\n  symbiotic-harness --version"
     );
 }

@@ -219,7 +219,7 @@ async fn gateway_cli_stalled_initial_upload_times_out_and_releases_connection_pe
     fs::write(
         &fake_agy,
         format!(
-            "#!/bin/sh\necho ran >> \"{}\"\ncase \"$*\" in\n  *slow-sibling*)\n    : > \"{}\"\n    n=0\n    while [ ! -f \"{}\" ] && [ \"$n\" -lt 200 ]; do\n      sleep 0.05\n      n=$((n + 1))\n    done\n    pad=$(head -c 163840 /dev/zero | tr '\\0' 'S')\n    printf '%s\\n' \"{{\\\"event\\\":\\\"result\\\",\\\"result\\\":{{\\\"status\\\":\\\"SUCCESS\\\",\\\"response\\\":\\\"${{pad}}sibling-ok\\\",\\\"duration_seconds\\\":0.2,\\\"num_turns\\\":1}}}}\"\n    ;;\n  *)\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n    ;;\nesac\n",
+            "#!/bin/sh\necho ran >> \"{}\"\ncase \"$(cat)\" in\n  *slow-sibling*)\n    : > \"{}\"\n    n=0\n    while [ ! -f \"{}\" ] && [ \"$n\" -lt 200 ]; do\n      sleep 0.05\n      n=$((n + 1))\n    done\n    pad=$(head -c 163840 /dev/zero | tr '\\0' 'S')\n    printf '%s\\n' \"{{\\\"event\\\":\\\"result\\\",\\\"result\\\":{{\\\"status\\\":\\\"SUCCESS\\\",\\\"response\\\":\\\"${{pad}}sibling-ok\\\",\\\"duration_seconds\\\":0.2,\\\"num_turns\\\":1}}}}\"\n    ;;\n  *)\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n    ;;\nesac\n",
             invocations_log.display(),
             sibling_ready.display(),
             sibling_release.display(),

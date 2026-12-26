@@ -1,0 +1,8 @@
+--no-server
+--disable-slash-commands
+--agent
+worker-only
+--input-format
+stream-json
+--output-format
+stream-json

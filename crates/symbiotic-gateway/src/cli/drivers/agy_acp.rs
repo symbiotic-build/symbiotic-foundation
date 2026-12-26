@@ -51,8 +51,9 @@ fn give_tools_directly(home: &Path) -> std::io::Result<()> {
     std::fs::File::create(worker).map(drop)
 }
 
-/// Delete what `agy` stored about one session: the task, every tool answer and the model's text. `agy` has no
-/// switch that turns this off, and its ACP server has no call that deletes it. Its login lies in the same folder.
+/// Delete what `agy` stored about one session: the task, every tool answer and the model's text. Its login lies in
+/// the same folder. `agy` has no switch that turns this off, and `agy conversations clean` leaves the folder
+/// `brain/<id>` with every tool answer (1.6.4). The first 80 characters of the task stay in `agy`'s overview.
 async fn forget_session(home: &Path, session_id: &str) -> std::io::Result<()> {
     if uuid::Uuid::parse_str(session_id).is_err() {
         return Err(std::io::Error::other("the session id is not a UUID"));
@@ -63,18 +64,33 @@ async fn forget_session(home: &Path, session_id: &str) -> std::io::Result<()> {
         _ => Ok(()),
     };
     gone(tokio::fs::remove_dir_all(data.join("brain").join(session_id)).await)?;
-    gone(tokio::fs::remove_file(data.join(format!("annotations/{session_id}.pbtxt"))).await)?;
-    for end in ["db", "db-wal", "db-shm"] {
-        gone(tokio::fs::remove_file(data.join(format!("conversations/{session_id}.{end}"))).await)?;
+    for file in [
+        format!("annotations/{session_id}.pbtxt"),
+        format!("presence/{session_id}.lock"),
+        format!("conversations/{session_id}.db"),
+        format!("conversations/{session_id}.db-wal"),
+        format!("conversations/{session_id}.db-shm"),
+    ] {
+        gone(tokio::fs::remove_file(data.join(file)).await)?;
     }
     Ok(())
 }
 
 /// Deletes the stored session when the call ends, also when a time limit drops the call. Keep it before the child
 /// process: the child is then dropped, and so killed, first.
-struct StoredSession {
+pub(crate) struct StoredSession {
     home: Option<PathBuf>,
-    id: Option<String>,
+    pub(crate) id: Option<String>,
+}
+
+impl StoredSession {
+    /// The session has no name yet. Set `id` when `agy` tells it.
+    pub(crate) fn of(ctx: &DriverContext) -> Self {
+        Self {
+            home: ctx.home_dir.clone(),
+            id: None,
+        }
+    }
 }
 
 impl Drop for StoredSession {
@@ -94,12 +110,7 @@ impl Drop for StoredSession {
 }
 
 pub(crate) fn build_command(ctx: &DriverContext, empty_cwd: &Path) -> Command {
-    let binary = if ctx.binary.as_os_str().is_empty() {
-        Path::new("agy")
-    } else {
-        ctx.binary.as_path()
-    };
-    let mut cmd = Command::new(binary);
+    let mut cmd = Command::new(&ctx.binary);
     cmd.args(ARGS.lines())
         .arg("--cli_log_file")
         .arg(ctx.runtime_dir.join("agy-acp.log"));
@@ -133,22 +144,14 @@ pub(crate) async fn run(
     let empty_cwd = prepare_agy_cwd(&ctx.runtime_dir)?;
     let _ = std::fs::File::create(ctx.runtime_dir.join("agy-acp.log"));
 
-    let binary = if ctx.binary.as_os_str().is_empty() {
-        PathBuf::from("agy")
-    } else {
-        ctx.binary.clone()
-    };
     if let Some(home) = &ctx.home_dir {
         give_tools_directly(home).map_err(|e| format!("prepare the worker's tools: {e}"))?;
     }
-    let mut stored = StoredSession {
-        home: ctx.home_dir.clone(),
-        id: None,
-    };
+    let mut stored = StoredSession::of(ctx);
     let mut cmd = build_command(ctx, &empty_cwd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
+        .map_err(|e| format!("spawn {}: {e}", ctx.binary.display()))?;
     let mut stdin = child
         .stdin
         .take()

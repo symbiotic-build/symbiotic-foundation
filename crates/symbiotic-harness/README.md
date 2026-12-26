@@ -47,4 +47,4 @@ Exits `0` only on remote `success` / `end_turn` status, and non-zero on driver f
 
 ## Native Mode (`--mode native`)
 
-With `--mode native`, `symbiotic-harness` forwards the remote CLI's `stdout` and `stderr` bytes unchanged as they arrive, adds nothing to `stdout`, and exits with the remote process's exit code (or `128 + signal` when a signal ended it). Worker MCP tools are not used (`--workspace` is optional and `--json` is rejected). A gateway or local error before the program runs is written to `stderr` and exits with code `125` (`NATIVE_GATEWAY_ERROR_EXIT_CODE`).
+With `--mode native`, `symbiotic-harness` forwards the remote CLI's `stdout` and `stderr` bytes unchanged as they arrive, adds nothing to `stdout`, and exits with the remote process's exit code (or `128 + signal` when a signal ended it). With `--workspace <dir>` the remote program gets the worker tools for that folder, and with `--allow-shell` also `run_command`. Without `--workspace` it has no tools. `--json` is rejected. A gateway or local error before the program runs is written to `stderr` and exits with code `125` (`NATIVE_GATEWAY_ERROR_EXIT_CODE`).

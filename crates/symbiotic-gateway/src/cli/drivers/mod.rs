@@ -234,7 +234,7 @@ pub(crate) fn prepare_agy_cwd(runtime_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&agents).map_err(|e| format!("create agent folder: {e}"))?;
     std::fs::write(agents.join(format!("{AGY_AGENT}.md")), AGY_AGENT_DEFINITION)
         .map_err(|e| format!("write agent: {e}"))?;
-    prepare_empty_cwd(runtime_dir)
+    Ok(runtime_dir.join("empty-cwd"))
 }
 
 /// Write a `0600` private file using the shared `symbiotic-model` atomic private-file writer.
