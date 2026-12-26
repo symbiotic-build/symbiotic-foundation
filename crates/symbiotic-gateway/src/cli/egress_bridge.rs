@@ -7,10 +7,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UnixStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     task::{JoinHandle, JoinSet},
+    time::Instant,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -100,7 +101,11 @@ impl Drop for EgressBridge {
 }
 
 impl EgressBridge {
-    pub(crate) fn start(socket_path: PathBuf, route_label: String) -> Result<Self, String> {
+    pub(crate) fn start(
+        socket_path: PathBuf,
+        route_label: String,
+        exit_places: Arc<Semaphore>,
+    ) -> Result<Self, String> {
         if !valid_route_label(&route_label) {
             return Err("invalid spaceport-egress-route label".into());
         }
@@ -130,6 +135,7 @@ impl EgressBridge {
             Arc::new(socket_path),
             expected_auth,
             Arc::from(route_label),
+            exit_places,
         ));
 
         Ok(Self {
@@ -148,6 +154,7 @@ async fn run_accept_loop(
     socket_path: Arc<PathBuf>,
     expected_auth: Arc<Zeroizing<String>>,
     route_label: Arc<str>,
+    exit_places: Arc<Semaphore>,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_TUNNELS));
     let mut tunnels = JoinSet::new();
@@ -166,7 +173,8 @@ async fn run_accept_loop(
                     Arc::clone(&socket_path),
                     Arc::clone(&expected_auth),
                     Arc::clone(&route_label),
-                            permit,
+                    exit_places.clone(),
+                    permit,
                 ));
             }
             Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
@@ -276,39 +284,35 @@ fn parse_connect_head_at(
     Ok(forwarded_headers)
 }
 
+async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<(Vec<u8>, usize)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut scratch = [0u8; 2048];
+    loop {
+        let prev = buf.len();
+        let limit = (MAX_HEADER_BYTES - prev).min(scratch.len());
+        let n = stream.read(&mut scratch[..limit]).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&scratch[..n]);
+        let start = prev.saturating_sub(3);
+        if let Some(pos) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok((buf, start + pos + 4));
+        }
+    }
+}
+
 async fn handle_connect(
     mut tcp: TcpStream,
     socket_path: Arc<PathBuf>,
     expected_auth: Arc<Zeroizing<String>>,
     route_label: Arc<str>,
+    exit_places: Arc<Semaphore>,
     _permit: OwnedSemaphorePermit,
 ) {
-    let mut buf = Vec::with_capacity(1024);
-    let mut scratch = [0u8; 2048];
-    let ok_read = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
-        loop {
-            let prev_len = buf.len();
-            if prev_len >= MAX_HEADER_BYTES {
-                return Err(());
-            }
-            let Ok(n) = tcp.read(&mut scratch).await else {
-                return Err(());
-            };
-            if n == 0 {
-                return Err(());
-            }
-            if prev_len.saturating_add(n) > MAX_HEADER_BYTES {
-                return Err(());
-            }
-            buf.extend_from_slice(&scratch[..n]);
-            let scan_from = prev_len.saturating_sub(3);
-            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-                return Ok::<usize, ()>(scan_from + rel + 4);
-            }
-        }
-    })
-    .await;
-    let Ok(Ok(header_end)) = ok_read else {
+    let Ok(Ok((mut buf, header_end))) =
+        tokio::time::timeout(HEADER_READ_TIMEOUT, read_head(&mut tcp)).await
+    else {
         let _ = write_http_error(&mut tcp, "400 Bad Request", &[]).await;
         return;
     };
@@ -326,33 +330,164 @@ async fn handle_connect(
         }
     };
 
-    let mut unix = match UnixStream::connect(&*socket_path as &Path).await {
-        Ok(unix) => unix,
-        Err(error) => {
-            tracing::warn!(%error, "unix egress proxy socket unavailable");
-            let _ = write_http_error(&mut tcp, "502 Bad Gateway", &[]).await;
-            return;
+    let mut trailing = buf.split_off(header_end);
+    drop(buf);
+    let mut wait = ExitWait {
+        started: Instant::now(),
+        last_try: None,
+        tries: 0,
+    };
+    let result = {
+        let opening = open_exit(&socket_path, &forwarded_headers, exit_places, &mut wait);
+        tokio::pin!(opening);
+        let mut scratch = [0u8; 2048];
+        loop {
+            let limit = (MAX_HEADER_BYTES - trailing.len()).min(scratch.len());
+            tokio::select! {
+                biased;
+                read = tcp.read(&mut scratch[..limit]), if limit > 0 => {
+                    match read {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => trailing.extend_from_slice(&scratch[..n]),
+                    }
+                }
+                result = &mut opening => break result,
+            }
         }
     };
-    if unix.write_all(forwarded_headers.as_bytes()).await.is_err() {
-        let _ = write_http_error(&mut tcp, "502 Bad Gateway", &[]).await;
-        return;
+    drop(wait);
+    match result {
+        Ok(ExitReply::Tunnel {
+            mut unix,
+            response,
+            _place,
+        }) => {
+            if tcp.write_all(&response).await.is_err() || unix.write_all(&trailing).await.is_err() {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+        }
+        Ok(ExitReply::Refused(response)) => {
+            let _ = tcp.write_all(&response).await;
+        }
+        Ok(ExitReply::Busy) => {
+            let _ = write_http_error(&mut tcp, "503 Service Unavailable", &[]).await;
+        }
+        Err(_) => {
+            let _ = write_http_error(&mut tcp, "502 Bad Gateway", &[]).await;
+        }
     }
-    let trailing = &buf[header_end..];
-    if !trailing.is_empty() && unix.write_all(trailing).await.is_err() {
-        return;
-    }
-    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
 }
 
-#[cfg(test)]
-pub(crate) fn parse_connect_failure(head: &[u8]) -> Option<ConnectFailure> {
+enum ExitReply {
+    Tunnel {
+        unix: UnixStream,
+        response: Vec<u8>,
+        _place: OwnedSemaphorePermit,
+    },
+    Refused(Vec<u8>),
+    Busy,
+}
+
+/// Logs a long wait for the exit. The time that the exit needs to open the last connection does not count.
+struct ExitWait {
+    started: Instant,
+    last_try: Option<Instant>,
+    tries: u32,
+}
+
+impl Drop for ExitWait {
+    fn drop(&mut self) {
+        let waited = self.last_try.unwrap_or_else(Instant::now) - self.started;
+        if waited > Duration::from_secs(1) {
+            tracing::warn!(
+                code = "exit_place_waited",
+                waited_ms = waited.as_millis() as u64,
+                tries = self.tries,
+                "a connection waited for a free place at the exit"
+            );
+        }
+    }
+}
+
+async fn open_exit(
+    path: &Path,
+    head: &str,
+    places: Arc<Semaphore>,
+    wait: &mut ExitWait,
+) -> std::io::Result<ExitReply> {
+    let deadline = wait.started + Duration::from_secs(90);
+    let Ok(Ok(place)) = tokio::time::timeout_at(deadline, places.acquire_owned()).await else {
+        return Ok(ExitReply::Busy);
+    };
+    let mut last = None;
+    let opening = async {
+        loop {
+            wait.tries += 1;
+            wait.last_try = Some(Instant::now());
+            let mut unix = UnixStream::connect(path).await?;
+            unix.write_all(head.as_bytes()).await?;
+            let (mut response, end) = read_head(&mut unix).await?;
+            let Some((failure, length)) = parse_connect_failure(&response[..end]) else {
+                return Ok(ExitReply::Tunnel {
+                    unix,
+                    response,
+                    _place: place,
+                });
+            };
+            if let Some(length) = length {
+                let missing = length.saturating_sub(response.len() - end);
+                let received = (&mut unix)
+                    .take(missing as u64)
+                    .read_to_end(&mut response)
+                    .await?;
+                if received != missing {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            drop(unix);
+            last = Some(response);
+            tokio::time::sleep(retry_delay(&failure, wait.tries)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => match last {
+            Some(response) => Ok(ExitReply::Refused(response)),
+            None => Err(std::io::ErrorKind::TimedOut.into()),
+        },
+        result = opening => result,
+    }
+}
+
+fn retry_delay(failure: &ConnectFailure, tries: u32) -> Duration {
+    let seconds = failure
+        .retry_after
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok());
+    match seconds {
+        Some(seconds) => Duration::from_secs(seconds.min(5)),
+        None => Duration::from_millis(symbiotic_core::retry::backoff_ms(tries, 250).min(2000)),
+    }
+}
+
+fn parse_connect_failure(head: &[u8]) -> Option<(ConnectFailure, Option<usize>)> {
     let mut headers = [httparse::EMPTY_HEADER; 100];
     let mut response = httparse::Response::new(&mut headers);
     if !matches!(response.parse(head).ok()?, httparse::Status::Complete(_)) {
         return None;
     }
-    connect_failure_from_response(&response).filter(|f| matches!(f.status, 429 | 503))
+    let failure =
+        connect_failure_from_response(&response).filter(|f| matches!(f.status, 429 | 503))?;
+    let length = response
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("content-length"))
+        .and_then(|header| std::str::from_utf8(header.value).ok())
+        .and_then(|value| value.parse().ok());
+    Some((failure, length))
 }
 
 pub(crate) fn connect_failure_from_response(
@@ -391,6 +526,218 @@ async fn write_http_error(
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+    use tokio::time::timeout;
+
+    const OK: &[u8] = b"HTTP/1.1 200 Connected\r\n\r\n";
+    const BUSY: &[u8] = b"HTTP/1.1 429 Busy\r\nContent-Length: 0\r\n\r\n";
+
+    fn exit() -> (tempfile::TempDir, UnixListener, Arc<Semaphore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("exit.sock")).unwrap();
+        (dir, listener, Arc::new(Semaphore::new(1)))
+    }
+
+    async fn connect(
+        listener: &UnixListener,
+        places: &Arc<Semaphore>,
+    ) -> (EgressBridge, TcpStream) {
+        let bridge = EgressBridge::start(
+            listener.local_addr().unwrap().as_pathname().unwrap().into(),
+            "cli-test".into(),
+            places.clone(),
+        )
+        .unwrap();
+        let (creds, addr) = bridge
+            .proxy_url()
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('@')
+            .unwrap();
+        let auth = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(format!("CONNECT test.invalid:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\nping").as_bytes()).await.unwrap();
+        (bridge, client)
+    }
+
+    async fn accept(listener: &UnixListener) -> UnixStream {
+        let (mut stream, _) = timeout(Duration::from_secs(6), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let expected =
+            b"CONNECT test.invalid:443 HTTP/1.1\r\nspaceport-egress-route: cli-test\r\n\r\n";
+        expect(&mut stream, expected).await;
+        stream
+    }
+
+    async fn expect(client: &mut (impl AsyncRead + Unpin), bytes: &[u8]) {
+        let mut received = vec![0; bytes.len()];
+        timeout(Duration::from_secs(2), client.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, bytes);
+    }
+
+    async fn no_dial(listener: &UnixListener, ms: u64) {
+        assert!(
+            timeout(Duration::from_millis(ms), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    async fn expect_closed(stream: &mut UnixStream) {
+        assert_eq!(
+            timeout(Duration::from_secs(1), stream.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[tokio::test]
+    async fn two_bridges_share_one_place_until_the_tunnel_ends() {
+        let (_dir, listener, places) = exit();
+        let (_first, mut client) = connect(&listener, &places).await;
+        let mut tunnel = accept(&listener).await;
+        tunnel.write_all(OK).await.unwrap();
+        expect(&mut client, OK).await;
+        let (_second, _waiting) = connect(&listener, &places).await;
+        no_dial(&listener, 100).await;
+        drop(client);
+        drop(tunnel);
+        accept(&listener).await;
+    }
+
+    #[tokio::test]
+    async fn retries_two_refusals_and_preserves_both_streams() {
+        let (_dir, listener, places) = exit();
+        let (_bridge, mut client) = connect(&listener, &places).await;
+        for delay in [250, 500] {
+            let mut stream = accept(&listener).await;
+            stream.write_all(BUSY).await.unwrap();
+            drop(stream);
+            no_dial(&listener, delay - 10).await;
+        }
+        let mut stream = accept(&listener).await;
+        stream
+            .write_all(b"HTTP/1.1 200 Connected\r\n\r\nhello")
+            .await
+            .unwrap();
+        expect(&mut client, b"HTTP/1.1 200 Connected\r\n\r\nhello").await;
+        expect(&mut stream, b"ping").await;
+        client.write_all(b"next").await.unwrap();
+        expect(&mut stream, b"next").await;
+        stream.write_all(b"pong").await.unwrap();
+        expect(&mut client, b"pong").await;
+    }
+
+    #[tokio::test]
+    async fn always_busy_returns_last_refusal_at_deadline() {
+        let (_dir, listener, places) = exit();
+        let (_bridge, mut client) = connect(&listener, &places).await;
+        let mut first = accept(&listener).await;
+        first.write_all(BUSY).await.unwrap();
+        drop(first);
+        let mut second = accept(&listener).await;
+        let last = b"HTTP/1.1 429 Busy\r\nRetry-After: 5\r\nContent-Length: 4\r\n\r\nlast";
+        second.write_all(&last[..last.len() - 4]).await.unwrap();
+        second.write_all(b"last").await.unwrap();
+        expect_closed(&mut second).await;
+        assert!(
+            timeout(Duration::from_millis(50), client.read_u8())
+                .await
+                .is_err()
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        tokio::time::resume();
+        expect(&mut client, last).await;
+        no_dial(&listener, 50).await;
+    }
+
+    #[tokio::test]
+    async fn no_place_before_deadline_returns_503_without_dialing() {
+        let (_dir, listener, places) = exit();
+        let _permit = places.acquire().await.unwrap();
+        let (_bridge, mut client) = connect(&listener, &places).await;
+        no_dial(&listener, 100).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        tokio::time::resume();
+        expect(
+            &mut client,
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn forbidden_passes_through_once() {
+        let (_dir, listener, places) = exit();
+        let (_bridge, mut client) = connect(&listener, &places).await;
+        let mut stream = accept(&listener).await;
+        let refusal = b"HTTP/1.1 403 Forbidden\r\nRetry-After: 1\r\nContent-Length: 2\r\n\r\nno";
+        stream.write_all(refusal).await.unwrap();
+        expect(&mut client, refusal).await;
+        drop(stream);
+        no_dial(&listener, 50).await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_retry_releases_the_place() {
+        let (_dir, listener, places) = exit();
+        let (_bridge, client) = connect(&listener, &places).await;
+        let mut stream = accept(&listener).await;
+        stream
+            .write_all(b"HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n")
+            .await
+            .unwrap();
+        expect_closed(&mut stream).await;
+        assert!(places.try_acquire().is_err());
+        drop(client);
+        let _permit = timeout(Duration::from_secs(1), places.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        no_dial(&listener, 50).await;
+    }
+
+    #[tokio::test]
+    async fn response_head_limit_excludes_tunnel_bytes() {
+        let mut bytes = b"HTTP/1.1 200 OK\r\nX-Test: ".to_vec();
+        bytes.resize(MAX_HEADER_BYTES - 4, b'x');
+        bytes.extend_from_slice(b"\r\n\r\nhello");
+        let mut input = bytes.as_slice();
+        let (head, end) = read_head(&mut input).await.unwrap();
+        assert_eq!(end, MAX_HEADER_BYTES);
+        assert_eq!(head, bytes[..end]);
+        assert_eq!(input, b"hello");
+        bytes.insert(end - 4, b'x');
+        assert!(read_head(&mut bytes.as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn retry_delays_double_and_cap_numeric_hints() {
+        for (hint, tries, ms) in [
+            ("", 1, 250),
+            ("", 2, 500),
+            ("", 3, 1000),
+            ("", 4, 2000),
+            ("", 5, 2000),
+            ("Retry-After: 0\r\n", 1, 0),
+            ("Retry-After: 3\r\n", 1, 3000),
+            ("Retry-After: 60\r\n", 1, 5000),
+            ("Retry-After: invalid\r\n", 2, 500),
+        ] {
+            let head = format!("HTTP/1.1 503 Busy\r\n{hint}\r\n");
+            let (failure, _) = parse_connect_failure(head.as_bytes()).unwrap();
+            assert_eq!(retry_delay(&failure, tries), Duration::from_millis(ms));
+        }
+    }
 
     #[test]
     fn observed_connect_rejections_require_complete_valid_headers() {
@@ -398,7 +745,7 @@ mod tests {
             let head = format!(
                 "HTTP/1.1 {status} Rejected\r\nRetry-After: 2\r\nContent-Length: 0\r\n\r\n"
             );
-            let failure = parse_connect_failure(head.as_bytes()).unwrap();
+            let (failure, _) = parse_connect_failure(head.as_bytes()).unwrap();
             assert_eq!(failure.status, status);
             assert_eq!(failure.retry_after.unwrap().to_str().unwrap(), "2");
         }
@@ -417,6 +764,7 @@ mod tests {
         assert!(
             parse_connect_failure(duplicate)
                 .unwrap()
+                .0
                 .retry_after
                 .is_none()
         );
@@ -458,7 +806,12 @@ mod tests {
         assert_ne!(l64_a, l64_b);
 
         let dir = tempfile::tempdir().unwrap();
-        let bridge = EgressBridge::start(dir.path().join("exit.sock"), l64_a).unwrap();
+        let bridge = EgressBridge::start(
+            dir.path().join("exit.sock"),
+            l64_a,
+            Arc::new(Semaphore::new(1)),
+        )
+        .unwrap();
         drop(bridge);
     }
 
@@ -505,7 +858,8 @@ mod tests {
             unix.write_all(b"pong").await.unwrap();
         });
 
-        let bridge = EgressBridge::start(sock_path, "cli-agy".into()).unwrap();
+        let bridge =
+            EgressBridge::start(sock_path, "cli-agy".into(), Arc::new(Semaphore::new(1))).unwrap();
         let stripped = bridge.proxy_url().strip_prefix("http://").unwrap();
         let (creds, addr) = stripped.split_once('@').unwrap();
         let auth = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
@@ -546,7 +900,9 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
         listener.set_nonblocking(true).unwrap();
 
-        let bridge = EgressBridge::start(sock_path, "cli-claude".into()).unwrap();
+        let bridge =
+            EgressBridge::start(sock_path, "cli-claude".into(), Arc::new(Semaphore::new(1)))
+                .unwrap();
         let addr = bridge.proxy_url().split_once('@').unwrap().1;
 
         for req in [

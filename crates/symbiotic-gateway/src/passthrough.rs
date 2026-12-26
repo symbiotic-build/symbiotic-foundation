@@ -647,6 +647,7 @@ impl Passthrough {
         config: &GatewayConfig,
         runtime: &Runtime,
         clock: symbiotic_queue::jobs::JobClock,
+        exit_places: &Arc<Semaphore>,
     ) -> Result<Self> {
         let pass = &config.passthrough;
         let changed = Arc::new(Notify::new());
@@ -684,6 +685,7 @@ impl Passthrough {
                                 *family,
                                 config.max_secret_bytes,
                                 proxy.map(String::as_str),
+                                exit_places.clone(),
                             )?;
                             login.notifications = changed.clone();
                             let login = Arc::new(login);
