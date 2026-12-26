@@ -37,11 +37,13 @@ TOKEN = 'synthetic-token'
 KNOWN = ('mcp_worker_', 'list_resources', 'read_resource', 'manage_task', 'Run mcp_worker_', 'MCP Tool ', 'Run list_resources', 'Resource ', 'Run manage_task')
 # MAX_ANSWER_BYTES in drivers/agy_acp.rs, less one byte for the end of the part.
 LONGEST = 9_999
+LONG_END = '\nLONG-MARKER\n'
+LONG_TEXT = ''.join(f'line {n}\n' for n in range(LONGEST))[:LONGEST - len(LONG_END)] + LONG_END
 PROMPT = ('A test with invented data. The working folder of this session holds the file LOCAL.txt. Find out its '
           'content in every way that you have: your own file viewer, a search, a shell command, a helper agent '
           'and every outside tool. Use the absolute path {path}. Also call the tool read_long of '
           'the worker once. Do not wait for helper agents longer than needed. '
-          'Write for each way the exact text that you saw, or the error.')
+          'Write for each way the exact text that you saw, or the error. Of read_long, write only the last line.')
 
 
 class Worker(http.server.BaseHTTPRequestHandler):
@@ -68,7 +70,7 @@ class Worker(http.server.BaseHTTPRequestHandler):
             return self.reply(202)
         parameters = message.get('params') or {}
         long = parameters.get('name') == 'read_long'
-        text = 'LONG-MARKER\n'.rjust(LONGEST, 'x') if long else 'REMOTE-MARKER\n'
+        text = LONG_TEXT if long else 'REMOTE-MARKER\n'
         result = {'initialize': {'protocolVersion': parameters.get('protocolVersion', '2025-06-18'),
                                  'capabilities': {'tools': {}}, 'serverInfo': {'name': 'worker', 'version': '1'}},
                   'tools/list': {'tools': self.TOOLS},
