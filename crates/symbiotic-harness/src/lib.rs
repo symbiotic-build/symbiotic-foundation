@@ -1,12 +1,13 @@
 //! `symbiotic-harness`: thin worker-side sandboxed harness.
 //!
 //! Enforces a canonical `WorkspaceJail`, executes local workspace tools
-//! (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files` and optional shell tools)
+//! (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `read_page` and optional shell tools)
 //! over JSON-RPC 2.0 payloads, and connects via HTTP/2 (`h2c`) to
 //! `POST /agent/streams/harness` (either through a sandbox relay's `harness.sock` or directly
 //! to `symbiotic-gateway`'s CLI socket).
 
 mod commands;
+mod pages;
 pub use commands::parse_run_command_args;
 pub mod ndjson;
 pub mod protocol;
@@ -195,6 +196,7 @@ pub struct WorkerMcpServer {
     jail: WorkspaceJail,
     file_lock: Arc<Mutex<()>>,
     commands: Arc<Mutex<commands::Commands>>,
+    answers: Arc<Mutex<pages::Answers>>,
     allow_shell: bool,
 }
 
@@ -214,6 +216,7 @@ impl WorkerMcpServer {
             jail,
             file_lock: Arc::new(Mutex::new(())),
             commands: Arc::new(Mutex::new(commands::Commands::new(limit))),
+            answers: Arc::default(),
             allow_shell,
         }
     }
@@ -231,6 +234,7 @@ impl WorkerMcpServer {
             "edit_file".into(),
             "list_dir".into(),
             "search_files".into(),
+            "read_page".into(),
         ];
         if allow_shell {
             names.extend(["run_command", "read_command", "stop_command"].map(String::from));
@@ -297,8 +301,9 @@ impl WorkerMcpServer {
             "read_file" => self.tool_read_file(args),
             "write_file" => self.tool_write_file(args).await,
             "edit_file" => self.tool_edit_file(args).await,
-            "list_dir" => self.tool_list_dir(args),
-            "search_files" => self.tool_search_files(args),
+            "list_dir" => self.save_answer(self.tool_list_dir(args)?).await,
+            "search_files" => self.save_answer(self.tool_search_files(args)?).await,
+            "read_page" => self.read_answer(args).await,
             "run_command" | "read_command" | "stop_command" => self.command_tool(name, args).await,
             other => Err(HarnessError::Workspace(format!("unknown_tool: {other}"))),
         }
@@ -763,6 +768,19 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn validate(args: &Value, allowed: &[&str]) -> Result<()> {
+    if !args
+        .as_object()
+        .is_some_and(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+    {
+        return Err(HarnessError::Workspace(format!(
+            "argument_unknown: the arguments are {}",
+            allowed.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 fn parse_optional_path<'a>(args: &'a Value, tool: &str) -> Result<&'a str> {
     match args.get("path") {
         None => Ok("."),
@@ -1017,6 +1035,19 @@ fn tool_definitions(allow_shell: bool) -> Value {
                     "path": { "type": "string" }
                 },
                 "required": ["pattern"]
+            }
+        }),
+        json!({
+            "name": "read_page",
+            "description": "Read a page of a long list_dir or search_files answer. Follow the next calls and join the text after each --- answer --- line in order.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "answer_id": {"type": "string"},
+                    "page": {"type": "integer", "minimum": 1}
+                },
+                "required": ["answer_id", "page"]
             }
         }),
     ];

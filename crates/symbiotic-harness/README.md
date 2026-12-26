@@ -10,6 +10,7 @@
   - `read_file` (2 MiB cap, optional 1-based `start_line`/`end_line`).
   - `write_file` / `edit_file` (2 MiB cap, serialized under a worker file lock, atomic temp-file + `sync_all` + rename, rejects non-regular targets and ambiguous `edit_file` matches).
   - `list_dir` / `search_files` (incremental frame budgeting, JSON-encoded entries/matches, skips non-UTF-8 / `.git` / `target` in recursive search while reporting counts in metadata).
+  - `read_page` works without shell access. When a list or search exceeds 8 000 bytes, the worker returns page 1. Follow each `next:` call with its `answer_id` and `page`. Join the text after each `--- answer ---` line without adding spaces or newlines. The worker keeps the last 16 long answers in unnamed temporary files. Older IDs return `answer_unknown`.
   - `run_command` starts one shell command in the workspace. It removes provider and vault keys from the environment. Set `wait_secs` from 0 to 50 to limit the wait for the first reply. The default is 30 s. The command keeps running after the wait.
   - `read_command` takes a `command_id` and returns the last page by default. Set `page` to read a specific page starting at 1. Set `wait_secs` to wait for completion. The default is 0.
   - `stop_command` takes a `command_id`, ends its process group and returns the last page. Ending the session also stops the running command.

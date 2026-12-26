@@ -1,18 +1,12 @@
-use super::{HarnessError, Result, WorkerMcpServer};
+use super::{HarnessError, Result, WorkerMcpServer, pages::Page, validate};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
-    fmt::Write,
-    fs::File,
-    os::unix::{fs::FileExt, process::ExitStatusExt},
-    process::Stdio,
-    sync::Arc,
-    time::Duration,
+    collections::VecDeque, fmt::Write, fs::File, os::unix::process::ExitStatusExt, process::Stdio,
+    sync::Arc, time::Duration,
 };
 use tokio::sync::{oneshot, watch};
 
 const KEEP: usize = 16;
-const PAGE_BYTES: u64 = 8000;
 type Outcome = Option<std::result::Result<String, String>>;
 
 pub(super) struct Commands {
@@ -106,19 +100,6 @@ fn next_wait(id: &str) -> String {
     )
 }
 
-fn validate(args: &Value, allowed: &[&str]) -> Result<()> {
-    if !args
-        .as_object()
-        .is_some_and(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
-    {
-        return Err(HarnessError::Workspace(format!(
-            "argument_unknown: the arguments are {}",
-            allowed.join(", ")
-        )));
-    }
-    Ok(())
-}
-
 fn wait_secs(args: &Value, default: u64) -> Result<u64> {
     match args.get("wait_secs") {
         None => Ok(default),
@@ -164,11 +145,7 @@ impl WorkerMcpServer {
             } else {
                 validate(args, &["command_id", "page", "wait_secs"])?;
                 wait = Some(wait_secs(args, 0)?);
-                if let Some(value) = args.get("page") {
-                    page = Some(value.as_u64().filter(|&n| n > 0).ok_or_else(|| {
-                        HarnessError::Workspace("page must be a positive integer".into())
-                    })?);
-                }
+                page = args.get("page").map(Page::parse_number).transpose()?;
             }
             let id = args["command_id"]
                 .as_str()
@@ -268,75 +245,18 @@ async fn supervise(
     })
 }
 
-// Each cut starts at most 8000 bytes after the previous one. Starting from
-// a fixed multiple of 8000 could make the page after a split character too long.
-fn page_end(file: &File, cut: u64, len: u64, running: bool) -> Result<u64> {
-    let offset = cut.saturating_sub(3);
-    let size = ((cut + 3).min(len) - offset) as usize;
-    let mut bytes = [0; 6];
-    file.read_exact_at(&mut bytes[..size], offset)?;
-    let index = (cut - offset) as usize;
-    for start in 0..index {
-        let width = match bytes[start] {
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf4 => 4,
-            _ => continue,
-        };
-        let end = start + width;
-        if end <= index {
-            continue;
-        }
-        let character = std::str::from_utf8(&bytes[start..end.min(size)]);
-        if character.is_ok() || (running && character.is_err_and(|err| err.error_len().is_none())) {
-            return Ok(offset + start as u64);
-        }
-    }
-    Ok(cut)
-}
-
 fn answer(id: &str, file: &File, status: &str, page: Option<u64>) -> Result<String> {
     let running = status == "running";
-    let len = file.metadata()?.len();
-    let mut pages = 0u64;
-    let mut end = 0;
-    let mut selected = None;
-    let mut pending = 0;
-    loop {
-        let start = end;
-        let cut = (start + PAGE_BYTES).min(len);
-        end = page_end(file, cut, len, running)?;
-        if cut == len && end < cut {
-            pending = cut - end;
-            if start == end && pages > 0 {
-                break;
-            }
-        }
-        pages += 1;
-        if page.is_none_or(|n| n == pages) {
-            selected = Some((start, end));
-        }
-        if cut == len {
-            break;
-        }
-    }
-    let page = page.unwrap_or(pages);
-    let (start, end) = selected.ok_or_else(|| {
-        HarnessError::Workspace(format!("command_id: {id}\npage must be from 1 to {pages}"))
-    })?;
-    let mut content = vec![0; (end - start) as usize];
-    file.read_exact_at(&mut content, start)?;
-    let mut invalid = 0;
-    let mut index = 0;
-    while let Err(err) = std::str::from_utf8(&content[index..]) {
-        index += err.valid_up_to();
-        let count = err.error_len().unwrap_or(content.len() - index);
-        content[index..index + count].fill(b'?');
-        invalid += count;
-        index += count;
-    }
+    let header = format!("command_id: {id}");
+    let Page {
+        number: page,
+        pages,
+        pending,
+        invalid,
+        content,
+    } = Page::read(file, page, running, &header)?;
     let mut reply = format!(
-        "command_id: {id}\nstate: {status}\npage: {page} of {pages}{}\n",
+        "{header}\nstate: {status}\npage: {page} of {pages}{}\n",
         if running { " so far" } else { "" }
     );
     if pending > 0 {
@@ -359,7 +279,7 @@ fn answer(id: &str, file: &File, status: &str, page: Option<u64>) -> Result<Stri
         .expect("writing to a string");
     }
     reply.push_str("--- output ---\n");
-    reply.push_str(&String::from_utf8(content).expect("invalid bytes replaced"));
+    reply.push_str(&content);
     Ok(reply)
 }
 

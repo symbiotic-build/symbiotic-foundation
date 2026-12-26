@@ -4,7 +4,7 @@ mod workspace_io;
 use super::*;
 use std::time::Duration;
 
-async fn command_call(server: &WorkerMcpServer, name: &str, args: Value) -> String {
+async fn tool_call(server: &WorkerMcpServer, name: &str, args: Value) -> String {
     let (_, body) = server
         .handle_rpc(&json!({
             "jsonrpc":"2.0", "id":1, "method":"tools/call",
@@ -77,7 +77,7 @@ async fn scrub_and_pgroup_child_entrypoint() {
     assert!(text.contains("unset:unset:unset"), "unexpected env: {text}");
 
     let mut fifo = start_with_fifo(&srv, dir.path()).await;
-    let stopped = command_call(&srv, "stop_command", json!({"command_id":"c2"})).await;
+    let stopped = tool_call(&srv, "stop_command", json!({"command_id":"c2"})).await;
     assert!(stopped.contains("state: stopped\n"));
     assert_eq!(output(&stopped), "ready");
     assert_eq!(fifo.read(&mut [0]).unwrap(), 0, "child still holds FIFO");
@@ -95,7 +95,7 @@ async fn start_with_fifo(server: &WorkerMcpServer, root: &Path) -> fs::File {
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .unwrap();
-    let answer = command_call(
+    let answer = tool_call(
         server,
         "run_command",
         json!({
@@ -163,7 +163,7 @@ async fn command_over_output_limit_stops_and_keeps_output() {
     let gate =
         std::ffi::CString::new(dir.path().join("gate").as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(gate.as_ptr(), 0o600) }, 0);
-    let answer = command_call(
+    let answer = tool_call(
         &srv,
         "run_command",
         json!({
@@ -181,7 +181,7 @@ async fn only_the_last_sixteen_commands_are_readable() {
     let dir = tempfile::tempdir().unwrap();
     let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
     for i in 1..=17 {
-        let answer = command_call(
+        let answer = tool_call(
             &srv,
             "run_command",
             json!({"command":format!("printf {i}")}),
@@ -191,7 +191,7 @@ async fn only_the_last_sixteen_commands_are_readable() {
         assert!(!answer.contains("next:"));
     }
     assert_eq!(
-        output(&command_call(&srv, "read_command", json!({"command_id":"c2"})).await),
+        output(&tool_call(&srv, "read_command", json!({"command_id":"c2"})).await),
         "2"
     );
     for id in ["c1", "c18"] {
