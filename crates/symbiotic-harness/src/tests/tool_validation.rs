@@ -250,30 +250,110 @@ async fn search_files_searches_regular_file_named_target_and_skips_excluded_dirs
 }
 
 #[tokio::test]
-async fn run_command_caps_both_stdout_and_stderr_through_tool_handler() {
+async fn run_command_returns_failure_first_and_all_pages_in_write_order() {
     let dir = tempfile::tempdir().unwrap();
     let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
-    let resp = srv
-        .handle_rpc(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "run_command",
-                "arguments": {
-                    "command": "head -c 80000 /dev/zero | tr '\\0' 'A'; head -c 80000 /dev/zero | tr '\\0' 'B' >&2"
-                }
+    let command = "i=0; while [ $i -lt 2000 ]; do printf 'passed test %s\\n' \"$i\"; i=$((i+1)); done; printf 'failed test\\n' >&2; exit 1";
+    let last = command_call(&srv, "run_command", json!({"command":command})).await;
+    assert!(last.contains("state: exit_code=1\n"), "{last}");
+    assert!(output(&last).ends_with("failed test\n"));
+    let pages: usize = last
+        .lines()
+        .nth(2)
+        .unwrap()
+        .split_once(" of ")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert!(pages > 1);
+    let mut args = next_call(&last);
+    let mut combined = String::new();
+    for page in 1..pages {
+        assert_eq!(args, json!({"command_id":"c1","page":page}));
+        let answer = command_call(&srv, "read_command", args).await;
+        assert!(answer.contains(&format!("page: {page} of {pages}\n")));
+        assert!(output(&answer).len() <= 8000);
+        combined.push_str(output(&answer));
+        if page + 1 < pages {
+            args = next_call(&answer);
+        } else {
+            break;
+        }
+    }
+    combined.push_str(output(&last));
+    let expected = (0..2000)
+        .map(|i| format!("passed test {i}\n"))
+        .collect::<String>()
+        + "failed test\n";
+    assert_eq!(combined, expected);
+}
+
+#[tokio::test]
+async fn command_pages_keep_utf8_and_count_invalid_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+    let last = command_call(
+        &srv,
+        "run_command",
+        json!({
+            "command":"printf '%07999d' 0; printf '🌍' >&2; printf '\\377\\300\\200Z'"
+        }),
+    )
+    .await;
+    assert_eq!(output(&last), "🌍???Z");
+    assert!(last.contains("invalid_utf8_bytes: 3\n"));
+    let first = command_call(&srv, "read_command", next_call(&last)).await;
+    assert_eq!(output(&first), format!("{:07999}", 0));
+}
+
+#[tokio::test]
+async fn command_pages_stay_within_limit_after_a_split_character() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+    let last = command_call(
+        &srv,
+        "run_command",
+        json!({
+            "command":"printf '%07999d' 0; printf '🌍' >&2; printf '%08000d' 1"
+        }),
+    )
+    .await;
+    let first = command_call(&srv, "read_command", next_call(&last)).await;
+    let second = command_call(&srv, "read_command", next_call(&first)).await;
+    let pages = [output(&first), output(&second), output(&last)];
+    assert!(pages.iter().all(|text| text.len() <= 8000));
+    assert_eq!(pages.concat(), format!("{:07999}🌍{:08000}", 0, 1));
+}
+
+#[tokio::test]
+async fn shell_tools_are_advertised_and_enabled_together() {
+    let dir = tempfile::tempdir().unwrap();
+    for enabled in [false, true] {
+        let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), enabled);
+        let (_, body) = srv
+            .handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .await;
+        let tools = body["result"]["tools"].as_array().unwrap();
+        let names = WorkerMcpServer::tool_names_for(enabled);
+        for name in ["run_command", "read_command", "stop_command"] {
+            assert_eq!(names.iter().any(|tool| tool == name), enabled);
+            assert_eq!(tools.iter().any(|tool| tool["name"] == name), enabled);
+            if !enabled {
+                let (_, reply) = srv
+                    .handle_rpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":name,"arguments":{"command_id":"c1"}}}))
+                    .await;
+                assert_eq!(reply["result"]["isError"], true);
+                assert!(
+                    reply["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("shell_tool_disabled")
+                );
             }
-        }))
-        .await;
-    assert_eq!(resp.1["result"]["isError"], json!(false));
-    let text = resp.1["result"]["content"][0]["text"].as_str().unwrap();
-    let (_, body) = text.split_once("--- stdout ---\n").unwrap();
-    let (out_part, err_part) = body.split_once("\n--- stderr ---\n").unwrap();
-    let expected_out = format!("{}\n...[truncated]", "A".repeat(65_536));
-    let expected_err = format!("{}\n...[truncated]", "B".repeat(65_536));
-    assert_eq!(out_part, expected_out);
-    assert_eq!(err_part, expected_err);
+        }
+    }
 }
 
 #[tokio::test]
@@ -397,53 +477,40 @@ async fn edit_file_rejects_overlapping_target_ambiguity() {
 }
 
 #[tokio::test]
-async fn parse_run_command_args_rejects_invalid_and_out_of_range_timeouts() {
-    assert_eq!(
-        parse_run_command_args(&json!({ "command": "echo ok" })).unwrap(),
-        ("echo ok", 30)
-    );
-    assert_eq!(
-        parse_run_command_args(&json!({ "command": "echo ok", "timeout_secs": 1 })).unwrap(),
-        ("echo ok", 1)
-    );
-    assert_eq!(
-        parse_run_command_args(&json!({ "command": "echo ok", "timeout_secs": 120 })).unwrap(),
-        ("echo ok", 120)
-    );
+async fn parse_run_command_args_rejects_invalid_waits_and_old_arguments() {
+    for (args, wait) in [
+        (json!({"command":"echo ok"}), 30),
+        (json!({"command":"echo ok","wait_secs":0}), 0),
+        (json!({"command":"echo ok","wait_secs":50}), 50),
+    ] {
+        assert_eq!(parse_run_command_args(&args).unwrap(), ("echo ok", wait));
+    }
     for bad in [
-        json!(0),
-        json!(121),
+        json!(51),
         json!(-1),
         json!("30"),
         json!(1.5),
         json!(true),
         json!(null),
     ] {
-        assert!(
-            parse_run_command_args(&json!({ "command": "echo ok", "timeout_secs": bad })).is_err(),
-            "expected timeout validation error for {bad:?}"
-        );
+        assert!(parse_run_command_args(&json!({"command":"echo ok","wait_secs":bad})).is_err());
     }
-
     let dir = tempfile::tempdir().unwrap();
-    let marker = dir.path().join("should_not_exist");
     let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
-    let resp = srv
+    let (_, resp) = srv
         .handle_rpc(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "run_command",
-                "arguments": { "command": "touch should_not_exist", "timeout_secs": 0 }
-            }
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"run_command","arguments":{"command":"touch marker","timeout_secs":1}}
         }))
         .await;
-    assert_eq!(resp.1["result"]["isError"], json!(true));
+    assert_eq!(resp["result"]["isError"], true);
     assert!(
-        !marker.exists(),
-        "shell command must not run on invalid timeout"
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("wait_secs")
     );
+    assert!(!dir.path().join("marker").exists());
 }
 
 #[tokio::test]

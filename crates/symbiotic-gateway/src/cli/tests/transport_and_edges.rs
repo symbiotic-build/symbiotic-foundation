@@ -581,38 +581,46 @@ async fn full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blockin
                     .await
                     .unwrap();
 
-                    let first_cmd = "touch first_started && read line < release.fifo";
-                    let wait_cmd = "read line < release.fifo";
                     for idx in 1..=16usize {
+                        if idx == 2 {
+                            // Wait deterministically until the first worker command holds the FIFO gate.
+                            let ready_deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(3);
+                            while !ready_req.exists() {
+                                assert!(
+                                    tokio::time::Instant::now() < ready_deadline,
+                                    "timed out waiting for first worker command to signal {} in {}",
+                                    ready_req.display(),
+                                    ws_req.display()
+                                );
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                        let (name, arguments) = if idx == 1 {
+                            (
+                                "run_command",
+                                serde_json::json!({
+                                    "command":"touch first_started && read line < release.fifo",
+                                    "wait_secs":30
+                                }),
+                            )
+                        } else {
+                            (
+                                "read_command",
+                                serde_json::json!({"command_id":"c1","wait_secs":30}),
+                            )
+                        };
                         tx.send(ServerFrame::McpRequest {
                             id: format!("mcp-{idx}"),
                             body: serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": idx,
                                 "method": "tools/call",
-                                "params": {
-                                    "name": "run_command",
-                                    "arguments": {
-                                        "command": if idx == 1 { first_cmd } else { wait_cmd },
-                                        "timeout_secs": 30
-                                    }
-                                }
+                                "params": {"name":name,"arguments":arguments}
                             }),
                         })
                         .await
                         .unwrap();
-                    }
-
-                    // Wait deterministically until the first worker command holds the FIFO gate.
-                    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                    while !ready_req.exists() {
-                        assert!(
-                            tokio::time::Instant::now() < ready_deadline,
-                            "timed out waiting for first worker command to signal {} in {}",
-                            ready_req.display(),
-                            ws_req.display()
-                        );
-                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
 
                     tx.send(ServerFrame::McpRequest {

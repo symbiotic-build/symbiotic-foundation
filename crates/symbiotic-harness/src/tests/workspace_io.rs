@@ -129,53 +129,64 @@ async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {
 }
 
 #[tokio::test]
-async fn run_command_timeout_bounds_shell_lock_wait_without_spawning() {
+async fn run_command_returns_running_and_rejects_a_second_start_without_waiting() {
     let dir = tempfile::tempdir().unwrap();
     let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
-    let sentinel = dir.path().join("should-not-exist.txt");
-
-    let hold_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "run_command",
-            "arguments": { "command": "sleep 2", "timeout_secs": 5 }
-        }
-    });
-    let hold_fut = srv.handle_rpc(&hold_req);
-    let queued_fut = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        srv.handle_rpc(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "run_command",
-                "arguments": {
-                    "command": "printf late > should-not-exist.txt",
-                    "timeout_secs": 1
-                }
-            }
-        }))
-        .await
-    };
-
-    let ((_, hold_resp), (_, queued_resp)) = tokio::join!(hold_fut, queued_fut);
-    assert_eq!(hold_resp["result"]["isError"], json!(false), "{hold_resp}");
-    assert_eq!(
-        queued_resp["result"]["isError"],
-        json!(true),
-        "queued command must time out waiting on cmd_lock: {queued_resp}"
-    );
-    let msg = queued_resp["result"]["content"][0]["text"]
-        .as_str()
+    let gate = dir.path().join("release");
+    let path = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
         .unwrap();
-    assert!(msg.contains("command_timed_out"), "unexpected error: {msg}");
-    assert!(
-        !sentinel.exists(),
-        "timed-out queued command must not spawn after its worker budget expired"
+    let running = command_call(
+        &srv,
+        "run_command",
+        json!({
+            "command":"printf '%08000d' 0; read line < release; printf done; exit 7",
+            "wait_secs":0
+        }),
+    )
+    .await;
+    assert!(running.contains("state: running\n"), "{running}");
+    let wait = next_call(&running);
+    assert_eq!(wait, json!({"command_id":"c1","wait_secs":50}));
+    let (_, busy) = tokio::time::timeout(
+        Duration::from_secs(1),
+        srv.handle_rpc(&json!({
+            "jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"run_command","arguments":{"command":"touch second"}}
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(busy["result"]["isError"], true);
+    let error = busy["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(error.contains("command_running") && error.contains("c1"));
+    assert_eq!(next_call(error), wait);
+    let page = json!({"command_id":"c1","page":1});
+    let first = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let answer = command_call(&srv, "read_command", page.clone()).await;
+            if output(&answer).len() == 8000 {
+                break answer;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(first.contains("so far"));
+    writer.write_all(b"release\n").unwrap();
+    let done = command_call(&srv, "read_command", wait).await;
+    assert!(done.contains("state: exit_code=7\n"));
+    assert_eq!(output(&done), "done");
+    assert_eq!(
+        output(&first),
+        output(&command_call(&srv, "read_command", page).await)
     );
+    assert!(!dir.path().join("second").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -924,8 +935,7 @@ async fn run_command_kills_detached_background_child_after_shell_exit() {
     // background child holding FD 3 was killed before run_command returned.
     wait_fifo_ready_then_eof(&mut fifo_file).await;
 
-    // Also verify a background child that inherits captured stdout/stderr pipes does not
-    // hang run_command until timeout_secs and is killed immediately after shell exit.
+    // The background child also inherits both output descriptors.
     let inherited_fifo_path = dir.path().join("bg_inherited.fifo");
     let c_inherited =
         std::ffi::CString::new(inherited_fifo_path.as_os_str().as_encoded_bytes()).unwrap();
@@ -945,7 +955,7 @@ async fn run_command_kills_detached_background_child_after_shell_exit() {
                 "name": "run_command",
                 "arguments": {
                     "command": "exec 3>bg_inherited.fifo; printf 'R' >&3; printf 'shell-done\\n'; sleep 20 &",
-                    "timeout_secs": 2
+                    "wait_secs": 2
                 }
             }
         }))
