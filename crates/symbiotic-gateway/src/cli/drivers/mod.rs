@@ -1,6 +1,7 @@
 //! Native CLI drivers hosted by `symbiotic-gateway::cli`.
 
 pub mod agy_acp;
+pub mod agy_native;
 pub mod agy_print;
 pub mod claude;
 pub mod codex;
@@ -62,6 +63,8 @@ pub(crate) fn encode_bounded_json_string(value: &Value, max_bytes: usize) -> Opt
 pub enum DriverKind {
     #[serde(rename = "agy-acp")]
     AgyAcp,
+    #[serde(rename = "agy-native")]
+    AgyNative,
     #[serde(rename = "agy-print")]
     AgyPrint,
     #[serde(rename = "claude-print")]
@@ -75,10 +78,16 @@ impl DriverKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::AgyAcp => "agy-acp",
+            Self::AgyNative => "agy-native",
             Self::AgyPrint => "agy-print",
             Self::Claude => "claude-print",
             Self::Codex => "codex-exec",
         }
+    }
+
+    /// `agy` keeps tools of its own unless the marker test proved a version free of them.
+    pub(crate) fn is_agy(self) -> bool {
+        matches!(self, Self::AgyAcp | Self::AgyNative | Self::AgyPrint)
     }
 }
 
@@ -115,6 +124,13 @@ impl fmt::Debug for DriverContext {
     }
 }
 
+/// Raw process exit status captured by a `Mode::Native` passthrough driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeExit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
 /// Normalized completion summary returned by every CLI driver.
 #[derive(Clone, Debug)]
 pub struct DriverOutcome {
@@ -123,6 +139,7 @@ pub struct DriverOutcome {
     pub structured_output: Option<Value>,
     pub usage: UsageReport,
     pub cli_usage: CliUsage,
+    pub native_exit: Option<NativeExit>,
 }
 
 /// Shared partial-usage tracker updated as streaming usage events arrive, so cancelled or
@@ -145,6 +162,7 @@ pub(crate) async fn run_driver(
 ) -> Result<DriverOutcome, String> {
     match kind {
         DriverKind::AgyAcp => agy_acp::run(ctx, req, tx, cancel, latest_usage).await,
+        DriverKind::AgyNative => agy_native::run(ctx, req, tx, cancel, latest_usage).await,
         DriverKind::AgyPrint => agy_print::run(ctx, req, tx, cancel, latest_usage).await,
         DriverKind::Claude => claude::run(ctx, req, tx, cancel, latest_usage).await,
         DriverKind::Codex => codex::run(ctx, req, tx, cancel, latest_usage).await,
@@ -204,6 +222,19 @@ pub(crate) fn prepare_empty_cwd(runtime_dir: &Path) -> Result<PathBuf, String> {
     std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o500))
         .map_err(|e| format!("chmod empty cwd: {e}"))?;
     Ok(cwd)
+}
+
+/// Name of the agent without `agy`'s own tools. Files and commands exist only as tools of the worker.
+pub(crate) const AGY_AGENT: &str = "worker-only";
+const AGY_AGENT_DEFINITION: &str = include_str!("worker_only_agent.md");
+
+/// Create the working folder of an `agy` session. It holds nothing but the agent's definition.
+pub(crate) fn prepare_agy_cwd(runtime_dir: &Path) -> Result<PathBuf, String> {
+    let agents = runtime_dir.join("empty-cwd/.agents/agents");
+    std::fs::create_dir_all(&agents).map_err(|e| format!("create agent folder: {e}"))?;
+    std::fs::write(agents.join(format!("{AGY_AGENT}.md")), AGY_AGENT_DEFINITION)
+        .map_err(|e| format!("write agent: {e}"))?;
+    Ok(runtime_dir.join("empty-cwd"))
 }
 
 /// Write a `0600` private file using the shared `symbiotic-model` atomic private-file writer.
@@ -308,6 +339,23 @@ pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agy_folder_holds_only_the_agent_without_own_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = prepare_agy_cwd(dir.path()).unwrap();
+        let definition =
+            std::fs::read_to_string(cwd.join(format!(".agents/agents/{AGY_AGENT}.md"))).unwrap();
+        let header = definition.split("---").nth(1).unwrap();
+        for line in [
+            "name: worker-only",
+            "excludeDefaultComponents: true",
+            "mainAgent: true",
+        ] {
+            assert!(header.lines().any(|l| l == line), "{line}");
+        }
+        assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 1);
+    }
 
     #[test]
     fn apply_isolated_env_prefers_egress_proxy_over_account_env() {

@@ -157,6 +157,9 @@ pub(crate) async fn run(
     mut cancel: watch::Receiver<bool>,
     latest_usage: LatestUsage,
 ) -> Result<DriverOutcome, String> {
+    if req.mode == Mode::Native {
+        return Err("codex-exec does not support native mode".into());
+    }
     let started = Instant::now();
     let empty_cwd = prepare_empty_cwd(&ctx.runtime_dir)?;
     let schema_path = if let Some(schema) = &req.json_schema {
@@ -259,13 +262,15 @@ pub(crate) async fn run(
         structured_output,
         usage,
         cli_usage,
+        native_exit: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::Arc};
+    use crate::cli::make_program::make_program;
+    use std::{collections::BTreeMap, sync::Arc};
 
     #[tokio::test]
     async fn codex_driver_disables_shell_reads_stdin_and_uses_read_only_sandbox() {
@@ -286,7 +291,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tok
             stdin = stdin_log.display()
         );
         std::fs::write(&fake_codex, script).unwrap();
-        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_program(&fake_codex);
 
         let ctx = DriverContext {
             binary: fake_codex,

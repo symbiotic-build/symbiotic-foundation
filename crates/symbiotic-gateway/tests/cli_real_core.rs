@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -12,6 +13,10 @@ use symbiotic_harness::{
     HarnessClient,
     protocol::{InvokeRequest, Mode},
 };
+
+#[path = "../src/cli/make_program.rs"]
+mod make_program;
+use make_program::make_program;
 
 struct ChildGuard(Option<Child>);
 
@@ -189,7 +194,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_codex);
 
     let cli_sock = gw_run.join("harness.sock");
     let gw_cfg_path = dir.path().join("gateway.json");
@@ -684,7 +689,8 @@ async fn gateway_cli_receipt_recovery_deduplicates_pending_outbox_and_core_event
                 "tenant": "default",
                 "id": "agy-1",
                 "family": "agy",
-                "driver": "agy-print"
+                "driver": "agy-print",
+                "binary": "/unused/agy"
             }]
         }
     }))
@@ -828,7 +834,7 @@ done
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = gw_run.join("harness.sock");
     let gw_cfg_path = dir.path().join("gateway.json");
@@ -854,6 +860,7 @@ done
                 "family": "agy",
                 "driver": "agy-acp",
                 "binary": fake_agy,
+                "tested_binary_sha256": hex::encode(Sha256::digest(fs::read(&fake_agy).unwrap())),
                 "home_dir": agy_home
             }]
         }
@@ -1035,7 +1042,8 @@ async fn gateway_cli_exact_request_id_recovery_checks_pending_outbox_then_pages_
                 "tenant": "default",
                 "id": "agy-1",
                 "family": "agy",
-                "driver": "agy-print"
+                "driver": "agy-print",
+                "binary": "/unused/agy"
             }]
         }
     }))

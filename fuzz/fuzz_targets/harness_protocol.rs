@@ -53,10 +53,10 @@ fuzz_target!(|data: &[u8]| {
         let _ = claude::parse_stream_line(text);
         let _ = codex::parse_stream_line(text);
 
-        HARNESS_ENV.with(|(rt, dir, jail, srv)| {
+        HARNESS_ENV.with(|(rt, _dir, jail, srv)| {
             let _ = jail.resolve_existing(text);
             let _ = jail.resolve_for_write(text);
-            let _ = agy_acp::decode_acp_line(text, 1, dir.path());
+            let _ = agy_acp::decode_acp_line(text, 1);
 
             if let Some(ref val) = mcp_val {
                 let tool_name = val

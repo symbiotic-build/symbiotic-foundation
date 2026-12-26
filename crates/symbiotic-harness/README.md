@@ -11,6 +11,7 @@
   - `write_file` / `edit_file` (2 MiB cap, serialized under a worker file lock, atomic temp-file + `sync_all` + rename, rejects non-regular targets and ambiguous `edit_file` matches).
   - `list_dir` / `search_files` (incremental frame budgeting, JSON-encoded entries/matches, skips non-UTF-8 / `.git` / `target` in recursive search while reporting counts in metadata).
   - `run_command` (`--allow-shell` only; `timeout_secs` in `1..=120`, default `30s`; scrubs provider/vault environment variables, caps stdout/stderr at 64 KiB each, runs in an isolated process group killed on timeout or `SIGINT`/`SIGTERM`).
+- **Waiting for a place:** While all accounts are busy, the gateway sends `{"type":"waiting","waited_secs":30}` every 30 s before `started`. The client ignores these frames. A client older than this frame refuses it as unknown, so update the callers before you set `max_queue_wait_seconds`.
 - **Frame & flag limits:** NDJSON frames are capped at `16 MiB` (`MAX_NDJSON_FRAME_BYTES`, covering 2 MiB JSON-escaped writes). CLI admission caps `--prompt-file` at `4 MiB` and `--json-schema` at `16 MiB` (rejecting JSON `null` schemas locally with `invalid_input` before dialing). Up to `16` concurrent worker MCP tool tasks run per stream (`MAX_CONCURRENT_MCP_TASKS`); excess requests fail fast with `429 worker_too_many_pending_mcp_calls`.
 
 ## Usage
@@ -43,3 +44,7 @@ symbiotic-harness run \
 ```
 
 Exits `0` only on remote `success` / `end_turn` status, and non-zero on driver failures, timeouts (`invocation_timed_out`), quota/capacity refusals, or local validation errors.
+
+## Native Mode (`--mode native`)
+
+With `--mode native`, `symbiotic-harness` forwards the remote CLI's `stdout` and `stderr` bytes unchanged as they arrive, adds nothing to `stdout`, and exits with the remote process's exit code (or `128 + signal` when a signal ended it). With `--workspace <dir>` the remote program gets the worker tools for that folder, and with `--allow-shell` also `run_command`. Without `--workspace` it has no tools. `--json` is rejected. A gateway or local error before the program runs is written to `stderr` and exits with code `125` (`NATIVE_GATEWAY_ERROR_EXIT_CODE`).

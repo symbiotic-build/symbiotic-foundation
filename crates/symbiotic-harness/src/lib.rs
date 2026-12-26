@@ -1311,6 +1311,11 @@ fn tool_definitions(allow_shell: bool) -> Value {
     Value::Array(tools)
 }
 
+/// Exit code returned by `symbiotic-harness run --mode native` when a local or gateway
+/// error occurs before or during invocation (distinct from normal program exit codes
+/// `0..=124` and signal codes `128 + signal`).
+pub const NATIVE_GATEWAY_ERROR_EXIT_CODE: u8 = 125;
+
 /// Final invocation result returned to the harness caller.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HarnessResult {
@@ -1322,6 +1327,31 @@ pub struct HarnessResult {
     pub response: String,
     pub structured_output: Option<Value>,
     pub usage: UsageReport,
+}
+
+/// Final child process exit result returned by `HarnessClient::invoke_native`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeExitStatus {
+    pub run_id: String,
+    pub family: String,
+    pub account_id: String,
+    pub driver: String,
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl NativeExitStatus {
+    /// Convert the child exit status into a process exit byte: normal exit code as-is,
+    /// or `128 + signal` when a signal ended the program.
+    pub fn process_exit_code(&self) -> u8 {
+        if let Some(code) = self.code {
+            u8::try_from(code).unwrap_or((code & 0xff) as u8)
+        } else if let Some(sig) = self.signal {
+            u8::try_from(128i32.saturating_add(sig)).unwrap_or(1)
+        } else {
+            1
+        }
+    }
 }
 
 /// Client connecting from a worker sandbox over HTTP/2 `h2c` to `harness.sock` or `cli.sock`.
@@ -1397,6 +1427,181 @@ pub fn encode_ndjson_line<T: serde::Serialize + ?Sized>(frame: &T) -> Result<Byt
     Ok(Bytes::from(writer.buf))
 }
 
+/// An open call: the gateway's answer, and the sender for further frames of the caller.
+struct OpenCall {
+    tx: mpsc::Sender<Bytes>,
+    reader: NdjsonReader,
+    connection: tokio::task::JoinHandle<hyper::Result<()>>,
+}
+
+impl OpenCall {
+    async fn start(
+        socket_path: &Path,
+        run_id_header: Option<&str>,
+        invoke_line: Bytes,
+        cancel: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> Result<Self> {
+        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
+            HarnessError::Protocol(format!("connect {}: {e}", socket_path.display()))
+        })?;
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .map_err(|e| HarnessError::Protocol(format!("h2c handshake failed: {e}")))?;
+        let connection = tokio::spawn(conn);
+
+        let (tx, mut rx) = mpsc::channel::<Bytes>(64);
+        let body_stream = poll_fn(move |cx| match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(line)) => {
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(line))))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        });
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(protocol::ROUTE)
+            .header(header::HOST, "localhost")
+            .header("content-type", "application/x-ndjson");
+        if let Some(run) = run_id_header {
+            builder = builder.header(protocol::RUN, run);
+        }
+        let http_req = builder
+            .body(StreamBody::new(body_stream))
+            .map_err(|e| HarnessError::Protocol(format!("build_request: {e}")))?;
+
+        tx.send(invoke_line)
+            .await
+            .map_err(|_| HarnessError::Protocol("send_invoke_failed".into()))?;
+
+        let response = tokio::select! {
+            biased;
+            () = cancel => Err(HarnessError::Protocol("cancelled".into())),
+            res = sender.send_request(http_req) => {
+                res.map_err(|e| HarnessError::Protocol(format!("send_request_failed: {e}")))
+            }
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                connection.abort();
+                return Err(err);
+            }
+        };
+        if response.status() != StatusCode::OK {
+            let reason = response
+                .headers()
+                .get(protocol::ERROR)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("harness_rejected")
+                .to_string();
+            connection.abort();
+            return Err(HarnessError::Protocol(format!(
+                "http {}: {reason}",
+                response.status()
+            )));
+        }
+        Ok(Self {
+            tx,
+            reader: NdjsonReader::new(response.into_body(), MAX_NDJSON_FRAME_BYTES),
+            connection,
+        })
+    }
+
+    async fn end(self) {
+        drop(self.tx);
+        self.connection.abort();
+        let _ = self.connection.await;
+    }
+}
+
+/// Answers the tool requests of one call from the worker's folder.
+struct ToolAnswers {
+    server: WorkerMcpServer,
+    tx: mpsc::Sender<Bytes>,
+    places: Arc<Semaphore>,
+    running: tokio::task::JoinSet<()>,
+}
+
+impl ToolAnswers {
+    fn new(server: WorkerMcpServer, tx: mpsc::Sender<Bytes>) -> Self {
+        Self {
+            server,
+            tx,
+            places: Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_TASKS)),
+            running: tokio::task::JoinSet::new(),
+        }
+    }
+
+    fn start(&mut self, id: String, body: Value) {
+        while self.running.try_join_next().is_some() {}
+        let Ok(place) = self.places.clone().try_acquire_owned() else {
+            let rpc_id = match body.get("id") {
+                Some(Value::Number(n)) => Value::Number(n.clone()),
+                Some(Value::String(s)) if s.len() <= 256 => Value::String(s.clone()),
+                _ => Value::Null,
+            };
+            drop(body);
+            let overload = json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {
+                    "code": -32000,
+                    "message": "worker_too_many_pending_mcp_calls"
+                }
+            });
+            if let Ok(line) = encode_ndjson_line(&ClientFrame::McpResponse {
+                id,
+                status: 429,
+                body: overload,
+            }) {
+                let _ = self.tx.try_send(line);
+            }
+            return;
+        };
+        let server = self.server.clone();
+        let tx = self.tx.clone();
+        self.running.spawn(async move {
+            let _place = place;
+            let rpc_id = body.get("id").cloned();
+            let (status, resp_body) = server.handle_rpc(&body).await;
+            let line = match encode_ndjson_line(&ClientFrame::McpResponse {
+                id: id.clone(),
+                status,
+                body: resp_body,
+            }) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let fallback = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id.unwrap_or(Value::Null),
+                        "error": {
+                            "code": -32000,
+                            "message": "tool_response_too_large"
+                        }
+                    });
+                    let Ok(bytes) = encode_ndjson_line(&ClientFrame::McpResponse {
+                        id,
+                        status: 200,
+                        body: fallback,
+                    }) else {
+                        return;
+                    };
+                    bytes
+                }
+            };
+            let _ = tx.send(line).await;
+        });
+    }
+
+    /// End every running tool, also a shell command and its children.
+    async fn stop(mut self) {
+        self.running.abort_all();
+        while self.running.join_next().await.is_some() {}
+    }
+}
+
 impl HarnessClient {
     /// Execute one invocation end-to-end with file-only workspace tools (`allow_shell = false`).
     pub async fn invoke(
@@ -1437,6 +1642,11 @@ impl HarnessClient {
         mut request: InvokeRequest,
         cancel: F,
     ) -> Result<HarnessResult> {
+        if request.mode == Mode::Native {
+            return Err(HarnessError::InvalidInput(
+                "native mode requires HarnessClient::invoke_native".into(),
+            ));
+        }
         if request.mcp_tools.is_empty() && request.mode == Mode::McpBridge {
             request.mcp_tools = WorkerMcpServer::tool_names_for(allow_shell);
         }
@@ -1445,90 +1655,35 @@ impl HarnessClient {
         let jail = WorkspaceJail::new(workspace_root)?;
         let mcp_server = WorkerMcpServer::with_shell(jail, allow_shell);
 
-        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
-            HarnessError::Protocol(format!("connect {}: {e}", socket_path.display()))
-        })?;
-        let (mut sender, conn) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-                .await
-                .map_err(|e| HarnessError::Protocol(format!("h2c handshake failed: {e}")))?;
-        let conn_task = tokio::spawn(conn);
-
-        let (tx, mut rx) = mpsc::channel::<Bytes>(64);
-        let body_stream = poll_fn(move |cx| match rx.poll_recv(cx) {
-            std::task::Poll::Ready(Some(line)) => {
-                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Frame::data(line))))
-            }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        });
-
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri(protocol::ROUTE)
-            .header(header::HOST, "localhost")
-            .header("content-type", "application/x-ndjson");
-        if let Some(run) = run_id_header {
-            builder = builder.header(protocol::RUN, run);
-        }
-        let http_req = builder
-            .body(StreamBody::new(body_stream))
-            .map_err(|e| HarnessError::Protocol(format!("build_request: {e}")))?;
-
         tokio::pin!(cancel);
-
-        tx.send(invoke_line)
-            .await
-            .map_err(|_| HarnessError::Protocol("send_invoke_failed".into()))?;
-
-        let response = tokio::select! {
-            biased;
-            _ = &mut cancel => {
-                drop(tx);
-                conn_task.abort();
-                let _ = conn_task.await;
-                return Err(HarnessError::Protocol("cancelled".into()));
-            }
-            res = sender.send_request(http_req) => {
-                res.map_err(|e| HarnessError::Protocol(format!("send_request_failed: {e}")))?
-            }
-        };
-        if response.status() != StatusCode::OK {
-            let reason = response
-                .headers()
-                .get(protocol::ERROR)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("harness_rejected")
-                .to_string();
-            return Err(HarnessError::Protocol(format!(
-                "http {}: {reason}",
-                response.status()
-            )));
-        }
-
-        let mut reader = NdjsonReader::new(response.into_body(), MAX_NDJSON_FRAME_BYTES);
+        let mut open =
+            OpenCall::start(socket_path, run_id_header, invoke_line, cancel.as_mut()).await?;
         let mut run_id = run_id_header.unwrap_or("unknown").to_string();
         let mut family = String::new();
         let mut account_id = String::new();
         let mut driver = String::new();
-        let mut mcp_tasks = tokio::task::JoinSet::new();
-        let mcp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_TASKS));
+        let mut answers = ToolAnswers::new(mcp_server, open.tx.clone());
 
         let final_outcome = loop {
-            while mcp_tasks.try_join_next().is_some() {}
             let next_line = tokio::select! {
                 biased;
                 _ = &mut cancel => {
                     break Err(HarnessError::Protocol("cancelled".into()));
                 }
-                line = reader.next_line() => line?,
+                line = open.reader.next_line() => match line {
+                    Ok(line) => line,
+                    Err(err) => break Err(err),
+                },
             };
             let Some(line) = next_line else {
                 break Err(HarnessError::Protocol(
                     "stream_closed_before_completed".into(),
                 ));
             };
-            let frame: ServerFrame = serde_json::from_str(&line)?;
+            let frame: ServerFrame = match serde_json::from_str(&line) {
+                Ok(frame) => frame,
+                Err(err) => break Err(HarnessError::Json(err)),
+            };
             match frame {
                 ServerFrame::Started {
                     run_id: r,
@@ -1541,65 +1696,7 @@ impl HarnessClient {
                     account_id = a;
                     driver = d;
                 }
-                ServerFrame::McpRequest { id, body } => {
-                    let Ok(permit) = mcp_sem.clone().try_acquire_owned() else {
-                        let rpc_id = match body.get("id") {
-                            Some(Value::Number(n)) => Value::Number(n.clone()),
-                            Some(Value::String(s)) if s.len() <= 256 => Value::String(s.clone()),
-                            _ => Value::Null,
-                        };
-                        drop(body);
-                        let overload = json!({
-                            "jsonrpc": "2.0",
-                            "id": rpc_id,
-                            "error": {
-                                "code": -32000,
-                                "message": "worker_too_many_pending_mcp_calls"
-                            }
-                        });
-                        if let Ok(line) = encode_ndjson_line(&ClientFrame::McpResponse {
-                            id,
-                            status: 429,
-                            body: overload,
-                        }) {
-                            let _ = tx.try_send(line);
-                        }
-                        continue;
-                    };
-                    let srv = mcp_server.clone();
-                    let reply_tx = tx.clone();
-                    mcp_tasks.spawn(async move {
-                        let _permit = permit;
-                        let rpc_id = body.get("id").cloned();
-                        let (status, resp_body) = srv.handle_rpc(&body).await;
-                        let line = match encode_ndjson_line(&ClientFrame::McpResponse {
-                            id: id.clone(),
-                            status,
-                            body: resp_body,
-                        }) {
-                            Ok(bytes) => bytes,
-                            Err(_) => {
-                                let fallback = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": rpc_id.unwrap_or(Value::Null),
-                                    "error": {
-                                        "code": -32000,
-                                        "message": "tool_response_too_large"
-                                    }
-                                });
-                                let Ok(bytes) = encode_ndjson_line(&ClientFrame::McpResponse {
-                                    id,
-                                    status: 200,
-                                    body: fallback,
-                                }) else {
-                                    return;
-                                };
-                                bytes
-                            }
-                        };
-                        let _ = reply_tx.send(line).await;
-                    });
-                }
+                ServerFrame::McpRequest { id, body } => answers.start(id, body),
                 ServerFrame::Completed {
                     status,
                     response,
@@ -1620,17 +1717,170 @@ impl HarnessClient {
                 ServerFrame::Error { code, message } => {
                     break Err(HarnessError::Remote(format!("{code}: {message}")));
                 }
-                ServerFrame::TextDelta { .. }
+                ServerFrame::Waiting { .. }
+                | ServerFrame::TextDelta { .. }
                 | ServerFrame::ToolEvent { .. }
                 | ServerFrame::Usage(_) => {}
+                ServerFrame::Stdout { .. }
+                | ServerFrame::Stderr { .. }
+                | ServerFrame::Exit { .. } => {
+                    break Err(HarnessError::Protocol("unexpected_native_frame".into()));
+                }
             }
         };
 
-        mcp_tasks.abort_all();
-        while mcp_tasks.join_next().await.is_some() {}
-        drop(tx);
-        conn_task.abort();
-        let _ = conn_task.await;
+        answers.stop().await;
+        open.end().await;
+        final_outcome
+    }
+
+    /// Execute a `Mode::Native` invocation without worker tools, forwarding raw stdout and stderr
+    /// chunks byte-for-byte to `stdout` and `stderr` as they arrive.
+    pub async fn invoke_native<WOut, WErr>(
+        socket_path: &Path,
+        run_id_header: Option<&str>,
+        request: InvokeRequest,
+        stdout: WOut,
+        stderr: WErr,
+    ) -> Result<NativeExitStatus>
+    where
+        WOut: Write,
+        WErr: Write,
+    {
+        Self::invoke_native_until(
+            socket_path,
+            run_id_header,
+            request,
+            None,
+            stdout,
+            stderr,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    /// Execute a `Mode::Native` invocation, cancelling the remote program if `cancel`
+    /// completes before `ServerFrame::Exit`. The remote program gets the tools of `worker`.
+    pub async fn invoke_native_until<WOut, WErr, F>(
+        socket_path: &Path,
+        run_id_header: Option<&str>,
+        mut request: InvokeRequest,
+        worker: Option<WorkerMcpServer>,
+        mut stdout: WOut,
+        mut stderr: WErr,
+        cancel: F,
+    ) -> Result<NativeExitStatus>
+    where
+        WOut: Write,
+        WErr: Write,
+        F: std::future::Future<Output = ()>,
+    {
+        if request.mode != Mode::Native {
+            return Err(HarnessError::InvalidInput(
+                "invoke_native requires mode=native".into(),
+            ));
+        }
+        request.mcp_tools = worker.as_ref().map_or_else(Vec::new, |worker| {
+            WorkerMcpServer::tool_names_for(worker.allow_shell)
+        });
+        request.validate()?;
+        let invoke_line = encode_ndjson_line(&ClientFrame::Invoke(request))?;
+
+        tokio::pin!(cancel);
+        let mut open =
+            OpenCall::start(socket_path, run_id_header, invoke_line, cancel.as_mut()).await?;
+        let mut run_id = run_id_header.unwrap_or("unknown").to_string();
+        let mut family = String::new();
+        let mut account_id = String::new();
+        let mut driver = String::new();
+        let mut answers = worker.map(|worker| ToolAnswers::new(worker, open.tx.clone()));
+
+        let final_outcome = loop {
+            let next_line = tokio::select! {
+                biased;
+                _ = &mut cancel => {
+                    if let Ok(cancel_line) = encode_ndjson_line(&ClientFrame::Cancel {}) {
+                        let _ = open.tx.try_send(cancel_line);
+                    }
+                    break Err(HarnessError::Protocol("cancelled".into()));
+                }
+                line = open.reader.next_line() => match line {
+                    Ok(line) => line,
+                    Err(err) => break Err(err),
+                },
+            };
+            let Some(line) = next_line else {
+                break Err(HarnessError::Protocol("stream_closed_before_exit".into()));
+            };
+            let frame: ServerFrame = match serde_json::from_str(&line) {
+                Ok(frame) => frame,
+                Err(err) => break Err(HarnessError::Json(err)),
+            };
+            match frame {
+                ServerFrame::Started {
+                    run_id: r,
+                    family: f,
+                    account_id: a,
+                    driver: d,
+                } => {
+                    run_id = r;
+                    family = f;
+                    account_id = a;
+                    driver = d;
+                }
+                ServerFrame::Waiting { .. } => {}
+                ServerFrame::Stdout { data } => {
+                    if let Err(err) = stdout.write_all(&data).and_then(|()| stdout.flush()) {
+                        break Err(HarnessError::Io(err));
+                    }
+                }
+                ServerFrame::Stderr { data } => {
+                    if let Err(err) = stderr.write_all(&data).and_then(|()| stderr.flush()) {
+                        break Err(HarnessError::Io(err));
+                    }
+                }
+                ServerFrame::Exit { code, signal } => {
+                    let valid = match (code, signal) {
+                        (Some(_), None) => true,
+                        (None, Some(sig)) => (1..=127).contains(&sig),
+                        _ => false,
+                    };
+                    if !valid {
+                        break Err(HarnessError::Protocol("invalid_exit_frame".into()));
+                    }
+                    break Ok(NativeExitStatus {
+                        run_id,
+                        family,
+                        account_id,
+                        driver,
+                        code,
+                        signal,
+                    });
+                }
+                ServerFrame::Error { code, message } => {
+                    break Err(HarnessError::Remote(format!("{code}: {message}")));
+                }
+                ServerFrame::McpRequest { id, body } => match &mut answers {
+                    Some(answers) => answers.start(id, body),
+                    None => {
+                        break Err(HarnessError::Protocol("tool_request_without_worker".into()));
+                    }
+                },
+                ServerFrame::TextDelta { .. }
+                | ServerFrame::ToolEvent { .. }
+                | ServerFrame::Usage(_)
+                | ServerFrame::Completed { .. } => {
+                    break Err(HarnessError::Protocol(
+                        "unexpected_frame_in_native_mode".into(),
+                    ));
+                }
+            }
+        };
+
+        if let Some(answers) = answers {
+            answers.stop().await;
+        }
+        open.end().await;
         final_outcome
     }
 }

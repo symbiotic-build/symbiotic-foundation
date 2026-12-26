@@ -109,6 +109,7 @@ async fn cli_pool_rechecks_quota_and_cooldown_after_selection_delay() {
         let mut cfg = base_gateway_config(
             dir.path(),
             CliConfig {
+                max_queue_wait_seconds: 0,
                 socket_path: dir.path().join("harness.sock"),
                 group_readable: false,
                 max_connections: 16,
@@ -281,6 +282,7 @@ async fn cli_pool_fetches_open_codex_budget_once_per_acquire() {
     let mut cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: dir.path().join("harness.sock"),
             group_readable: false,
             max_connections: 16,
@@ -413,6 +415,7 @@ async fn records_run_skips_startup_quota_lookup_for_ungated_native_accounts() {
     let mut cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: dir.path().join("harness.sock"),
             group_readable: false,
             max_connections: 16,
@@ -475,7 +478,7 @@ async fn gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_
         "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":5,\"num_turns\":1,\"result\":\"ok\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}'\n",
     )
     .unwrap();
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_claude);
 
     let fake_agy = dir.path().join("fake-agy-ok.sh");
     fs::write(
@@ -483,15 +486,16 @@ async fn gateway_cli_returns_uncertain_error_with_request_id_when_outbox_insert_
         "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"event\":\"complete\",\"status\":\"success\",\"response\":\"ok\"}'\n",
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("c1", DriverKind::Claude);
     acc.family = "claude".into();
-    acc.binary = Some(fake_claude);
+    use_binary(&mut acc, fake_claude);
     let mut agy_acc = test_account("a2", DriverKind::AgyPrint);
-    agy_acc.binary = Some(fake_agy);
+    use_binary(&mut agy_acc, fake_agy);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -592,15 +596,16 @@ async fn gateway_cli_shutdown_and_timeout_surface_receipt_persist_failure() {
         started_flag.display()
     );
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut a1 = test_account("a1", DriverKind::AgyPrint);
-    a1.binary = Some(fake_agy.clone());
+    use_binary(&mut a1, fake_agy.clone());
     let mut c2 = test_account("c2", DriverKind::Claude);
     c2.family = "claude".into();
-    c2.binary = Some(fake_agy);
+    use_binary(&mut c2, fake_agy);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -734,11 +739,11 @@ esac
         log = args_log.display()
     );
     fs::write(&fake_claude, claude_script).unwrap();
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_claude);
 
     let fake_agy = dir.path().join("fake-agy-schema.sh");
     let agy_script = r#"#!/bin/sh
-case "$*" in
+case "$(cat)" in
   *raw-null*)
 printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"null","usage":{"input_tokens":3,"output_tokens":2}}}'
 ;;
@@ -754,20 +759,21 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"ok","u
 esac
 "#;
     fs::write(&fake_agy, agy_script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut c1 = test_account("c1", DriverKind::Claude);
     c1.family = "claude".into();
-    c1.binary = Some(fake_claude.clone());
+    use_binary(&mut c1, fake_claude.clone());
     let mut c2 = test_account("c2", DriverKind::Claude);
     c2.family = "claude".into();
-    c2.binary = Some(fake_claude);
+    use_binary(&mut c2, fake_claude);
     let mut agy1 = test_account("agy1", DriverKind::AgyPrint);
     agy1.family = "agy".into();
     agy1.cooldown_secs = 0;
-    agy1.binary = Some(fake_agy);
+    use_binary(&mut agy1, fake_agy);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -943,13 +949,14 @@ async fn gateway_cli_quota_refusal_surfaces_receipt_persist_failure_and_shutdown
         spawns_log.display()
     );
     fs::write(&fake_codex, script).unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_codex);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut codex = test_account("codex-1", DriverKind::Codex);
     codex.family = "codex".into();
-    codex.binary = Some(fake_codex);
+    use_binary(&mut codex, fake_codex);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -1042,14 +1049,15 @@ async fn gateway_cli_slot_remains_held_while_cooldown_persists() {
     fs::create_dir_all(&ws).unwrap();
     let fake_agy = dir.path().join("fake-agy-fail.sh");
     fs::write(&fake_agy, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("a1", DriverKind::AgyPrint);
     acc.max_in_flight = 1;
     acc.cooldown_secs = 60;
-    acc.binary = Some(fake_agy);
+    use_binary(&mut acc, fake_agy);
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,
@@ -1201,7 +1209,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         log = invocations_log.display()
     );
     fs::write(&fake_agy, script).unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let fake_claude = dir.path().join("fake-claude-independent-ok.sh");
     fs::write(
@@ -1209,7 +1217,7 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
         "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":5,\"num_turns\":1,\"result\":\"independent-cli-ok\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}'\n",
     )
     .unwrap();
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_claude);
 
     let key_path_a1 = dir.path().join("pass_a1.key");
     fs::write(&key_path_a1, "secret-token-a1").unwrap();
@@ -1257,15 +1265,16 @@ printf '%s\n' '{{"event":"complete","status":"success","response":"should never 
     let mut acc1 = test_account("a1", DriverKind::AgyPrint);
     acc1.max_in_flight = 1;
     acc1.cooldown_secs = 60;
-    acc1.binary = Some(fake_agy);
+    use_binary(&mut acc1, fake_agy);
 
     let mut acc2 = test_account("a2", DriverKind::Claude);
     acc2.family = "claude".into();
     acc2.max_in_flight = 1;
     acc2.cooldown_secs = 60;
-    acc2.binary = Some(fake_claude);
+    use_binary(&mut acc2, fake_claude);
 
     let cli_cfg = CliConfig {
+        max_queue_wait_seconds: 0,
         socket_path: cli_sock.clone(),
         group_readable: false,
         max_connections: 16,

@@ -99,8 +99,10 @@ impl Drop for McpRelay {
 
 impl McpRelay {
     /// Bind an ephemeral `127.0.0.1:0` HTTP/1.1 MCP endpoint forwarding requests into `tx_to_worker`.
+    /// The program gets an error instead of a tool answer with more than `max_answer_bytes` of text.
     pub(crate) async fn start(
         tx_to_worker: crate::cli::FrameSender,
+        max_answer_bytes: Option<usize>,
     ) -> Result<(Self, McpRelayHandle), GatewayError> {
         let mut token_bytes = [0u8; 32];
         token_bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -122,6 +124,7 @@ impl McpRelay {
             admission: Arc::new(Semaphore::new(MAX_PENDING_MCP_CALLS)),
             pending,
             tx_to_worker,
+            max_answer_bytes,
         });
         let conn_sem = Arc::new(Semaphore::new(MAX_RELAY_CONNECTIONS));
 
@@ -195,6 +198,7 @@ struct RelayState {
     admission: Arc<Semaphore>,
     pending: PendingMap,
     tx_to_worker: crate::cli::FrameSender,
+    max_answer_bytes: Option<usize>,
 }
 
 impl RelayState {
@@ -299,7 +303,10 @@ impl RelayState {
         }
 
         match tokio::time::timeout(DEFAULT_CALL_TIMEOUT, rx).await {
-            Ok(Ok((status, body))) => {
+            Ok(Ok((status, mut body))) => {
+                if let Some(limit) = self.max_answer_bytes {
+                    refuse_long_answer(&mut body, limit);
+                }
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
                 if status == StatusCode::ACCEPTED {
                     empty_accepted_response()
@@ -323,6 +330,31 @@ impl RelayState {
             }
         }
     }
+}
+
+/// Replace a tool answer with more than `limit` bytes of text by an error that tells the model what to do.
+fn refuse_long_answer(body: &mut Value, limit: usize) {
+    let Some(parts) = body.pointer("/result/content").and_then(Value::as_array) else {
+        return;
+    };
+    let bytes: usize = parts
+        .iter()
+        .filter_map(|part| part.get("text").or_else(|| part.pointer("/resource/text")))
+        .filter_map(Value::as_str)
+        .map(|text| text.len() + 1)
+        .sum();
+    if bytes <= limit {
+        return;
+    }
+    let text = format!(
+        "This answer has {bytes} bytes and was not passed on. At most {limit} bytes fit into one answer. \
+         The call itself has run. Ask again for a smaller part, for example fewer lines, and then for the rest. \
+         Do not repeat a command that changes something: write its output to a file and read that in parts."
+    );
+    body["result"] = serde_json::json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": text }],
+    });
 }
 
 fn empty_accepted_response() -> Response<Full<Bytes>> {
@@ -368,10 +400,44 @@ mod tests {
         assert!(rendered.contains("REDACTED"));
     }
 
+    #[test]
+    fn a_long_answer_becomes_an_error_that_says_so() {
+        let answer = |content: Value| serde_json::json!({"jsonrpc":"2.0","id":7,"result":{"content":content}});
+        let text = |n: usize| serde_json::json!({"type":"text","text":"ž".repeat(n)});
+        // Two bytes for each letter and one for the end of each part.
+        for fits in [
+            serde_json::json!([text(49)]),
+            serde_json::json!([text(24), text(24)]),
+            serde_json::json!([{"type":"image","data":"A".repeat(500)}]),
+        ] {
+            let mut body = answer(fits);
+            let before = body.clone();
+            refuse_long_answer(&mut body, 99);
+            assert_eq!(body, before);
+        }
+        for too_long in [
+            serde_json::json!([text(50)]),
+            serde_json::json!([text(25), text(25)]),
+            serde_json::json!([{"type":"resource","resource":{"text":"x".repeat(200)}}]),
+        ] {
+            let mut body = answer(too_long);
+            refuse_long_answer(&mut body, 99);
+            assert_eq!(body["id"], 7);
+            assert_eq!(body["result"]["isError"], true);
+            let message = body["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(message.contains("At most 99 bytes"), "{message}");
+        }
+        let mut list =
+            serde_json::json!({"id":1,"result":{"tools":[{"description":"x".repeat(200)}]}});
+        let before = list.clone();
+        refuse_long_answer(&mut list, 99);
+        assert_eq!(list, before);
+    }
+
     #[tokio::test]
     async fn mcp_relay_enforces_bearer_and_routes_rpc() {
         let (tx, mut rx) = crate::cli::frame_channel(4);
-        let (relay, handle) = McpRelay::start(tx).await.unwrap();
+        let (relay, handle) = McpRelay::start(tx, None).await.unwrap();
         let endpoint = relay.endpoint().clone();
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -419,7 +485,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_relay_rejects_near_limit_frame_overflow_without_closing_stream() {
         let (tx, mut rx) = crate::cli::frame_channel(4);
-        let (relay, handle) = McpRelay::start(tx).await.unwrap();
+        let (relay, handle) = McpRelay::start(tx, None).await.unwrap();
         let endpoint = relay.endpoint().clone();
 
         // Construct a valid JSON-RPC body slightly below MAX_MCP_BODY_BYTES (16 MiB) whose
@@ -493,7 +559,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (tx, mut rx) = crate::cli::frame_channel(32);
-        let (relay, handle) = McpRelay::start(tx).await.unwrap();
+        let (relay, handle) = McpRelay::start(tx, None).await.unwrap();
         let endpoint = relay.endpoint().clone();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 

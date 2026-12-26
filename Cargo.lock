@@ -1708,6 +1708,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "symbiotic-ai-runtime",
  "symbiotic-core",
@@ -1730,6 +1731,7 @@ dependencies = [
 name = "symbiotic-harness"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http-body-util",

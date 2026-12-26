@@ -1,5 +1,6 @@
 //! Closed-gate usage reads against a local provider fixture.
 use super::*;
+use crate::cli::make_program::make_program;
 
 fn usage_config(config: &mut GatewayConfig) {
     login_config(config);
@@ -217,7 +218,7 @@ async fn shared_native_cli_reopens_from_passthrough_usage() {
         let dir = config.state_dir.parent().unwrap();
         let binary = dir.join("synthetic-codex.sh");
         fs::write(&binary, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"opened\"}}' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n").unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        make_program(&binary);
         config.cli = Some(serde_json::from_value(json!({
             "socket_path": dir.join("cli.sock"), "runtime_root": dir.join("runtime"),
             "accounts": [{"tenant":"tenant", "id":"account", "family":"codex",

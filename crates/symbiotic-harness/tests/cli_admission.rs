@@ -538,3 +538,203 @@ async fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non
         server_task.abort();
     }
 }
+
+/// A gateway that answers every call with the same frames, or refuses it with a reason when there are none. It
+/// sends the final frame only after the caller has answered each tool request, and returns those answers.
+#[cfg(unix)]
+async fn answer_one_call(
+    listener: tokio::net::UnixListener,
+    frames: Vec<symbiotic_harness::protocol::ServerFrame>,
+) -> Vec<serde_json::Value> {
+    use hyper::{Response, body::Frame, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use symbiotic_harness::{encode_ndjson_line, ndjson::NdjsonReader, protocol};
+
+    let (answered, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let (stream, _) = listener.accept().await.unwrap();
+    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+        let (frames, answered) = (frames.clone(), answered.clone());
+        async move {
+            let mut reader =
+                NdjsonReader::new(request.into_body(), protocol::MAX_NDJSON_FRAME_BYTES);
+            let invoke = reader.next_line().await.unwrap().unwrap();
+            assert!(invoke.contains(r#""mode":"native""#), "{invoke}");
+            let mut response = Response::builder();
+            if frames.is_empty() {
+                response = response
+                    .status(503)
+                    .header(protocol::ERROR, "gateway_stopping");
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                for frame in frames {
+                    let is_request = matches!(frame, protocol::ServerFrame::McpRequest { .. });
+                    let _ = tx.send(encode_ndjson_line(&frame).unwrap()).await;
+                    if is_request && let Ok(Some(line)) = reader.next_line().await {
+                        let _ = answered.send(serde_json::from_str(&line).unwrap());
+                    }
+                }
+            });
+            let body = futures_util::stream::poll_fn(move |cx| {
+                rx.poll_recv(cx)
+                    .map(|line| line.map(|line| Ok::<_, std::io::Error>(Frame::data(line))))
+            });
+            Ok::<_, hyper::Error>(
+                response
+                    .body(http_body_util::StreamBody::new(body))
+                    .unwrap(),
+            )
+        }
+    });
+    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+    let mut seen = Vec::new();
+    while let Ok(answer) = answers.try_recv() {
+        seen.push(answer);
+    }
+    seen
+}
+
+/// Run the program in native mode against `answer_one_call`.
+#[cfg(unix)]
+async fn run_native(
+    frames: Vec<symbiotic_harness::protocol::ServerFrame>,
+    extra: &[&str],
+) -> (std::process::Output, Vec<serde_json::Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("native.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(answer_one_call(listener, frames));
+    let mut program = tokio::process::Command::new(env!("CARGO_BIN_EXE_symbiotic-harness"));
+    program.arg("run").arg("--socket").arg(&socket);
+    program.args(["--family", "agy", "--mode", "native", "--prompt", "hi"]);
+    let limit = std::time::Duration::from_secs(10);
+    let output = tokio::time::timeout(limit, program.args(extra).output())
+        .await
+        .expect("the program did not end")
+        .unwrap();
+    // This ends a server that the program never called.
+    let _ = tokio::net::UnixStream::connect(&socket).await;
+    (output, server.await.unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_mode_passes_on_output_and_exit_code_and_keeps_its_own_errors_apart() {
+    use symbiotic_harness::protocol::ServerFrame::{Error, Exit, Stderr, Stdout};
+
+    let exit = |code, signal| Exit { code, signal };
+    let raw = vec![
+        Stdout {
+            data: vec![0, 0xff, 0xfe, b'o'],
+        },
+        Stderr {
+            data: vec![0x80, 0, b'e'],
+        },
+        Stdout {
+            data: vec![b'u', 0, 0xc3],
+        },
+        Stderr { data: vec![0xff] },
+        exit(Some(0), None),
+    ];
+    let busy = Error {
+        code: "account_unavailable".into(),
+        message: "all accounts busy".into(),
+    };
+    let own = i32::from(symbiotic_harness::NATIVE_GATEWAY_ERROR_EXIT_CODE);
+    // The frames, more switches, and the program's exit code, output and error text.
+    type Case<'a> = (
+        Vec<symbiotic_harness::protocol::ServerFrame>,
+        &'a [&'a str],
+        i32,
+        &'a [u8],
+        &'a [u8],
+    );
+    let cases: [Case; 7] = [
+        (
+            raw.clone(),
+            &[],
+            0,
+            &[0, 0xff, 0xfe, b'o', b'u', 0, 0xc3],
+            &[0x80, 0, b'e', 0xff],
+        ),
+        (vec![exit(Some(42), None)], &[], 42, b"", b""),
+        (vec![exit(None, Some(9))], &[], 128 + 9, b"", b""),
+        (vec![busy], &[], own, b"", b"account_unavailable"),
+        (vec![], &[], own, b"", b"gateway_stopping"),
+        (
+            raw.clone(),
+            &["--json"],
+            own,
+            b"",
+            b"native mode takes no --json",
+        ),
+        (
+            raw,
+            &["--allow-shell"],
+            own,
+            b"",
+            b"--allow-shell requires --workspace",
+        ),
+    ];
+    for (frames, extra, code, stdout, stderr) in cases {
+        let (output, _) = run_native(frames, extra).await;
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{text}");
+        assert_eq!(output.stdout, stdout, "{text}");
+        if code == own {
+            assert!(
+                text.contains(std::str::from_utf8(stderr).unwrap()),
+                "{text}"
+            );
+        } else {
+            assert_eq!(output.stderr, stderr);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_mode_answers_tool_requests_from_the_workspace() {
+    use symbiotic_harness::protocol::ServerFrame::{Exit, McpRequest};
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "marker 7391").unwrap();
+    let folder = workspace.path().to_str().unwrap();
+    let request = |tool: &str, arguments: serde_json::Value| McpRequest {
+        id: tool.into(),
+        body: serde_json::json!({
+            "jsonrpc": "2.0", "id": tool, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }),
+    };
+    let frames = vec![
+        request("read_file", serde_json::json!({ "path": "note.txt" })),
+        request(
+            "run_command",
+            serde_json::json!({ "command": "cat note.txt" }),
+        ),
+        Exit {
+            code: Some(0),
+            signal: None,
+        },
+    ];
+    for (extra, commands_run) in [
+        (vec!["--workspace", folder], false),
+        (vec!["--workspace", folder, "--allow-shell"], true),
+    ] {
+        let (output, answers) = run_native(frames.clone(), &extra).await;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        let texts: Vec<String> = answers.iter().map(ToString::to_string).collect();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("marker 7391"), "{}", texts[0]);
+        assert_eq!(
+            texts[1].contains("marker 7391"),
+            commands_run,
+            "{}",
+            texts[1]
+        );
+    }
+}

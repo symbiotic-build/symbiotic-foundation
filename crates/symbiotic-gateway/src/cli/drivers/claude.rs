@@ -230,6 +230,7 @@ pub(crate) async fn run(
             return Err("mcp_bridge mode requires an active McpEndpoint".into());
         }
         (Mode::Stateless, _) => json!({ "mcpServers": {} }),
+        (Mode::Native, _) => return Err("claude-print does not support native mode".into()),
     };
     let mcp_config_path = ctx.runtime_dir.join("claude-mcp.json");
     let mcp_bytes = serde_json::to_vec(&mcp_config).map_err(|e| e.to_string())?;
@@ -343,14 +344,16 @@ pub(crate) async fn run(
         structured_output,
         usage,
         cli_usage,
+        native_exit: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::make_program::make_program;
     use crate::records::Usage;
-    use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::Arc};
+    use std::{collections::BTreeMap, sync::Arc};
 
     #[tokio::test]
     async fn claude_driver_enforces_flags_on_launched_child_and_passes_prompt_via_stdin() {
@@ -371,7 +374,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_
             stdin = stdin_log.display()
         );
         std::fs::write(&fake_claude, script).unwrap();
-        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_program(&fake_claude);
 
         let ctx = DriverContext {
             binary: fake_claude,

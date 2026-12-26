@@ -26,14 +26,15 @@ async fn gateway_cli_rejects_non_ascii_machine_header_and_defaults_when_absent()
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("agy-1", DriverKind::AgyPrint);
-    acc.binary = Some(fake_agy);
+    use_binary(&mut acc, fake_agy);
     let cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: cli_sock.clone(),
             group_readable: false,
             max_connections: 8,
@@ -218,21 +219,22 @@ async fn gateway_cli_stalled_initial_upload_times_out_and_releases_connection_pe
     fs::write(
         &fake_agy,
         format!(
-            "#!/bin/sh\necho ran >> \"{}\"\ncase \"$*\" in\n  *slow-sibling*)\n    : > \"{}\"\n    n=0\n    while [ ! -f \"{}\" ] && [ \"$n\" -lt 200 ]; do\n      sleep 0.05\n      n=$((n + 1))\n    done\n    pad=$(head -c 163840 /dev/zero | tr '\\0' 'S')\n    printf '%s\\n' \"{{\\\"event\\\":\\\"result\\\",\\\"result\\\":{{\\\"status\\\":\\\"SUCCESS\\\",\\\"response\\\":\\\"${{pad}}sibling-ok\\\",\\\"duration_seconds\\\":0.2,\\\"num_turns\\\":1}}}}\"\n    ;;\n  *)\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n    ;;\nesac\n",
+            "#!/bin/sh\necho ran >> \"{}\"\ncase \"$(cat)\" in\n  *slow-sibling*)\n    : > \"{}\"\n    n=0\n    while [ ! -f \"{}\" ] && [ \"$n\" -lt 200 ]; do\n      sleep 0.05\n      n=$((n + 1))\n    done\n    pad=$(head -c 163840 /dev/zero | tr '\\0' 'S')\n    printf '%s\\n' \"{{\\\"event\\\":\\\"result\\\",\\\"result\\\":{{\\\"status\\\":\\\"SUCCESS\\\",\\\"response\\\":\\\"${{pad}}sibling-ok\\\",\\\"duration_seconds\\\":0.2,\\\"num_turns\\\":1}}}}\"\n    ;;\n  *)\n    printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"permit-ok\",\"duration_seconds\":0.1,\"num_turns\":1}}}}'\n    ;;\nesac\n",
             invocations_log.display(),
             sibling_ready.display(),
             sibling_release.display(),
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("agy-1", DriverKind::AgyPrint);
-    acc.binary = Some(fake_agy);
+    use_binary(&mut acc, fake_agy);
     let mut cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: cli_sock.clone(),
             group_readable: false,
             max_connections: 1,
@@ -722,14 +724,15 @@ async fn gateway_cli_rejects_malformed_post_dispatch_frame_cancels_driver_and_pe
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let cli_sock = dir.path().join("harness.sock");
     let mut acc = test_account("agy-1", DriverKind::AgyPrint);
-    acc.binary = Some(fake_agy);
+    use_binary(&mut acc, fake_agy);
     let cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: cli_sock.clone(),
             group_readable: false,
             max_connections: 4,
@@ -887,7 +890,7 @@ async fn gateway_cli_skips_codex_launch_when_caller_disconnects_during_core_look
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_codex);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -895,11 +898,12 @@ async fn gateway_cli_skips_codex_launch_when_caller_disconnects_during_core_look
 
     let mut codex = test_account("codex-1", DriverKind::Codex);
     codex.family = "codex".into();
-    codex.binary = Some(fake_codex);
+    use_binary(&mut codex, fake_codex);
 
     let cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 4,
@@ -1136,7 +1140,7 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"egress
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    make_program(&fake_agy);
 
     let sock_dir = dir.path().join("sock");
     fs::create_dir_all(&sock_dir).unwrap();
@@ -1144,12 +1148,13 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"egress
 
     let mut acc = test_account("agy-64", DriverKind::AgyPrint);
     acc.family = family.clone();
-    acc.binary = Some(fake_agy);
+    use_binary(&mut acc, fake_agy);
     acc.egress_proxy = Some(format!("unix://{}", egress_sock.display()));
 
     let cfg = base_gateway_config(
         dir.path(),
         CliConfig {
+            max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
