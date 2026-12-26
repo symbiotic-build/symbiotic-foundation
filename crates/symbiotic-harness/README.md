@@ -14,7 +14,9 @@
   - `read_command` takes a `command_id` and returns the last page by default. Set `page` to read a specific page starting at 1. Set `wait_secs` to wait for completion. The default is 0.
   - `stop_command` takes a `command_id`, ends its process group and returns the last page. Ending the session also stops the running command.
 
-  The worker keeps the last 16 commands in unnamed temporary files. Each page contains up to 8 000 bytes of combined standard output and standard error in write order. The reply counts invalid UTF-8 bytes and shows each as a question mark. Follow the `next:` calls to wait or read more pages. Output over 64 MiB stops the command with state `output_limit_reached`.
+  Names of the worker's own tools are snake case, verb first (`run_command`). Arguments, reply labels and states are snake case too, and a time names its unit last (`wait_secs`).
+
+  The worker keeps the last 16 commands in unnamed temporary files. Each page contains up to 8 000 bytes of combined standard output and standard error in write order. The reply names the pages it did not show (`not_shown: 1-3`). It counts invalid UTF-8 bytes and shows each as a question mark, so output that is not UTF-8 cannot be restored from the pages. Follow the `next:` calls to wait or read more pages. More than 64 MiB of output stops the command with state `output_limit_reached`; the first 64 MiB stay readable.
 - **Waiting for a place:** While all accounts are busy, the gateway sends `{"type":"waiting","waited_secs":30}` every 30 s before `started`. The client ignores these frames. A client older than this frame refuses it as unknown, so update the callers before you set `max_queue_wait_seconds`.
 - **Frame & flag limits:** NDJSON frames are capped at `16 MiB` (`MAX_NDJSON_FRAME_BYTES`, covering 2 MiB JSON-escaped writes). CLI admission caps `--prompt-file` at `4 MiB` and `--json-schema` at `16 MiB` (rejecting JSON `null` schemas locally with `invalid_input` before dialing). Up to `16` concurrent worker MCP tool tasks run per stream (`MAX_CONCURRENT_MCP_TASKS`); excess requests fail fast with `429 worker_too_many_pending_mcp_calls`.
 

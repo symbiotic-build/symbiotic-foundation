@@ -2,17 +2,28 @@ use super::{HarnessError, Result, WorkerMcpServer};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    fmt::Write,
+    fmt::Write as _,
     fs::File,
-    os::unix::{fs::FileExt, process::ExitStatusExt},
+    io::{Read, Write as _},
+    os::{
+        fd::OwnedFd,
+        unix::{fs::FileExt, process::ExitStatusExt},
+    },
     process::Stdio,
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::{
+    io::AsyncReadExt,
+    net::unix::pipe,
+    sync::{oneshot, watch},
+};
 
 const KEEP: usize = 16;
 const PAGE_BYTES: u64 = 8000;
+// Pages start at fixed positions. The other 3 bytes are for a character that crosses the end.
+const PAGE_STEP: u64 = PAGE_BYTES - 3;
+const LIMIT_REACHED: &str = "output_limit_reached";
 type Outcome = Option<std::result::Result<String, String>>;
 
 pub(super) struct Commands {
@@ -52,14 +63,17 @@ impl Commands {
             )));
         }
         let file = Arc::new(tempfile::tempfile()?);
+        // The command gets a pipe and not the file, so that it cannot overwrite its earlier output.
+        let (read_end, write_end) = std::io::pipe()?;
+        let pipe = pipe::Receiver::from_owned_fd(OwnedFd::from(read_end))?;
         let mut process = tokio::process::Command::new("/bin/sh");
         process
             .arg("-c")
             .arg(script)
             .current_dir(root)
             .stdin(Stdio::null())
-            .stdout(file.try_clone()?)
-            .stderr(file.try_clone()?)
+            .stdout(write_end.try_clone()?)
+            .stderr(write_end)
             .process_group(0)
             .kill_on_drop(true);
         for key in [
@@ -76,10 +90,14 @@ impl Commands {
         let guard = ProcessGroupGuard::new(child.id());
         let (stop, request) = oneshot::channel();
         let (publish, state) = watch::channel(None);
-        let limit = self.limit;
-        let output = file.clone();
+        let output = Output {
+            file: file.clone(),
+            left: self.limit,
+        };
+        // It holds the write end. Without this, the pipe never ends.
+        drop(process);
         tokio::spawn(async move {
-            let result = supervise(child, guard, request, output, limit).await;
+            let result = supervise(child, guard, request, pipe, output).await;
             publish.send_replace(Some(result.map_err(|err| err.to_string())));
         });
         let id = format!("c{}", self.next_id);
@@ -225,29 +243,47 @@ impl WorkerMcpServer {
     }
 }
 
+struct Output {
+    file: Arc<File>,
+    left: u64,
+}
+
+impl Output {
+    /// Keep what fits below the limit. False: there was more.
+    fn append(&mut self, bytes: &[u8]) -> std::io::Result<bool> {
+        let kept = bytes.len().min(self.left as usize);
+        (&*self.file).write_all(&bytes[..kept])?;
+        self.left -= kept as u64;
+        Ok(kept == bytes.len())
+    }
+}
+
 async fn supervise(
     mut child: tokio::process::Child,
     mut guard: ProcessGroupGuard,
     mut stop: oneshot::Receiver<()>,
-    file: Arc<File>,
-    limit: u64,
+    mut pipe: pipe::Receiver,
+    mut output: Output,
 ) -> std::io::Result<String> {
     let pid = guard
         .pid
         .ok_or_else(|| std::io::Error::other("missing child pid"))?;
     let exit = wait_child_exited_no_reap(pid);
     tokio::pin!(exit);
-    let mut interval = tokio::time::interval(Duration::from_millis(250));
-    let reason = loop {
+    let mut buf = vec![0; 64 * 1024];
+    let mut open = true;
+    let mut reason = loop {
         tokio::select! {
             result = &mut exit => {
                 result?;
                 break None;
             }
             _ = &mut stop => break Some("stopped"),
-            _ = interval.tick() => {
-                if file.metadata()?.len() > limit {
-                    break Some("output_limit_reached");
+            count = pipe.read(&mut buf), if open => {
+                let count = count?;
+                open = count > 0;
+                if !output.append(&buf[..count])? {
+                    break Some(LIMIT_REACHED);
                 }
             }
         }
@@ -257,8 +293,25 @@ async fn supervise(
         exit.await?;
     }
     let status = child.wait().await?;
+    wait_group_ended(pid).await;
+    // No process of the group is left, so the rest of its output is already in the pipe.
+    let mut rest = File::from(pipe.into_nonblocking_fd()?);
+    while reason != Some(LIMIT_REACHED) {
+        match rest.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => {
+                if !output.append(&buf[..count])? {
+                    reason = Some(LIMIT_REACHED);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
     // A command that ended by itself keeps its exit code, also when a stop came at the same moment.
     Ok(match (status.code(), reason, status.signal()) {
+        (_, Some(LIMIT_REACHED), _) => LIMIT_REACHED.into(),
         (Some(code), _, _) => format!("exit_code={code}"),
         (None, Some(reason), _) => reason.into(),
         (None, None, signal) => format!(
@@ -268,9 +321,8 @@ async fn supervise(
     })
 }
 
-// Each cut starts at most 8000 bytes after the previous one. Starting from
-// a fixed multiple of 8000 could make the page after a split character too long.
-fn page_end(file: &File, cut: u64, len: u64, running: bool) -> Result<u64> {
+/// Move `cut` back to the start of a character that crosses it.
+fn character_start(file: &File, cut: u64, len: u64, running: bool) -> Result<u64> {
     let offset = cut.saturating_sub(3);
     let size = ((cut + 3).min(len) - offset) as usize;
     let mut bytes = [0; 6];
@@ -298,32 +350,17 @@ fn page_end(file: &File, cut: u64, len: u64, running: bool) -> Result<u64> {
 fn answer(id: &str, file: &File, status: &str, page: Option<u64>) -> Result<String> {
     let running = status == "running";
     let len = file.metadata()?.len();
-    let mut pages = 0u64;
-    let mut end = 0;
-    let mut selected = None;
-    let mut pending = 0;
-    loop {
-        let start = end;
-        let cut = (start + PAGE_BYTES).min(len);
-        end = page_end(file, cut, len, running)?;
-        if cut == len && end < cut {
-            pending = cut - end;
-            if start == end && pages > 0 {
-                break;
-            }
-        }
-        pages += 1;
-        if page.is_none_or(|n| n == pages) {
-            selected = Some((start, end));
-        }
-        if cut == len {
-            break;
-        }
-    }
+    let pages = len.div_ceil(PAGE_STEP).max(1);
     let page = page.unwrap_or(pages);
-    let (start, end) = selected.ok_or_else(|| {
-        HarnessError::Workspace(format!("command_id: {id}\npage must be from 1 to {pages}"))
-    })?;
+    if page > pages {
+        return Err(HarnessError::Workspace(format!(
+            "command_id: {id}\npage must be from 1 to {pages}"
+        )));
+    }
+    let start = character_start(file, (page - 1) * PAGE_STEP, len, running)?;
+    let cut = (page * PAGE_STEP).min(len);
+    let end = character_start(file, cut, len, running)?;
+    let pending = if cut == len { len - end } else { 0 };
     let mut content = vec![0; (end - start) as usize];
     file.read_exact_at(&mut content, start)?;
     let mut invalid = 0;
@@ -339,6 +376,10 @@ fn answer(id: &str, file: &File, status: &str, page: Option<u64>) -> Result<Stri
         "command_id: {id}\nstate: {status}\npage: {page} of {pages}{}\n",
         if running { " so far" } else { "" }
     );
+    if page == pages && pages > 1 {
+        let first = if pages > 2 { "1-" } else { "" };
+        writeln!(reply, "not_shown: {first}{}", pages - 1).expect("writing to a string");
+    }
     if pending > 0 {
         reply.push_str(&format!("pending_utf8_bytes: {pending}\n"));
     }
@@ -411,6 +452,17 @@ async fn wait_child_exited_no_reap(pid: u32) -> std::io::Result<()> {
     })
     .await
     .map_err(|e| std::io::Error::other(format!("waitid task failed: {e}")))?
+}
+
+/// Wait until no process of a killed group is left. Linux ends each of them on its own, some after the shell.
+async fn wait_group_ended(pid: u32) {
+    let Ok(pgid) = i32::try_from(pid) else { return };
+    // Without a parent that collects them, ended processes stay in the group. So the wait has an end.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    // SAFETY: signal 0 only asks whether the group exists.
+    while unsafe { libc::kill(-pgid, 0) } == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 struct ProcessGroupGuard {

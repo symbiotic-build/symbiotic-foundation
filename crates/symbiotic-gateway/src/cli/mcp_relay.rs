@@ -360,7 +360,14 @@ fn refuse_long_answer(body: &mut Value, limit: usize, name: &str, args: &Value) 
         // read_file joins the selected lines with newlines. The relay counts one extra byte.
         let mut remaining = limit;
         let mut count = 0;
-        for line in file.lines() {
+        // An answer with a range has no line ends of the file any more. A carriage return in it is text.
+        let ranged = !args["start_line"].is_null() || !args["end_line"].is_null();
+        let lines: Vec<&str> = if ranged {
+            file.split('\n').collect()
+        } else {
+            file.lines().collect()
+        };
+        for line in lines {
             if line.len() + 1 > remaining {
                 break;
             }
@@ -489,6 +496,14 @@ mod tests {
             refuse_long_answer(&mut part, 10_000, "read_file", &call);
             assert_eq!(part, before);
         }
+        // The worker has removed the line ends of a range, so this carriage return belongs to the text.
+        let line = format!("{}\r", "x".repeat(4999));
+        let text = [line.as_str(); 3].join("\n");
+        let mut body = json!({"result":{"content":[{"type":"text","text":text}]}});
+        let args = json!({"path":path,"start_line":1});
+        refuse_long_answer(&mut body, 10_000, "read_file", &args);
+        let message = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.contains(r#""end_line":1"#), "{message}");
         let mut body = json!({"result":{"content":[{"type":"text","text":"x".repeat(10_000)}]}});
         refuse_long_answer(&mut body, 10_000, "read_file", &json!({"path":path}));
         let message = body["result"]["content"][0]["text"].as_str().unwrap();

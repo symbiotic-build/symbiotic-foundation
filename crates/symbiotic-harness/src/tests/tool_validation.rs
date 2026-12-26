@@ -266,7 +266,7 @@ async fn run_command_returns_failure_first_and_all_pages_in_write_order() {
         .1
         .parse()
         .unwrap();
-    assert!(pages > 1);
+    assert!(last.contains(&format!("\nnot_shown: 1-{}\n", pages - 1)));
     let mut args = next_call(&last);
     let mut combined = String::new();
     for page in 1..pages {
@@ -297,14 +297,14 @@ async fn command_pages_keep_utf8_and_count_invalid_bytes() {
         &srv,
         "run_command",
         json!({
-            "command":"printf '%07999d' 0; printf '🌍' >&2; printf '\\377\\300\\200Z'"
+            "command":"printf '%07996d' 0; printf '🌍' >&2; printf '\\377\\300\\200Z'"
         }),
     )
     .await;
     assert_eq!(output(&last), "🌍???Z");
-    assert!(last.contains("invalid_utf8_bytes: 3\n"));
+    assert!(last.contains("invalid_utf8_bytes: 3\n") && last.contains("\nnot_shown: 1\n"));
     let first = command_call(&srv, "read_command", next_call(&last)).await;
-    assert_eq!(output(&first), format!("{:07999}", 0));
+    assert_eq!(output(&first), "0".repeat(7996));
 }
 
 #[tokio::test]
@@ -315,15 +315,15 @@ async fn command_pages_stay_within_limit_after_a_split_character() {
         &srv,
         "run_command",
         json!({
-            "command":"printf '%07999d' 0; printf '🌍' >&2; printf '%08000d' 1"
+            "command":"printf '%07994d' 0; printf '🌍' >&2; printf '%08000d' 1"
         }),
     )
     .await;
     let first = command_call(&srv, "read_command", next_call(&last)).await;
     let second = command_call(&srv, "read_command", next_call(&first)).await;
     let pages = [output(&first), output(&second), output(&last)];
-    assert!(pages.iter().all(|text| text.len() <= 8000));
-    assert_eq!(pages.concat(), format!("{:07999}🌍{:08000}", 0, 1));
+    assert_eq!(pages.map(str::len), [7994, 8000, 4]);
+    assert_eq!(pages.concat(), format!("{:07994}🌍{:08000}", 0, 1));
 }
 
 #[tokio::test]

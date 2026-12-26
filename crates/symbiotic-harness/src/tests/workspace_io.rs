@@ -144,7 +144,7 @@ async fn run_command_returns_running_and_rejects_a_second_start_without_waiting(
         &srv,
         "run_command",
         json!({
-            "command":"printf '%08000d' 0; read line < release; printf done; exit 7",
+            "command":"printf '%07997d' 0; read line < release; printf done; exit 7",
             "wait_secs":0
         }),
     )
@@ -169,7 +169,7 @@ async fn run_command_returns_running_and_rejects_a_second_start_without_waiting(
     let first = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let answer = command_call(&srv, "read_command", page.clone()).await;
-            if output(&answer).len() == 8000 {
+            if output(&answer).len() == 7997 {
                 break answer;
             }
             tokio::task::yield_now().await;

@@ -80,7 +80,7 @@ async fn scrub_and_pgroup_child_entrypoint() {
     let stopped = command_call(&srv, "stop_command", json!({"command_id":"c2"})).await;
     assert!(stopped.contains("state: stopped\n"));
     assert_eq!(output(&stopped), "ready");
-    wait_until_closed(&mut fifo).await;
+    assert_eq!(fifo.read(&mut [0]).unwrap(), 0, "child still holds FIFO");
 }
 
 async fn start_with_fifo(server: &WorkerMcpServer, root: &Path) -> fs::File {
@@ -125,18 +125,6 @@ async fn start_with_fifo(server: &WorkerMcpServer, root: &Path) -> fs::File {
     fifo
 }
 
-/// Linux ends each process of a killed group on its own, so a descendant can close its files just after the shell.
-async fn wait_until_closed(fifo: &mut fs::File) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while let Err(err) = fifo.read(&mut [0]) {
-            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("a descendant still holds the FIFO");
-}
-
 #[tokio::test]
 async fn ending_session_or_dropping_last_server_closes_descendant_fifo() {
     for end_session in [true, false] {
@@ -152,10 +140,18 @@ async fn ending_session_or_dropping_last_server_closes_descendant_fifo() {
         if end_session {
             let (tx, _rx) = mpsc::channel(1);
             ToolAnswers::new(other.clone(), tx).stop().await;
+            assert_eq!(fifo.read(&mut [0]).unwrap(), 0);
         } else {
             drop(other);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Err(err) = fifo.read(&mut [0]) {
+                    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
         }
-        wait_until_closed(&mut fifo).await;
     }
 }
 
@@ -167,17 +163,26 @@ async fn command_over_output_limit_stops_and_keeps_output() {
     let gate =
         std::ffi::CString::new(dir.path().join("gate").as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(gate.as_ptr(), 0o600) }, 0);
-    let answer = command_call(
-        &srv,
-        "run_command",
-        json!({
-            "command":"printf '%04097d' 0; read line < gate",
-            "wait_secs":3
-        }),
-    )
-    .await;
-    assert!(answer.contains("state: output_limit_reached\n"), "{answer}");
-    assert_eq!(output(&answer), format!("{:04097}", 0));
+    // The second command ends by itself before the worker has read all of its output.
+    for command in ["printf '%04097d' 0; read line < gate", "printf '%04097d' 0"] {
+        let answer = command_call(
+            &srv,
+            "run_command",
+            json!({"command":command,"wait_secs":3}),
+        )
+        .await;
+        assert!(answer.contains("state: output_limit_reached\n"), "{answer}");
+        assert_eq!(output(&answer), "0".repeat(4096));
+    }
+}
+
+#[tokio::test]
+async fn command_cannot_overwrite_its_earlier_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = WorkerMcpServer::with_shell(WorkspaceJail::new(dir.path()).unwrap(), true);
+    let command = "printf 1; printf 2 > /dev/stderr; printf 3 | tee /dev/stderr; printf 4";
+    let answer = command_call(&srv, "run_command", json!({"command":command})).await;
+    assert_eq!(output(&answer), "12334");
 }
 
 #[tokio::test]
