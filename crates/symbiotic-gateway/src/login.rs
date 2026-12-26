@@ -11,6 +11,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Seek, SeekFrom, Write},
@@ -41,7 +42,7 @@ impl LoginFamily {
             Self::AnthropicClaude => "https://console.anthropic.com",
         }
     }
-    fn client_id(self) -> &'static str {
+    pub(crate) fn client_id(self) -> &'static str {
         match self {
             Self::ChatgptCodex => CODEX_CLIENT,
             Self::XaiGrok => GROK_CLIENT,
@@ -54,7 +55,7 @@ impl LoginFamily {
 // Deliberately no Debug, including on the store and handle. Serde is private
 // to the durable store and the provider exchange. Every owned token zeroizes.
 #[derive(Clone)]
-struct Token(SecretValue<String>);
+pub(crate) struct Token(pub(crate) SecretValue<String>);
 impl Serialize for Token {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
@@ -85,6 +86,12 @@ struct Store {
     principal_type: Option<Token>,
     principal_id: Option<Token>,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email_redacted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported_unix: Option<i64>,
 }
 impl Store {
     fn validate(&self, family: LoginFamily) -> Result<()> {
@@ -147,6 +154,136 @@ impl Store {
             }
         }
     }
+
+    fn raw_identity(&self) -> Option<&str> {
+        self.account_id
+            .as_ref()
+            .or(self.principal_id.as_ref())
+            .map(Token::text)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn redacted_identity(&self) -> RedactedIdentity {
+        let meta = extract_jwt_identity(self.id_token.as_ref(), &self.access_token);
+        let raw_id = self.raw_identity().map(str::to_owned).or(meta.account_id);
+        RedactedIdentity {
+            account_redacted: raw_id.as_deref().map(redact_identifier),
+            identity_digest: raw_id.as_deref().map(identity_digest),
+            email_redacted: self.email_redacted.clone().or(meta.email_redacted),
+            plan_tier: self.plan_tier.clone().or(meta.plan_tier),
+            expires_unix: (self.expires_at > 0).then_some(self.expires_at),
+        }
+    }
+}
+
+struct JwtIdentityMeta {
+    account_id: Option<String>,
+    email_redacted: Option<String>,
+    plan_tier: Option<String>,
+}
+
+fn extract_jwt_identity(id_token: Option<&Token>, access_token: &Token) -> JwtIdentityMeta {
+    let claim_src = id_token
+        .map(Token::text)
+        .and_then(jwt_claims::<serde_json::Value>)
+        .or_else(|| jwt_claims::<serde_json::Value>(access_token.text()));
+    let account_id = claim_src.as_ref().and_then(|c| {
+        c.get("https://api.openai.com/auth")
+            .and_then(|a| a.get("chatgpt_account_id"))
+            .and_then(|v| v.as_str())
+            .or_else(|| c.get("account_id").and_then(|v| v.as_str()))
+            .or_else(|| c.get("sub").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let email_redacted = claim_src
+        .as_ref()
+        .and_then(|c| c.get("email").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(redact_email);
+    let plan_tier = claim_src.as_ref().and_then(|c| {
+        c.get("https://api.openai.com/auth")
+            .and_then(|a| a.get("chatgpt_plan_type"))
+            .and_then(|v| v.as_str())
+            .or_else(|| c.get("plan_tier").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    JwtIdentityMeta {
+        account_id,
+        email_redacted,
+        plan_tier,
+    }
+}
+
+/// Non-secret redacted account identity returned over `admin.sock`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct RedactedIdentity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_redacted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email_redacted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
+}
+
+/// Standalone non-secret account metadata returned by `GET /v1/accounts/{account}`.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct AdminAccountStatus {
+    pub family: LoginFamily,
+    pub login_state: LoginHealth,
+    pub logged_in: bool,
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_account_redacted: Option<String>,
+    #[serde(flatten)]
+    pub identity: RedactedIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_unix: Option<i64>,
+}
+
+fn snapshot_of(store: Option<&Store>) -> (bool, RedactedIdentity, Option<i64>) {
+    (
+        store.is_some(),
+        store.map(Store::redacted_identity).unwrap_or_default(),
+        store.and_then(|s| s.imported_unix),
+    )
+}
+
+/// Redact an identifier cleanly without retaining inner characters.
+pub(crate) fn redact_identifier(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() <= 8 {
+        "***".into()
+    } else {
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("{prefix}...{suffix}")
+    }
+}
+
+/// Stable non-secret 64-bit truncated SHA-256 identity digest (`sha256:<16hex>`).
+pub(crate) fn identity_digest(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    format!("sha256:{:016x}", u64::from_be_bytes(head))
+}
+
+/// Redact an email address (`local@domain` -> `l***@domain`).
+pub(crate) fn redact_email(raw: &str) -> String {
+    let Some((local, domain)) = raw.split_once('@') else {
+        return redact_identifier(raw);
+    };
+    let mut chars = local.chars();
+    match chars.next() {
+        Some(first) if chars.next().is_some() => format!("{first}***@{domain}"),
+        _ => format!("***@{domain}"),
+    }
 }
 
 /// Non-secret login state for a later health route.
@@ -164,7 +301,7 @@ pub enum LoginHealth {
 }
 
 struct State {
-    store: Store,
+    store: Option<Store>,
     failure: Option<LoginHealth>,
     generation: u64,
     retry_renewal: bool,
@@ -201,6 +338,7 @@ pub struct Login {
     renewing: std::sync::atomic::AtomicBool,
     history_state: tokio::sync::watch::Sender<SecretValue<Vec<String>>>,
     health_state: tokio::sync::watch::Sender<(Option<LoginHealth>, u64, bool)>,
+    admin_snapshot: tokio::sync::watch::Sender<(bool, RedactedIdentity, Option<i64>)>,
     pub(crate) notifications: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(test)]
     fail_install: std::sync::atomic::AtomicBool,
@@ -221,7 +359,12 @@ impl Login {
                 let (failure, expires_at, retry_renewal) = *health.borrow_and_update();
                 let delay = match failure {
                     Some(LoginHealth::RenewalFailed) if retry_renewal => Duration::from_secs(60),
-                    Some(_) => Duration::ZERO,
+                    Some(_) => {
+                        if health.changed().await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     None => {
                         let Ok(at) = now() else {
                             tracing::warn!(
@@ -273,28 +416,60 @@ impl Login {
         max_secret_bytes: usize,
         proxy: Option<&str>,
     ) -> Result<Self> {
+        Self::open_optional_with_proxy(path, family, max_secret_bytes, proxy, false)
+    }
+
+    pub(crate) fn open_optional_with_proxy(
+        path: &Path,
+        family: LoginFamily,
+        max_secret_bytes: usize,
+        proxy: Option<&str>,
+        allow_missing: bool,
+    ) -> Result<Self> {
         crate::process_security::require_protection().map_err(|_| UNAVAILABLE)?;
         if max_secret_bytes == 0 {
             return Err(UNAVAILABLE);
         }
         let lock = lock(path)?;
-        let bytes = read_private_file(path, max_secret_bytes)?;
-        let store: Store = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
-        store.validate(family)?;
         let fence = private_file(&sibling(path, ".renewal"))?;
-        let failure = if fence.metadata().map_err(|_| UNAVAILABLE)?.len() != 0 {
-            Some(LoginHealth::LoginRequired)
+        let missing = match fs::symlink_metadata(path) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_missing => true,
+            Err(_) => return Err(UNAVAILABLE),
+        };
+        let (store, failure, expires_at) = if missing {
+            (None, Some(LoginHealth::LoginRequired), 0)
         } else {
-            None
+            let bytes = read_private_file(path, max_secret_bytes)?;
+            let mut store: Store = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+            store.validate(family)?;
+            if store.imported_unix.is_none()
+                && let Ok(meta) = fs::symlink_metadata(path)
+                && let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                store.imported_unix = i64::try_from(dur.as_secs()).ok();
+            }
+            let failure = if fence.metadata().map_err(|_| UNAVAILABLE)?.len() != 0 {
+                Some(LoginHealth::LoginRequired)
+            } else {
+                None
+            };
+            let expires_at = store.expires_at;
+            (Some(store), failure, expires_at)
         };
         let mut history = SecretValue::new(Vec::new());
-        store.remember(&mut history);
-        let health_state = tokio::sync::watch::channel((failure, store.expires_at, false)).0;
+        if let Some(store) = &store {
+            store.remember(&mut history);
+        }
+        let admin_snapshot = tokio::sync::watch::channel(snapshot_of(store.as_ref())).0;
+        let health_state = tokio::sync::watch::channel((failure, expires_at, false)).0;
         Ok(Self {
             family,
             renewing: std::sync::atomic::AtomicBool::new(false),
             history_state: tokio::sync::watch::channel(history).0,
             health_state,
+            admin_snapshot,
             notifications: Default::default(),
             path: path.into(),
             max_secret_bytes,
@@ -313,15 +488,25 @@ impl Login {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_transport(&mut self, base: &str, timeout: Duration) {
-        self.http.client = Client::builder()
+    pub(crate) fn test_transport(&self, base: &str, timeout: Duration) {
+        let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(timeout)
             .build()
             .expect("fixture client");
-        self.http.wire_base = Some(base.into());
+        if let Ok(mut guard) = self.http.test_override.write() {
+            *guard = Some((Some(client), base.into()));
+        }
+    }
+
+    #[cfg(test)]
+    fn set_test_wire_base_only(&self, base: &str) {
+        if let Ok(mut guard) = self.http.test_override.write() {
+            let prev_client = guard.as_ref().and_then(|(c, _)| c.clone());
+            *guard = Some((prev_client, base.into()));
+        }
     }
 
     // Safe pre-send failures may renew again; uncertain/terminal failures refuse.
@@ -363,21 +548,125 @@ impl Login {
         Ok((health, expires_at))
     }
 
+    pub(crate) fn family(&self) -> LoginFamily {
+        self.family
+    }
+
     fn publish(&self, state: &State) {
         self.health_state.send_replace((
             state.failure,
-            state.store.expires_at,
+            state.store.as_ref().map_or(0, |s| s.expires_at),
             state.retry_renewal,
         ));
+        self.admin_snapshot
+            .send_replace(snapshot_of(state.store.as_ref()));
         self.notifications.notify_one();
+    }
+
+    /// Return current non-secret redacted account metadata (no secrets) without awaiting renewal.
+    pub(crate) async fn admin_account_status(
+        &self,
+        expected_account: Option<&str>,
+    ) -> Result<AdminAccountStatus> {
+        let (health, _) = self.health().await?;
+        let (has_store, identity, imported_unix) = self.admin_snapshot.borrow().clone();
+        Ok(AdminAccountStatus {
+            family: self.family,
+            login_state: health,
+            logged_in: has_store && matches!(health, LoginHealth::Ok | LoginHealth::Expiring),
+            pinned: expected_account.is_some(),
+            expected_account_redacted: expected_account.map(redact_identifier),
+            identity,
+            imported_unix,
+        })
+    }
+
+    pub(crate) async fn start_device_flow(
+        &self,
+    ) -> std::result::Result<DeviceAuthStart, OAuthError> {
+        self.http
+            .start_device_flow(self.family, self.max_secret_bytes)
+            .await
+    }
+
+    pub(crate) async fn poll_device_flow(
+        &self,
+        started: &DeviceAuthStart,
+    ) -> std::result::Result<DevicePollOutcome, OAuthError> {
+        self.http
+            .poll_device_flow(self.family, started, self.max_secret_bytes)
+            .await
+    }
+
+    pub(crate) async fn exchange_pkce_code(
+        &self,
+        code: &SecretValue<String>,
+        state: &SecretValue<String>,
+        code_verifier: &SecretValue<String>,
+        redirect_uri: &str,
+    ) -> std::result::Result<OAuthLoginResult, OAuthError> {
+        self.http
+            .exchange_pkce_code(
+                self.family,
+                code,
+                state,
+                code_verifier,
+                redirect_uri,
+                self.max_secret_bytes,
+            )
+            .await
+    }
+
+    /// Atomically install an interactive OAuth login result under the store lock.
+    /// When `expected_account` is set, verifies identity BEFORE mutating disk/fence/state.
+    pub(crate) async fn install_from_admin(
+        &self,
+        result: OAuthLoginResult,
+        expected_account: Option<&str>,
+    ) -> std::result::Result<(i64, RedactedIdentity), AdminInstallError> {
+        let imported_at = now().map_err(|_| AdminInstallError::Unavailable)?;
+        let imported_unix =
+            i64::try_from(imported_at).map_err(|_| AdminInstallError::Unavailable)?;
+        let store = result.into_store(self.family, imported_at, imported_unix)?;
+        store
+            .validate(self.family)
+            .map_err(|_| AdminInstallError::Unavailable)?;
+        if let Some(expected) = expected_account {
+            let candidate = store
+                .raw_identity()
+                .ok_or(AdminInstallError::AccountMismatch)?;
+            if !constant_time_eq(candidate, expected)
+                && !constant_time_eq(&identity_digest(candidate), expected)
+            {
+                return Err(AdminInstallError::AccountMismatch);
+            }
+        }
+        let identity = store.redacted_identity();
+        let mut state = self.state.lock().await;
+        self.history_state
+            .send_modify(|history| store.remember(history));
+        set_fence(&self.fence, &self.path, true).map_err(|_| AdminInstallError::Unavailable)?;
+        install(&self.path, &store, true, self.max_secret_bytes)
+            .map_err(|_| AdminInstallError::Unavailable)?;
+        set_fence(&self.fence, &self.path, false).map_err(|_| AdminInstallError::Unavailable)?;
+        state.store = Some(store);
+        state.failure = None;
+        state.retry_renewal = false;
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or(AdminInstallError::Unavailable)?;
+        self.publish(&state);
+        Ok((imported_unix, identity))
     }
 
     /// Renew within 300 seconds of expiry and return this request's injected headers.
     pub async fn request(&self) -> Result<LoginRequest> {
         let mut state = self.state.lock().await;
         self.renew(&mut state, false).await?;
+        let store = state.store.as_ref().ok_or(UNAVAILABLE)?;
         Ok(LoginRequest {
-            headers: state.store.headers()?,
+            headers: store.headers()?,
             generation: state.generation,
             retried: false,
         })
@@ -407,7 +696,8 @@ impl Login {
         if state.failure.is_some() {
             return Err(UNAVAILABLE);
         }
-        request.headers = state.store.headers()?;
+        let store = state.store.as_ref().ok_or(UNAVAILABLE)?;
+        request.headers = store.headers()?;
         request.generation = state.generation;
         Ok(())
     }
@@ -416,7 +706,8 @@ impl Login {
     pub(crate) async fn refresh_request(&self, request: &mut LoginRequest) -> Result<()> {
         let mut state = self.state.lock().await;
         self.renew(&mut state, false).await?;
-        request.headers = state.store.headers()?;
+        let store = state.store.as_ref().ok_or(UNAVAILABLE)?;
+        request.headers = store.headers()?;
         request.generation = state.generation;
         Ok(())
     }
@@ -437,6 +728,9 @@ impl Login {
 
     async fn renew(&self, state: &mut State, force: bool) -> Result<bool> {
         self.check_fence(state)?;
+        let Some(current_store) = state.store.clone() else {
+            return Err(UNAVAILABLE);
+        };
         if state.failure == Some(LoginHealth::LoginRequired)
             || (state.failure == Some(LoginHealth::RenewalFailed) && !state.retry_renewal)
         {
@@ -445,7 +739,7 @@ impl Login {
         let at = now()?;
         if !force
             && !state.retry_renewal
-            && state.store.expires_at > at.saturating_add(RENEWAL_WINDOW_SECS)
+            && current_store.expires_at > at.saturating_add(RENEWAL_WINDOW_SECS)
         {
             if state.failure.is_some() {
                 return Err(UNAVAILABLE);
@@ -454,7 +748,7 @@ impl Login {
         }
         let endpoint = match self
             .http
-            .endpoint(state.store.family, self.max_secret_bytes)
+            .endpoint(current_store.family, self.max_secret_bytes)
             .await
         {
             Ok(endpoint) => endpoint,
@@ -475,7 +769,7 @@ impl Login {
         set_fence(&self.fence, &self.path, true)?;
         let response = match self
             .http
-            .exchange(&endpoint, &state.store, self.max_secret_bytes)
+            .exchange(&endpoint, &current_store, self.max_secret_bytes)
             .await
         {
             Ok(response) => response,
@@ -489,7 +783,7 @@ impl Login {
             Err(ExchangeError::Uncertain) => return Err(UNAVAILABLE),
         };
         // Remember received tokens even if validation or installation fails.
-        let mut updated = state.store.clone();
+        let mut updated = current_store;
         updated.access_token = response.access_token;
         if let Some(token) = response.refresh_token {
             updated.refresh_token = token;
@@ -506,12 +800,13 @@ impl Login {
             .filter(|expiry| *expiry > at)
             .ok_or(UNAVAILABLE)?;
         updated.validate(updated.family)?;
-        state.store = updated;
+        state.store = Some(updated);
         #[cfg(test)]
         if self.fail_install.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(UNAVAILABLE);
         }
-        install(&self.path, &state.store, true, self.max_secret_bytes)?;
+        let installed = state.store.as_ref().ok_or(UNAVAILABLE)?;
+        install(&self.path, installed, true, self.max_secret_bytes)?;
         set_fence(&self.fence, &self.path, false)?;
         state.generation = state.generation.checked_add(1).ok_or(UNAVAILABLE)?;
         state.failure = None;
@@ -712,6 +1007,9 @@ fn parse_native(family: LoginFamily, bytes: &[u8]) -> Result<Store> {
         principal_type: None,
         principal_id: None,
         expires_at: 0,
+        email_redacted: None,
+        plan_tier: None,
+        imported_unix: None,
     };
     match family {
         LoginFamily::ChatgptCodex => {
@@ -799,6 +1097,7 @@ fn parse_native(family: LoginFamily, bytes: &[u8]) -> Result<Store> {
                 access_token: Token,
                 refresh_token: Token,
                 expires_at: f64,
+                subscription_type: Option<String>,
             }
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -826,6 +1125,7 @@ fn parse_native(family: LoginFamily, bytes: &[u8]) -> Result<Store> {
             store.expires_at = secs as u64;
             store.access_token = native.access_token;
             store.refresh_token = native.refresh_token;
+            store.plan_tier = native.subscription_type;
             Ok(store)
         }
     }
@@ -842,11 +1142,133 @@ enum ExchangeError {
     BeforeSend,
     Uncertain,
 }
+
+fn unavail<E>(_: E) -> OAuthError {
+    OAuthError::Unavailable
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OAuthError {
+    NotSupported,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminInstallError {
+    AccountMismatch,
+    Unavailable,
+}
+
+#[derive(Clone)]
+pub(crate) struct DeviceAuthStart {
+    pub(crate) device_code: SecretValue<String>,
+    pub(crate) user_code: String,
+    pub(crate) verification_uri: String,
+    pub(crate) expires_in: u64,
+    pub(crate) interval_seconds: u64,
+    pub(crate) token_endpoint: Url,
+}
+
+pub(crate) enum DevicePollOutcome {
+    Pending,
+    SlowDown,
+    Expired,
+    Refused(&'static str),
+    Complete(OAuthLoginResult),
+}
+
+pub(crate) struct OAuthLoginResult {
+    access_token: Token,
+    refresh_token: Token,
+    id_token: Option<Token>,
+    account_id: Option<Token>,
+    principal_id: Option<Token>,
+    expires_in: Option<u64>,
+    email_redacted: Option<String>,
+    plan_tier: Option<String>,
+}
+
+impl OAuthLoginResult {
+    fn into_store(
+        self,
+        family: LoginFamily,
+        now_secs: u64,
+        imported_unix: i64,
+    ) -> std::result::Result<Store, AdminInstallError> {
+        let meta = extract_jwt_identity(self.id_token.as_ref(), &self.access_token);
+        let expires_at = self
+            .expires_in
+            .and_then(|secs| now_secs.checked_add(secs))
+            .or_else(|| jwt_exp(self.access_token.text()))
+            .filter(|expiry| *expiry > now_secs)
+            .ok_or(AdminInstallError::Unavailable)?;
+        let account_id = self
+            .account_id
+            .or_else(|| meta.account_id.map(|s| Token(SecretValue::new(s))));
+        let principal_id = self.principal_id;
+        let principal_type = (family == LoginFamily::XaiGrok && principal_id.is_some())
+            .then(|| Token(SecretValue::new("user".into())));
+        Ok(Store {
+            version: 1,
+            family,
+            issuer: family.issuer().into(),
+            client_id: family.client_id().into(),
+            access_token: self.access_token,
+            refresh_token: self.refresh_token,
+            id_token: self.id_token,
+            account_id,
+            principal_type,
+            principal_id,
+            expires_at,
+            email_redacted: self.email_redacted.or(meta.email_redacted),
+            plan_tier: self.plan_tier.or(meta.plan_tier),
+            imported_unix: Some(imported_unix),
+        })
+    }
+}
+
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Inspect a `0600` login store locally and return non-secret identity metadata + pin digest.
+pub fn inspect_store_identity(
+    path: &Path,
+    family: LoginFamily,
+    max_secret_bytes: usize,
+) -> Result<serde_json::Value> {
+    crate::process_security::require_protection().map_err(|_| UNAVAILABLE)?;
+    if max_secret_bytes == 0 {
+        return Err(UNAVAILABLE);
+    }
+    let bytes = read_private_file(path, max_secret_bytes)?;
+    let store: Store = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+    store.validate(family)?;
+    let identity = store.redacted_identity();
+    Ok(serde_json::json!({
+        "family": family,
+        "account_redacted": identity.account_redacted,
+        "identity_digest": identity.identity_digest,
+        "email_redacted": identity.email_redacted,
+        "plan_tier": identity.plan_tier,
+        "expires_unix": identity.expires_unix,
+    }))
+}
+
 struct Http {
     client: Client,
     _egress_bridge: Option<crate::cli::egress_bridge::EgressBridge>,
     #[cfg(test)]
-    wire_base: Option<String>,
+    test_override: std::sync::RwLock<Option<(Option<Client>, String)>>,
 }
 impl Http {
     fn new(proxy: Option<&str>) -> Result<Self> {
@@ -855,8 +1277,17 @@ impl Http {
             client: Self::client(bridge.as_ref())?,
             _egress_bridge: bridge,
             #[cfg(test)]
-            wire_base: None,
+            test_override: std::sync::RwLock::new(None),
         })
+    }
+    fn effective_client(&self) -> Client {
+        #[cfg(test)]
+        if let Ok(guard) = self.test_override.read()
+            && let Some((Some(client), _)) = guard.as_ref()
+        {
+            return client.clone();
+        }
+        self.client.clone()
     }
     fn client(bridge: Option<&crate::cli::egress_bridge::EgressBridge>) -> Result<Client> {
         crate::unix_egress::client(
@@ -886,7 +1317,9 @@ impl Http {
     }
     fn wire_url(&self, url: Url) -> Url {
         #[cfg(test)]
-        if let Some(base) = &self.wire_base {
+        if let Ok(guard) = self.test_override.read()
+            && let Some((_, base)) = guard.as_ref()
+        {
             return Url::parse(&format!("{base}{}", url.path())).expect("fixture URL");
         }
         url
@@ -906,7 +1339,7 @@ impl Http {
             family,
         )?;
         let response = self
-            .client
+            .effective_client()
             .get(self.wire_url(discovery))
             .send()
             .await
@@ -918,6 +1351,286 @@ impl Http {
         }
         let document: Discovery = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
         Self::allowed(&document.token_endpoint, family)
+    }
+
+    async fn post_form(
+        &self,
+        url: Url,
+        pairs: &[(&str, &str)],
+        extra: Option<(&str, &str)>,
+    ) -> std::result::Result<reqwest::Response, OAuthError> {
+        let form = form_pairs(pairs).map_err(|_| OAuthError::Unavailable)?;
+        let mut req = self
+            .effective_client()
+            .post(self.wire_url(url))
+            .header("accept", "application/json")
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some((k, v)) = extra {
+            req = req.header(k, v);
+        }
+        req.body(form.to_string()).send().await.map_err(unavail)
+    }
+
+    async fn start_device_flow(
+        &self,
+        family: LoginFamily,
+        limit: usize,
+    ) -> std::result::Result<DeviceAuthStart, OAuthError> {
+        match family {
+            LoginFamily::AnthropicClaude => Err(OAuthError::NotSupported),
+            LoginFamily::ChatgptCodex => {
+                #[derive(Deserialize)]
+                struct CodexStart {
+                    device_auth_id: Token,
+                    #[serde(alias = "usercode")]
+                    user_code: String,
+                    #[serde(default)]
+                    interval: Option<serde_json::Value>,
+                    #[serde(default)]
+                    expires_in: Option<u64>,
+                }
+                let start_url = Self::allowed(
+                    &format!("{}/api/accounts/deviceauth/usercode", family.issuer()),
+                    family,
+                )
+                .map_err(unavail)?;
+                let token_endpoint =
+                    Self::allowed(&format!("{}/oauth/token", family.issuer()), family)
+                        .map_err(unavail)?;
+                let response = self
+                    .effective_client()
+                    .post(self.wire_url(start_url))
+                    .header("accept", "application/json")
+                    .header("originator", "codex_cli_rs")
+                    .json(&serde_json::json!({ "client_id": family.client_id() }))
+                    .send()
+                    .await
+                    .map_err(unavail)?;
+                let bytes = body(response, limit).await.map_err(unavail)?;
+                let p: CodexStart = serde_json::from_slice(&bytes).map_err(unavail)?;
+                if p.device_auth_id.text().is_empty() || !valid_text(&p.user_code) {
+                    return Err(OAuthError::Unavailable);
+                }
+                let interval_seconds = p
+                    .interval
+                    .as_ref()
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
+                    .unwrap_or(5);
+                Ok(DeviceAuthStart {
+                    device_code: p.device_auth_id.0,
+                    user_code: p.user_code,
+                    verification_uri: format!("{}/codex/device", family.issuer()),
+                    expires_in: p.expires_in.unwrap_or(900).clamp(30, 1800),
+                    interval_seconds,
+                    token_endpoint,
+                })
+            }
+            LoginFamily::KimiCode | LoginFamily::XaiGrok => {
+                let (start_url, token_endpoint, extra, scope) = if family == LoginFamily::KimiCode {
+                    (
+                        Self::allowed(
+                            &format!("{}/api/oauth/device_authorization", family.issuer()),
+                            family,
+                        )
+                        .map_err(unavail)?,
+                        Self::allowed(&format!("{}/api/oauth/token", family.issuer()), family)
+                            .map_err(unavail)?,
+                        Some(("x-msh-platform", "kimi_cli")),
+                        None,
+                    )
+                } else {
+                    let disc = Self::allowed(
+                        &format!("{}/.well-known/openid-configuration", family.issuer()),
+                        family,
+                    )
+                    .map_err(unavail)?;
+                    let resp = self
+                        .effective_client()
+                        .get(self.wire_url(disc))
+                        .send()
+                        .await
+                        .map_err(unavail)?;
+                    let bytes = body(resp, limit).await.map_err(unavail)?;
+                    #[derive(Deserialize)]
+                    struct Oidc {
+                        token_endpoint: String,
+                        #[serde(default)]
+                        device_authorization_endpoint: Option<String>,
+                    }
+                    let doc: Oidc = serde_json::from_slice(&bytes).map_err(unavail)?;
+                    let dev = doc
+                        .device_authorization_endpoint
+                        .ok_or(OAuthError::NotSupported)?;
+                    (
+                        Self::allowed(&dev, family).map_err(unavail)?,
+                        Self::allowed(&doc.token_endpoint, family).map_err(unavail)?,
+                        None,
+                        Some("openid offline_access"),
+                    )
+                };
+                let mut form: Vec<(&str, &str)> = vec![("client_id", family.client_id())];
+                if let Some(s) = scope {
+                    form.push(("scope", s));
+                }
+                let resp = self.post_form(start_url, &form, extra).await?;
+                let bytes = body(resp, limit).await.map_err(unavail)?;
+                #[derive(Deserialize)]
+                struct RfcStart {
+                    device_code: Token,
+                    user_code: String,
+                    verification_uri: String,
+                    #[serde(default)]
+                    expires_in: Option<u64>,
+                    #[serde(default)]
+                    interval: Option<u64>,
+                }
+                let p: RfcStart = serde_json::from_slice(&bytes).map_err(unavail)?;
+                if p.device_code.text().is_empty()
+                    || !valid_text(&p.user_code)
+                    || !p.verification_uri.starts_with("https://")
+                    || !valid_text(&p.verification_uri)
+                {
+                    return Err(OAuthError::Unavailable);
+                }
+                Ok(DeviceAuthStart {
+                    device_code: p.device_code.0,
+                    user_code: p.user_code,
+                    verification_uri: p.verification_uri,
+                    expires_in: p.expires_in.unwrap_or(900).clamp(30, 1800),
+                    interval_seconds: p.interval.unwrap_or(5),
+                    token_endpoint,
+                })
+            }
+        }
+    }
+
+    async fn poll_device_flow(
+        &self,
+        family: LoginFamily,
+        started: &DeviceAuthStart,
+        limit: usize,
+    ) -> std::result::Result<DevicePollOutcome, OAuthError> {
+        match family {
+            LoginFamily::AnthropicClaude => Err(OAuthError::NotSupported),
+            LoginFamily::ChatgptCodex => {
+                let poll_url = Self::allowed(
+                    &format!("{}/api/accounts/deviceauth/token", family.issuer()),
+                    family,
+                )
+                .map_err(unavail)?;
+                let resp = self
+                    .effective_client()
+                    .post(self.wire_url(poll_url))
+                    .header("accept", "application/json")
+                    .header("originator", "codex_cli_rs")
+                    .json(&serde_json::json!({"device_auth_id": started.device_code.as_str(), "user_code": started.user_code}))
+                    .send()
+                    .await
+                    .map_err(unavail)?;
+                let st = resp.status();
+                if st == reqwest::StatusCode::FORBIDDEN || st == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(DevicePollOutcome::Pending);
+                }
+                if st == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    return Ok(DevicePollOutcome::SlowDown);
+                }
+                if !st.is_success() {
+                    return parse_rfc_poll_error(resp).await;
+                }
+                let bytes = body(resp, limit).await.map_err(unavail)?;
+                #[derive(Deserialize)]
+                struct CodexCode {
+                    authorization_code: Token,
+                    code_verifier: Token,
+                }
+                let approved: CodexCode = serde_json::from_slice(&bytes).map_err(unavail)?;
+                let redirect_uri = format!("{}/deviceauth/callback", family.issuer());
+                let ex_resp = self
+                    .post_form(
+                        started.token_endpoint.clone(),
+                        &[
+                            ("grant_type", "authorization_code"),
+                            ("code", approved.authorization_code.text()),
+                            ("redirect_uri", &redirect_uri),
+                            ("client_id", family.client_id()),
+                            ("code_verifier", approved.code_verifier.text()),
+                        ],
+                        Some(("originator", "codex_cli_rs")),
+                    )
+                    .await?;
+                let token_bytes = body(ex_resp, limit).await.map_err(unavail)?;
+                parse_oauth_token_result(&token_bytes)
+                    .map(DevicePollOutcome::Complete)
+                    .map_err(unavail)
+            }
+            LoginFamily::KimiCode | LoginFamily::XaiGrok => {
+                let extra =
+                    (family == LoginFamily::KimiCode).then_some(("x-msh-platform", "kimi_cli"));
+                let resp = self
+                    .post_form(
+                        started.token_endpoint.clone(),
+                        &[
+                            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                            ("client_id", family.client_id()),
+                            ("device_code", started.device_code.as_str()),
+                        ],
+                        extra,
+                    )
+                    .await?;
+                let st = resp.status();
+                if st == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    return Ok(DevicePollOutcome::SlowDown);
+                }
+                if !st.is_success() {
+                    return parse_rfc_poll_error(resp).await;
+                }
+                let bytes = body(resp, limit).await.map_err(unavail)?;
+                parse_oauth_token_result(&bytes)
+                    .map(DevicePollOutcome::Complete)
+                    .map_err(unavail)
+            }
+        }
+    }
+
+    async fn exchange_pkce_code(
+        &self,
+        family: LoginFamily,
+        code: &SecretValue<String>,
+        state: &SecretValue<String>,
+        code_verifier: &SecretValue<String>,
+        redirect_uri: &str,
+        limit: usize,
+    ) -> std::result::Result<OAuthLoginResult, OAuthError> {
+        if family != LoginFamily::AnthropicClaude {
+            return Err(OAuthError::NotSupported);
+        }
+        let endpoint = Self::allowed(&format!("{}/v1/oauth/token", family.issuer()), family)
+            .map_err(unavail)?;
+        let payload = SecretValue::new(
+            serde_json::to_vec(&serde_json::json!({
+                "grant_type": "authorization_code",
+                "code": code.as_str(),
+                "state": state.as_str(),
+                "client_id": family.client_id(),
+                "redirect_uri": redirect_uri,
+                "code_verifier": code_verifier.as_str(),
+            }))
+            .map_err(unavail)?,
+        );
+        let resp = self
+            .effective_client()
+            .post(self.wire_url(endpoint))
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body(payload.to_vec())
+            .send()
+            .await
+            .map_err(unavail)?;
+        let bytes = body(resp, limit).await.map_err(unavail)?;
+        parse_oauth_token_result(&bytes).map_err(unavail)
     }
     async fn exchange(
         &self,
@@ -942,7 +1655,9 @@ impl Http {
             principal_type: &store.principal_type,
             principal_id: &store.principal_id,
         };
-        let builder = self.client.post(self.wire_url(endpoint.clone()));
+        let builder = self
+            .effective_client()
+            .post(self.wire_url(endpoint.clone()));
         let builder = if store.family == LoginFamily::KimiCode {
             builder.header("accept", "application/json")
         } else {
@@ -964,28 +1679,22 @@ impl Http {
         } else if store.family == LoginFamily::AnthropicClaude {
             builder.json(&grant).header("accept", "application/json")
         } else {
-            // URL query pairs use the same application/x-www-form-urlencoded
-            // encoder. Reuse it without enabling reqwest's optional form crate.
-            let mut encoded =
-                Url::parse("https://form.invalid/").map_err(|_| ExchangeError::BeforeSend)?;
-            {
-                let mut pairs = encoded.query_pairs_mut();
-                pairs
-                    .append_pair("grant_type", grant.grant_type)
-                    .append_pair("client_id", grant.client_id)
-                    .append_pair("refresh_token", grant.refresh_token.text());
-                if let Some(value) = grant.principal_type {
-                    pairs.append_pair("principal_type", value.text());
-                }
-                if let Some(value) = grant.principal_id {
-                    pairs.append_pair("principal_id", value.text());
-                }
+            // Reuse form_pairs to encode application/x-www-form-urlencoded.
+            let mut pairs = vec![
+                ("grant_type", grant.grant_type),
+                ("client_id", grant.client_id),
+                ("refresh_token", grant.refresh_token.text()),
+            ];
+            if let Some(value) = grant.principal_type {
+                pairs.push(("principal_type", value.text()));
             }
-            let encoded = SecretValue::new(String::from(encoded));
-            let (_, form) = encoded.split_once('?').ok_or(ExchangeError::BeforeSend)?;
+            if let Some(value) = grant.principal_id {
+                pairs.push(("principal_id", value.text()));
+            }
+            let form = form_pairs(&pairs).map_err(|_| ExchangeError::BeforeSend)?;
             builder
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(form.to_owned())
+                .body(form.to_string())
         };
         let response = builder.send().await.map_err(|error| {
             if error.is_connect() || error.is_builder() {
@@ -1013,6 +1722,111 @@ async fn body(mut response: reqwest::Response, limit: usize) -> Result<SecretVal
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+fn form_pairs(pairs: &[(&str, &str)]) -> Result<SecretValue<String>> {
+    let mut encoded = Url::parse("https://form.invalid/").map_err(|_| UNAVAILABLE)?;
+    {
+        let mut q = encoded.query_pairs_mut();
+        for (k, v) in pairs {
+            q.append_pair(k, v);
+        }
+    }
+    let encoded = SecretValue::new(String::from(encoded));
+    let (_, form) = encoded.split_once('?').ok_or(UNAVAILABLE)?;
+    Ok(SecretValue::new(form.to_owned()))
+}
+
+async fn parse_rfc_poll_error(
+    mut response: reqwest::Response,
+) -> std::result::Result<DevicePollOutcome, OAuthError> {
+    const LIMIT: usize = 4096;
+    let mut bytes = SecretValue::new(Vec::new());
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| OAuthError::Unavailable)?
+    {
+        if chunk.len() > LIMIT.saturating_sub(bytes.len()) {
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    #[derive(Deserialize)]
+    struct ErrBody {
+        #[serde(default)]
+        error: Option<serde_json::Value>,
+    }
+    let parsed: ErrBody = serde_json::from_slice(&bytes).map_err(|_| OAuthError::Unavailable)?;
+    let code = parsed.error.as_ref().and_then(|v| {
+        v.as_str()
+            .or_else(|| v.get("code").and_then(|c| c.as_str()))
+    });
+    match code {
+        Some("authorization_pending") => Ok(DevicePollOutcome::Pending),
+        Some("slow_down") => Ok(DevicePollOutcome::SlowDown),
+        Some("expired_token") => Ok(DevicePollOutcome::Expired),
+        Some("access_denied") => Ok(DevicePollOutcome::Refused("access_denied")),
+        _ => Err(OAuthError::Unavailable),
+    }
+}
+
+fn non_empty(v: Option<&str>) -> Option<&str> {
+    v.filter(|s| !s.is_empty())
+}
+
+fn parse_oauth_token_result(bytes: &[u8]) -> Result<OAuthLoginResult> {
+    #[derive(Deserialize)]
+    struct Named {
+        #[serde(default)]
+        uuid: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        email_address: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct WireToken {
+        access_token: Token,
+        refresh_token: Token,
+        id_token: Option<Token>,
+        expires_in: Option<u64>,
+        account_id: Option<Token>,
+        principal_id: Option<Token>,
+        email: Option<String>,
+        plan_tier: Option<String>,
+        #[serde(default, alias = "subscriptionType")]
+        subscription_type: Option<String>,
+        organization: Option<Named>,
+        account: Option<Named>,
+    }
+    let w: WireToken = serde_json::from_slice(bytes).map_err(|_| UNAVAILABLE)?;
+    let acct_uuid = [w.account.as_ref(), w.organization.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|n| non_empty(n.uuid.as_deref()).map(|s| Token(SecretValue::new(s.to_owned()))));
+    let email_redacted = non_empty(w.email.as_deref())
+        .or_else(|| {
+            w.account
+                .as_ref()
+                .and_then(|a| non_empty(a.email_address.as_deref()))
+        })
+        .map(redact_email);
+    let plan_tier = w
+        .plan_tier
+        .or(w.subscription_type)
+        .or_else(|| w.organization.and_then(|o| o.name))
+        .filter(|s| !s.is_empty());
+    Ok(OAuthLoginResult {
+        access_token: w.access_token,
+        refresh_token: w.refresh_token,
+        id_token: w.id_token,
+        account_id: w.account_id.or(acct_uuid),
+        principal_id: w.principal_id,
+        expires_in: w.expires_in,
+        email_redacted,
+        plan_tier,
+    })
 }
 
 #[cfg(test)]
@@ -1171,24 +1985,17 @@ mod tests {
             principal_type: (family == LoginFamily::XaiGrok).then(|| token("user")),
             principal_id: (family == LoginFamily::XaiGrok).then(|| token("principal")),
             expires_at: expiry,
+            email_redacted: None,
+            plan_tier: None,
+            imported_unix: None,
         }
     }
     fn login(dir: &Path, family: LoginFamily, expiry: u64, fixture: &Fixture) -> Login {
         crate::protect_process().unwrap();
         let path = dir.join("login");
         install(&path, &stored(family, expiry), false, LIMIT).unwrap();
-        let mut login = Login::open(&path, family, LIMIT).unwrap();
-        login.http = Http {
-            client: Client::builder()
-                .retry(reqwest::retry::never())
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap(),
-            _egress_bridge: None,
-            wire_base: Some(fixture.base.clone()),
-        };
+        let login = Login::open(&path, family, LIMIT).unwrap();
+        login.test_transport(&fixture.base, Duration::from_secs(5));
         login
     }
 
@@ -1436,7 +2243,7 @@ mod tests {
     async fn connection_refusal_clears_fence_and_next_request_retries() {
         let fixture = Fixture::start(200, "https://auth.x.ai/token").await;
         let dir = tempfile::tempdir().unwrap();
-        let mut login = login(
+        let login = login(
             dir.path(),
             LoginFamily::ChatgptCodex,
             now().unwrap() + 3600,
@@ -1446,7 +2253,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        login.http.wire_base = Some(closed);
+        login.set_test_wire_base_only(&closed);
         assert!(login.after_unauthorized(&mut request).await.is_err());
         assert_eq!(login.health().await.unwrap().0, LoginHealth::RenewalFailed);
         assert_eq!(
@@ -1455,7 +2262,7 @@ mod tests {
                 .len(),
             0
         );
-        login.http.wire_base = Some(fixture.base.clone());
+        login.set_test_wire_base_only(&fixture.base);
         assert_eq!(
             login.request().await.unwrap().headers()[AUTHORIZATION],
             "Bearer new-access"
@@ -1576,7 +2383,7 @@ mod tests {
             .retry(reqwest::retry::never())
             .build()
             .unwrap();
-        login.http.wire_base = Some("http://localhost".into());
+        login.set_test_wire_base_only("http://localhost");
         let mut request = login.request().await.unwrap();
         assert!(login.after_unauthorized(&mut request).await.is_err());
         assert!(fs::read(sibling(&path, ".renewal")).unwrap().is_empty());
@@ -1608,7 +2415,15 @@ mod tests {
             // Start at the second 401 of an already-retried request. This test
             // targets refusal persistence, independent of the exchange fixture.
             let mut request = LoginRequest {
-                headers: login.state.lock().await.store.headers().unwrap(),
+                headers: login
+                    .state
+                    .lock()
+                    .await
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .headers()
+                    .unwrap(),
                 generation: 0,
                 retried: true,
             };
@@ -1750,7 +2565,7 @@ mod tests {
             LIMIT,
         )
         .unwrap();
-        let mut login = Login::open(&expiring_path, family, LIMIT).unwrap();
+        let login = Login::open(&expiring_path, family, LIMIT).unwrap();
         login.test_transport(&fixture.base, Duration::from_secs(5));
         let refreshed = login.request().await.unwrap();
         assert_eq!(refreshed.headers()[AUTHORIZATION], "Bearer new-access");
