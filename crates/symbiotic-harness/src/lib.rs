@@ -1017,7 +1017,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "list_dir",
-            "description": "List UTF-8 entries in a directory inside the workspace as a JSON array of strings (directories end with '/'; rejects non-UTF-8 entry names with `non_utf8_filename`).",
+            "description": "List UTF-8 entries in a directory inside the workspace as a JSON array of strings (directories end with '/'; rejects non-UTF-8 entry names with `non_utf8_filename`). A list of more than 8000 bytes comes in pages of this JSON text instead: see read_page.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1027,7 +1027,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "search_files",
-            "description": "Search workspace text files for an exact single-line or overlapping multiline literal substring pattern, returning a JSON object {\"matches\":[{\"path\",\"line\",\"text\"},...]} (plus optional \"incomplete\" or \"scope_note\" metadata). Non-UTF-8 paths are skipped and reported via `incomplete.skipped_non_utf8_paths`; recursive discovery skips `.git/` and `target/` directories (while still searching regular files of those names), whereas an explicit `path` selection searches the chosen directory or subtree directly.",
+            "description": "Search workspace text files for an exact single-line or overlapping multiline literal substring pattern, returning a JSON object {\"matches\":[{\"path\",\"line\",\"text\"},...]} (plus optional \"incomplete\" or \"scope_note\" metadata). Non-UTF-8 paths are skipped and reported via `incomplete.skipped_non_utf8_paths`; recursive discovery skips `.git/` and `target/` directories (while still searching regular files of those names), whereas an explicit `path` selection searches the chosen directory or subtree directly. The search stops after 200 matches and says so in `incomplete`: then use a smaller path or a longer pattern. An answer of more than 8000 bytes comes in pages of this JSON text instead: see read_page.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1039,7 +1039,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
         json!({
             "name": "read_page",
-            "description": "Read a page of a long list_dir or search_files answer. Follow the next calls and join the text after each --- answer --- line in order.",
+            "description": "Read a page of a long list_dir or search_files answer. Such an answer starts with answer_id and page lines instead of JSON. Follow the next calls and join the text after each --- answer --- line in order: the whole text is the JSON.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
