@@ -539,12 +539,190 @@ async fn harness_binary_accepts_non_utf8_paths_without_panicking_and_rejects_non
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn native_review_advertises_and_calls_read_only_tools() {
+    use serde_json::json;
+    use symbiotic_harness::protocol::ServerFrame::{Exit, McpRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("review.sock");
+    let workspace = dir.path().join("repo");
+    let inputs = dir.path().join("inputs");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&inputs).unwrap();
+    let note = inputs.canonicalize().unwrap().join("note");
+    std::fs::write(&note, "review").unwrap();
+    let config = inputs.join("agy-mcp.json");
+    let script = r#"
+        set -eu
+        read -r init
+        echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+        read -r notification
+        read -r list
+        echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"lookup","inputSchema":{}}]}}'
+        read -r call
+        echo 'server diagnostics' >&2
+        echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"found"}]}}'
+        read -r stop
+    "#;
+    std::fs::write(
+        &config,
+        json!({"mcpServers":{"fathom":{
+            "type":"stdio","command":"/bin/sh","args":["-c",script]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let request = |name: &str, arguments| McpRequest {
+        id: name.into(),
+        body: json!({"jsonrpc":"2.0","id":name,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+    };
+    let frames = vec![
+        request("read_file", json!({"path":note})),
+        request("write_file", json!({"path":"new","content":"bad"})),
+        request("lookup", json!({})),
+        Exit {
+            code: Some(0),
+            signal: None,
+        },
+    ];
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let gateway = tokio::spawn(answer_one_call(
+        listener,
+        frames,
+        Some(&[
+            "read_file",
+            "list_dir",
+            "search_files",
+            "read_page",
+            "lookup",
+        ]),
+    ));
+    let mut program = tokio::process::Command::new(env!("CARGO_BIN_EXE_symbiotic-harness"));
+    program
+        .args(["run", "--mode", "native", "--socket"])
+        .arg(&socket)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["--read-only", "--read-dir"])
+        .arg(&inputs)
+        .arg("--mcp-config")
+        .arg(&config)
+        .args([
+            "--family",
+            "agy",
+            "--model",
+            "fixture",
+            "--timeout-secs",
+            "10",
+            "--system-prompt-append",
+            "review",
+            "--prompt",
+            "inspect",
+        ]);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), program.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    let answers = gateway.await.unwrap();
+    let texts: Vec<_> = answers
+        .iter()
+        .map(|answer| &answer["body"]["result"]["content"][0]["text"])
+        .collect();
+    assert_eq!(texts, ["review", "read_only", "found"]);
+    assert!(!workspace.join("new").exists());
+}
+
+#[test]
+fn read_only_rejects_shell_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_symbiotic-harness"))
+        .args(["run", "--mode", "native", "--socket"])
+        .arg(dir.path().join("missing"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .args([
+            "--read-only",
+            "--allow-shell",
+            "--family",
+            "agy",
+            "--prompt",
+            "review",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(125));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("invalid_input:--read-only conflicts with --allow-shell")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_during_discovery_closes_server_group_fifo() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alive");
+    for path in [&path, &dir.path().join("gate")] {
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is a live NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
+    let mut reader = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(&path)
+        .unwrap();
+    // Keep the FIFO open until the server's child takes over.
+    let starter = tokio::net::unix::pipe::OpenOptions::new()
+        .open_sender(&path)
+        .unwrap();
+    let config = dir.path().join("config.json");
+    std::fs::write(&config,serde_json::json!({"mcpServers":{"fixture":{
+        "command":"/bin/sh","args":["-c","read init; exec 3>alive; (printf R >&3; read x <gate) & wait"]
+    }}}).to_string()).unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_symbiotic-harness"))
+        .args(["run", "--mode", "native", "--socket"])
+        .arg(dir.path().join("missing"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .arg("--mcp-config")
+        .arg(config)
+        .args(["--read-only", "--family", "agy", "--prompt", "review"])
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut byte = [0];
+        reader.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte, *b"R");
+        drop(starter);
+        let pid = i32::try_from(child.id().unwrap()).unwrap();
+        // SAFETY: the harness is our unreaped child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let output = child.wait_with_output().await.unwrap();
+        assert_eq!(output.status.code(), Some(125));
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("cancelled")
+        );
+        assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
 /// A gateway that answers every call with the same frames, or refuses it with a reason when there are none. It
 /// sends the final frame only after the caller has answered each tool request, and returns those answers.
 #[cfg(unix)]
 async fn answer_one_call(
     listener: tokio::net::UnixListener,
     frames: Vec<symbiotic_harness::protocol::ServerFrame>,
+    expected_tools: Option<&'static [&'static str]>,
 ) -> Vec<serde_json::Value> {
     use hyper::{Response, body::Frame, service::service_fn};
     use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -559,6 +737,10 @@ async fn answer_one_call(
                 NdjsonReader::new(request.into_body(), protocol::MAX_NDJSON_FRAME_BYTES);
             let invoke = reader.next_line().await.unwrap().unwrap();
             assert!(invoke.contains(r#""mode":"native""#), "{invoke}");
+            if let Some(names) = expected_tools {
+                let invoke: serde_json::Value = serde_json::from_str(&invoke).unwrap();
+                assert_eq!(invoke["mcp_tools"], serde_json::json!(names));
+            }
             let mut response = Response::builder();
             if frames.is_empty() {
                 response = response
@@ -605,7 +787,7 @@ async fn run_native(
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("native.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = tokio::spawn(answer_one_call(listener, frames));
+    let server = tokio::spawn(answer_one_call(listener, frames, None));
     let mut program = tokio::process::Command::new(env!("CARGO_BIN_EXE_symbiotic-harness"));
     program.arg("run").arg("--socket").arg(&socket);
     program.args(["--family", "agy", "--mode", "native", "--prompt", "hi"]);
