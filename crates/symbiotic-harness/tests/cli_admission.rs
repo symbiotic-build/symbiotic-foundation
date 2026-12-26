@@ -181,7 +181,7 @@ async fn harness_binary_sigint_kills_running_shell_process_group_before_exit() {
                             "name": "run_command",
                             "arguments": {
                                 "command": "sh -c 'sleep 30 & echo $! > child.pid; wait'",
-                                "timeout_secs": 30
+                                "wait_secs": 0
                             }
                         }
                     }),
