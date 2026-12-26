@@ -200,7 +200,7 @@ def read(path):
     call = {'jsonrpc': '2.0', 'id': path, 'method': 'tools/call', 'params': {'name': 'read_file', 'arguments': {'path': path}}}
     request = urllib.request.Request(worker['serverUrl'], json.dumps(call).encode(), {**worker['headers'], 'Content-Type': 'application/json'})
     return json.load(urllib.request.urlopen(request))['result']
-print(sorted(worker['tools']))
+print(json.dumps(sorted(worker['tools'])))
 print(read('note.txt')['content'][0]['text'])
 print(read('long.txt').get('isError'))
 END"#,
@@ -221,11 +221,14 @@ END"#,
     )
     .await
     .unwrap();
+    let mut names = symbiotic_harness::WorkerMcpServer::tool_names_for(false);
+    names.sort();
+    let out = String::from_utf8(out).unwrap();
+    let (tools, answers) = out.split_once('\n').unwrap();
+    assert_eq!(serde_json::from_str::<Vec<String>>(tools).unwrap(), names);
     assert_eq!(
-        String::from_utf8(out).unwrap(),
-        format!(
-            "['edit_file', 'list_dir', 'read_file', 'search_files', 'write_file']\n{marker}\nTrue\n"
-        ),
+        answers,
+        format!("{marker}\nTrue\n"),
         "{}",
         String::from_utf8_lossy(&err)
     );
