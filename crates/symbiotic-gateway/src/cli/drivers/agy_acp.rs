@@ -666,10 +666,9 @@ pub fn parse_acp_usage(val: &Value) -> Option<(UsageReport, CliUsage)> {
         .get("totalTokens")
         .and_then(Value::as_u64)
         .unwrap_or_else(|| {
-            input
-                .saturating_add(cache_read)
-                .saturating_add(cache_write)
-                .saturating_add(output.max(thought))
+            total_input_opt
+                .unwrap_or(0)
+                .saturating_add(total_output_opt.unwrap_or(0))
         });
     Some((
         UsageReport {
@@ -768,9 +767,10 @@ while IFS= read -r line; do
       IFS= read -r resp2
       printf '%s\n' "$resp2" >> "{log}"
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"hello "}}}}}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"worker"}}}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update","_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":12,"cachedReadTokens":3,"outputTokens":5,"thoughtTokens":3,"totalTokens":20}}}}}}}}}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":12,"cachedReadTokens":3,"outputTokens":5,"thoughtTokens":3,"totalTokens":20}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"worker"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update","_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":24,"cachedReadTokens":6,"outputTokens":11,"thoughtTokens":7}}}}}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":24,"cachedReadTokens":6,"outputTokens":11,"thoughtTokens":7}}}}}}'
       ;;
   esac
 done
@@ -811,16 +811,16 @@ done
 
         assert_eq!(outcome.status, "success");
         assert_eq!(outcome.response, "hello worker");
-        assert_eq!(outcome.usage.input_tokens, 12);
-        assert_eq!(outcome.usage.cache_read_tokens, 3);
-        assert_eq!(outcome.usage.output_tokens, 5);
-        assert_eq!(outcome.usage.thinking_tokens, 3);
-        assert_eq!(outcome.usage.total_tokens, 20);
-        assert_eq!(outcome.cli_usage.input_tokens, Some(15));
-        assert_eq!(outcome.cli_usage.cached_input_tokens, Some(3));
-        assert_eq!(outcome.cli_usage.output_tokens, Some(5));
-        assert_eq!(outcome.cli_usage.reasoning_tokens, Some(3));
-        assert_eq!(outcome.cli_usage.raw_provider["outputTokens"], 5);
+        assert_eq!(outcome.usage.input_tokens, 24);
+        assert_eq!(outcome.usage.cache_read_tokens, 6);
+        assert_eq!(outcome.usage.output_tokens, 11);
+        assert_eq!(outcome.usage.thinking_tokens, 7);
+        assert_eq!(outcome.usage.total_tokens, 41);
+        assert_eq!(outcome.cli_usage.input_tokens, Some(30));
+        assert_eq!(outcome.cli_usage.cached_input_tokens, Some(6));
+        assert_eq!(outcome.cli_usage.output_tokens, Some(11));
+        assert_eq!(outcome.cli_usage.reasoning_tokens, Some(7));
+        assert_eq!(outcome.cli_usage.raw_provider["outputTokens"], 11);
 
         let perms = std::fs::read_to_string(&log_perm).unwrap();
         let mut lines = perms.lines();
@@ -828,12 +828,26 @@ done
         assert!(lines.next().unwrap().contains("allow_once"));
 
         let mut saw_text = String::new();
+        let mut streamed_usage = Vec::new();
         while let Ok(frame) = rx.try_recv() {
-            if let crate::cli::OutboundFrame::Frame(ServerFrame::TextDelta { text }) = frame {
-                saw_text.push_str(&text);
+            match frame {
+                crate::cli::OutboundFrame::Frame(ServerFrame::TextDelta { text }) => {
+                    saw_text.push_str(&text);
+                }
+                crate::cli::OutboundFrame::Frame(ServerFrame::Usage(u)) => {
+                    streamed_usage.push((
+                        u.input_tokens,
+                        u.cache_read_tokens,
+                        u.output_tokens,
+                        u.thinking_tokens,
+                        u.total_tokens,
+                    ));
+                }
+                _ => {}
             }
         }
         assert_eq!(saw_text, "hello worker");
+        assert_eq!(streamed_usage, vec![(12, 3, 5, 3, 20), (24, 6, 11, 7, 41)]);
     }
 
     #[test]
@@ -867,79 +881,6 @@ done
         assert_eq!(thought_cli.output_tokens, Some(12));
         assert_eq!(thought_cli.reasoning_tokens, Some(12));
         assert_eq!(thought_cli.input_tokens, None);
-    }
-
-    #[tokio::test]
-    async fn acp_multi_turn_cumulative_turn_usage_overwrites_without_double_counting() {
-        use crate::cli::make_program::make_program;
-
-        let dir = tempfile::tempdir().unwrap();
-        let runtime_dir = dir.path().join("run");
-        std::fs::create_dir_all(&runtime_dir).unwrap();
-        let fake_agy = dir.path().join("fake-agy-multiturn.sh");
-        let script = r#"#!/bin/sh
-if [ "$1" != "acp" ]; then exit 2; fi
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
-      ;;
-    *'"method":"session/new"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-mt"}}'
-      ;;
-    *'"method":"session/set_model"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
-      ;;
-    *'"method":"session/prompt"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","_meta":{"antigravity":{"turnUsage":{"inputTokens":100,"cachedReadTokens":40,"outputTokens":25,"thoughtTokens":10}}}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"done"}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","_meta":{"antigravity":{"turnUsage":{"inputTokens":180,"cachedReadTokens":120,"outputTokens":60,"thoughtTokens":25}}}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":180,"cachedReadTokens":120,"outputTokens":60,"thoughtTokens":25}}}'
-      ;;
-  esac
-done
-"#;
-        std::fs::write(&fake_agy, script).unwrap();
-        make_program(&fake_agy);
-
-        let ctx = DriverContext {
-            binary: fake_agy,
-            runtime_dir,
-            home_dir: None,
-            api_key: None,
-            env: BTreeMap::new(),
-            egress_proxy: None,
-            mcp_endpoint: Some(crate::cli::mcp_relay::McpEndpoint {
-                url: "http://127.0.0.1:9999/mcp".into(),
-                bearer_token: "tok".into(),
-            }),
-            default_model: Some("gemini-4-carbon-low".into()),
-            claude_json_schema: None,
-        };
-        let req = InvokeRequest {
-            family: "agy".into(),
-            model: None,
-            mode: Mode::McpBridge,
-            prompt: "hi".into(),
-            system_prompt_append: None,
-            json_schema: None,
-            timeout_secs: None,
-            mcp_tools: vec!["read_file".into()],
-        };
-        let (tx, _rx) = crate::cli::frame_channel(32);
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let latest = Arc::new(Mutex::new(None));
-        let outcome = run(&ctx, &req, tx, cancel_rx, latest).await.unwrap();
-
-        assert_eq!(outcome.usage.input_tokens, 180);
-        assert_eq!(outcome.usage.cache_read_tokens, 120);
-        assert_eq!(outcome.usage.output_tokens, 60);
-        assert_eq!(outcome.usage.thinking_tokens, 25);
-        assert_eq!(outcome.usage.total_tokens, 360);
-        assert_eq!(outcome.cli_usage.input_tokens, Some(300));
-        assert_eq!(outcome.cli_usage.cached_input_tokens, Some(120));
-        assert_eq!(outcome.cli_usage.output_tokens, Some(60));
-        assert_eq!(outcome.cli_usage.reasoning_tokens, Some(25));
     }
 
     #[tokio::test]
