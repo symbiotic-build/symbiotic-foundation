@@ -65,6 +65,15 @@ impl QueueBackend for ReferenceIds {
         }
         Ok(outcome)
     }
+    async fn enqueue_replacing(
+        &self,
+        request: EnqueueRequest,
+        current: &QueueItemId,
+    ) -> Result<EnqueueOutcome, QueueError> {
+        self.inner
+            .enqueue_replacing(request, &self.stored_id(current))
+            .await
+    }
     async fn claim(&self, request: ClaimRequest) -> Result<Vec<QueueItem>, QueueError> {
         self.inner.claim(request).await
     }

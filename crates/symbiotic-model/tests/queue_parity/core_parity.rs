@@ -230,6 +230,13 @@ impl QueueBackend for EvictsOnce {
     async fn enqueue(&self, request: EnqueueRequest) -> Result<EnqueueOutcome, QueueError> {
         self.inner.enqueue(request).await
     }
+    async fn enqueue_replacing(
+        &self,
+        request: EnqueueRequest,
+        current: &QueueItemId,
+    ) -> Result<EnqueueOutcome, QueueError> {
+        self.inner.enqueue_replacing(request, current).await
+    }
     async fn claim(&self, request: ClaimRequest) -> Result<Vec<QueueItem>, QueueError> {
         self.inner.claim(request).await
     }

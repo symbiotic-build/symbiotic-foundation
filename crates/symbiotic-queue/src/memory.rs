@@ -192,6 +192,7 @@ impl MemoryQueue {
         &self,
         item_id: &QueueItemId,
         worker_id: &str,
+        expected_attempt: Option<u32>,
         update: impl FnOnce(&mut State, DateTime<Utc>) -> Result<(), QueueError>,
     ) -> Result<QueueItem, QueueError> {
         let now = self.now();
@@ -209,6 +210,13 @@ impl MemoryQueue {
                 symbiotic_core::DiagnosticCode::InvalidConfiguration,
             ));
         }
+        if let Some(expected) = expected_attempt
+            && current.attempt != expected
+        {
+            return Err(QueueError::LeaseMismatch(
+                symbiotic_core::DiagnosticCode::LeaseExpired,
+            ));
+        }
         if current.lease_until.is_none_or(|until| until < now) {
             return Err(QueueError::LeaseMismatch(
                 symbiotic_core::DiagnosticCode::InvalidConfiguration,
@@ -216,6 +224,44 @@ impl MemoryQueue {
         }
         update(&mut state, now)?;
         Ok(state.items[&item_id.0].clone())
+    }
+
+    async fn fail_with_inner(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: Option<u32>,
+        failure: Failure,
+    ) -> Result<FailOutcome, QueueError> {
+        let mut outcome = FailOutcome::RetryScheduled;
+        let item = self.update_running(item_id, worker_id, expected_attempt, |state, now| {
+            let item = state
+                .items
+                .get_mut(&item_id.0)
+                .expect("running item exists");
+            let exhausted = item.attempt >= item.max_attempts;
+            item.run_after = failure
+                .run_after
+                .unwrap_or_else(|| now + ChronoDuration::seconds(1));
+            item.lease_owner = None;
+            item.lease_until = None;
+            item.last_error = Some(failure.error);
+            item.last_error_class = failure.error_class;
+            item.updated_at = now;
+            let status = if failure.run_after.is_none() {
+                outcome = FailOutcome::Stopped;
+                QueueStatus::Stopped
+            } else if exhausted {
+                outcome = FailOutcome::MovedToDead;
+                QueueStatus::Dead
+            } else {
+                QueueStatus::Failed
+            };
+            state.set_status(&item_id.0, status);
+            Ok(())
+        })?;
+        self.emit(vec![(item, Some(failure.error))]).await;
+        Ok(outcome)
     }
 }
 
@@ -496,7 +542,7 @@ impl QueueBackend for MemoryQueue {
         worker_id: &str,
         lease_seconds: u64,
     ) -> Result<(), QueueError> {
-        let item = self.update_running(item_id, worker_id, |state, now| {
+        let item = self.update_running(item_id, worker_id, None, |state, now| {
             let item = state
                 .items
                 .get_mut(&item_id.0)
@@ -509,8 +555,29 @@ impl QueueBackend for MemoryQueue {
         Ok(())
     }
 
+    async fn heartbeat_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
+        lease_seconds: u64,
+    ) -> Result<(), QueueError> {
+        let item =
+            self.update_running(item_id, worker_id, Some(expected_attempt), |state, now| {
+                let item = state
+                    .items
+                    .get_mut(&item_id.0)
+                    .expect("running item exists");
+                item.lease_until = Some(lease_deadline(now, lease_seconds)?);
+                item.updated_at = now;
+                Ok(())
+            })?;
+        self.emit(vec![(item, None)]).await;
+        Ok(())
+    }
+
     async fn complete(&self, item_id: &QueueItemId, worker_id: &str) -> Result<(), QueueError> {
-        let item = self.update_running(item_id, worker_id, |state, now| {
+        let item = self.update_running(item_id, worker_id, None, |state, now| {
             let item = state
                 .items
                 .get_mut(&item_id.0)
@@ -523,6 +590,30 @@ impl QueueBackend for MemoryQueue {
             state.set_status(&item_id.0, QueueStatus::Succeeded);
             Ok(())
         })?;
+        self.emit(vec![(item, None)]).await;
+        Ok(())
+    }
+
+    async fn complete_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
+    ) -> Result<(), QueueError> {
+        let item =
+            self.update_running(item_id, worker_id, Some(expected_attempt), |state, now| {
+                let item = state
+                    .items
+                    .get_mut(&item_id.0)
+                    .expect("running item exists");
+                item.lease_owner = None;
+                item.lease_until = None;
+                item.last_error = None;
+                item.last_error_class = None;
+                item.updated_at = now;
+                state.set_status(&item_id.0, QueueStatus::Succeeded);
+                Ok(())
+            })?;
         self.emit(vec![(item, None)]).await;
         Ok(())
     }
@@ -554,35 +645,19 @@ impl QueueBackend for MemoryQueue {
         worker_id: &str,
         failure: Failure,
     ) -> Result<FailOutcome, QueueError> {
-        let mut outcome = FailOutcome::RetryScheduled;
-        let item = self.update_running(item_id, worker_id, |state, now| {
-            let item = state
-                .items
-                .get_mut(&item_id.0)
-                .expect("running item exists");
-            let exhausted = item.attempt >= item.max_attempts;
-            item.run_after = failure
-                .run_after
-                .unwrap_or_else(|| now + ChronoDuration::seconds(1));
-            item.lease_owner = None;
-            item.lease_until = None;
-            item.last_error = Some(failure.error);
-            item.last_error_class = failure.error_class;
-            item.updated_at = now;
-            let status = if failure.run_after.is_none() {
-                outcome = FailOutcome::Stopped;
-                QueueStatus::Stopped
-            } else if exhausted {
-                outcome = FailOutcome::MovedToDead;
-                QueueStatus::Dead
-            } else {
-                QueueStatus::Failed
-            };
-            state.set_status(&item_id.0, status);
-            Ok(())
-        })?;
-        self.emit(vec![(item, Some(failure.error))]).await;
-        Ok(outcome)
+        self.fail_with_inner(item_id, worker_id, None, failure)
+            .await
+    }
+
+    async fn fail_with_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
+        failure: Failure,
+    ) -> Result<FailOutcome, QueueError> {
+        self.fail_with_inner(item_id, worker_id, Some(expected_attempt), failure)
+            .await
     }
 
     async fn reclaim_expired_leases(&self, queue_id: &QueueId) -> Result<usize, QueueError> {

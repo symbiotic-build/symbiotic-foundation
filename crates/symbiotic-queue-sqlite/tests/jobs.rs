@@ -92,6 +92,13 @@ where
     async fn enqueue(&self, request: EnqueueRequest) -> Result<EnqueueOutcome, QueueError> {
         self.backend.enqueue(request).await
     }
+    async fn enqueue_replacing(
+        &self,
+        request: EnqueueRequest,
+        current: &symbiotic_core::QueueItemId,
+    ) -> Result<EnqueueOutcome, QueueError> {
+        self.backend.enqueue_replacing(request, current).await
+    }
     async fn claim(&self, request: ClaimRequest) -> Result<Vec<QueueItem>, QueueError> {
         self.backend.claim(request).await
     }

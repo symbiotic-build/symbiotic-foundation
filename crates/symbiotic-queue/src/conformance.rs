@@ -48,6 +48,7 @@ macro_rules! queue_backend_conformance {
             fail_retries_until_dead_and_complete_clears_the_error [],
             fail_schedules_the_retry_delay [],
             expired_lease_cannot_complete_and_is_reclaimed $time_options,
+            fenced_methods_reject_stale_attempt_for_same_worker $time_options,
             an_expired_final_attempt_is_dead_not_claimable $time_options,
             fail_with_records_the_class_and_the_exact_deadline $time_options,
             failure_without_retry_deadline_stops_with_attempts_remaining [],
@@ -696,6 +697,64 @@ pub async fn failure_without_retry_deadline_stops_with_attempts_remaining(
         duplicate.item.last_error_class,
         Some(symbiotic_core::FailureClass::Queue)
     );
+}
+
+/// Same-worker stale claim attempts must be rejected by fenced heartbeat, complete, and fail_with.
+pub async fn fenced_methods_reject_stale_attempt_for_same_worker(queue: Arc<dyn QueueBackend>) {
+    let item = queue.enqueue(request("fenced")).await.unwrap().item;
+    let first = queue
+        .claim_item(&item.item_id, "worker", 2, None)
+        .await
+        .unwrap()
+        .expect("claimed as attempt 1");
+    assert_eq!(first.attempt, 1);
+
+    // Advance past lease expiry so the same worker reclaims as attempt 2.
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    assert_eq!(queue.reclaim_expired_leases(&queue_id()).await.unwrap(), 1);
+    let second = queue
+        .claim_item(&item.item_id, "worker", 10, None)
+        .await
+        .unwrap()
+        .expect("reclaimed as attempt 2");
+    assert_eq!(second.attempt, 2);
+
+    // Stale attempt 1 must be rejected even though lease_owner is still "worker".
+    assert!(matches!(
+        queue.heartbeat_fenced(&item.item_id, "worker", 1, 10).await,
+        Err(QueueError::LeaseMismatch(_))
+    ));
+    assert!(matches!(
+        queue.complete_fenced(&item.item_id, "worker", 1).await,
+        Err(QueueError::LeaseMismatch(_))
+    ));
+    assert!(matches!(
+        queue
+            .fail_with_fenced(
+                &item.item_id,
+                "worker",
+                1,
+                Failure {
+                    error: symbiotic_core::DiagnosticCode::QueueFailure,
+                    error_class: Some(symbiotic_core::FailureClass::Queue),
+                    run_after: Some(queue.now() + chrono::Duration::seconds(1)),
+                },
+            )
+            .await,
+        Err(QueueError::LeaseMismatch(_))
+    ));
+
+    // Current attempt 2 succeeds.
+    queue
+        .heartbeat_fenced(&item.item_id, "worker", 2, 10)
+        .await
+        .unwrap();
+    queue
+        .complete_fenced(&item.item_id, "worker", 2)
+        .await
+        .unwrap();
+    let done = queue.get_item(&item.item_id).await.unwrap().unwrap();
+    assert_eq!(done.status, QueueStatus::Succeeded);
 }
 
 /// A cooldown extension accepted before a claim must keep both claim APIs pending.
