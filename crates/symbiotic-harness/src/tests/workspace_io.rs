@@ -133,6 +133,27 @@ async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {
 async fn write_and_edit_file_handle_absolute_paths_and_refuse_symlinked_parents() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
+    #[cfg(unix)]
+    if std::env::var_os("SYMBIOTIC_HARNESS_ALIAS_CHILD").is_some() {
+        let parent = root.join("proj");
+        let worktree = parent.join("worktree");
+        fs::create_dir_all(&worktree).unwrap();
+        let note = worktree.join("note.txt");
+        fs::write(&note, "before").unwrap();
+        std::os::unix::fs::symlink(&worktree, parent.join("current")).unwrap();
+        std::env::set_current_dir(&parent).unwrap();
+        let alias_srv = WorkerMcpServer::new(WorkspaceJail::new("current").unwrap());
+        let abs_note = parent
+            .join("current/note.txt")
+            .to_string_lossy()
+            .into_owned();
+        let (_, w) = alias_srv.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":abs_note,"content":"after"}}})).await;
+        assert_eq!(w["result"]["isError"], json!(false), "{w}");
+        let (_, e) = alias_srv.handle_rpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":abs_note,"target":"after","replacement":"edited"}}})).await;
+        assert_eq!(e["result"]["isError"], json!(false), "{e}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "edited");
+        return;
+    }
     let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
 
     let abs_target = root.join("abs-notes.txt");
@@ -168,6 +189,19 @@ async fn write_and_edit_file_handle_absolute_paths_and_refuse_symlinked_parents(
             );
         }
         assert_eq!(fs::read_to_string(&existing).unwrap(), "orig");
+
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "tests::workspace_io::write_and_edit_file_handle_absolute_paths_and_refuse_symlinked_parents", "--nocapture"])
+            .env("SYMBIOTIC_HARNESS_ALIAS_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child alias test failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 

@@ -88,7 +88,15 @@ pub struct WorkspaceJail {
 impl WorkspaceJail {
     /// Open a jail rooted at `root` (canonicalized at construction time).
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
-        let raw_root = root.as_ref().to_path_buf();
+        let input = root.as_ref();
+        let abs_root = if input.is_absolute() {
+            input.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| HarnessError::Workspace(format!("workspace_cwd_invalid: {e}")))?
+                .join(input)
+        };
+        let raw_root = Self::normalize_lexical(&abs_root);
         let canon = fs::canonicalize(&raw_root)
             .map_err(|e| HarnessError::Workspace(format!("workspace_root_invalid: {e}")))?;
         if !canon.is_dir() {
@@ -100,6 +108,20 @@ impl WorkspaceJail {
             root: canon,
             raw_root,
         })
+    }
+
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
     }
 
     /// Canonicalized workspace root path.
@@ -181,18 +203,7 @@ impl WorkspaceJail {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
 
-        if raw.is_empty() || raw.bytes().any(|b| b == 0) {
-            return Err(HarnessError::Workspace("invalid_or_empty_path".into()));
-        }
-        let raw_path = Path::new(raw);
-        if raw_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
-            return Err(HarnessError::Workspace(format!(
-                "parent_dir_forbidden: {raw}"
-            )));
-        }
+        let raw_path = Self::validate_raw_path(raw)?;
         if raw.ends_with('/')
             || raw.ends_with(std::path::MAIN_SEPARATOR)
             || raw == "."
@@ -386,7 +397,7 @@ impl WorkspaceJail {
         Ok(())
     }
 
-    fn join_checked(&self, raw: &str) -> Result<PathBuf> {
+    fn validate_raw_path(raw: &str) -> Result<&Path> {
         if raw.is_empty() || raw.bytes().any(|b| b == 0) {
             return Err(HarnessError::Workspace("invalid_or_empty_path".into()));
         }
@@ -398,13 +409,18 @@ impl WorkspaceJail {
                 "parent_dir_forbidden: {raw}"
             )));
         }
+        Ok(p)
+    }
+
+    fn join_checked(&self, raw: &str) -> Result<PathBuf> {
+        let p = Self::validate_raw_path(raw)?;
         if p.is_absolute() {
             let canon_or_lex = if p.exists() {
                 fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
             } else {
                 p.to_path_buf()
             };
-            if !canon_or_lex.starts_with(&self.root) {
+            if !canon_or_lex.starts_with(&self.root) && !canon_or_lex.starts_with(&self.raw_root) {
                 return Err(HarnessError::Workspace(format!(
                     "path_escapes_workspace: {raw}"
                 )));
