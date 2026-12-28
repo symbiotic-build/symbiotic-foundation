@@ -98,7 +98,10 @@ impl WorkspaceJail {
                 "workspace_root_not_directory".into(),
             ));
         }
-        let raw_root = if input.components().any(|c| matches!(c, Component::ParentDir)) {
+        let raw_root = if input
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
             None
         } else {
             let abs = if input.is_absolute() {
