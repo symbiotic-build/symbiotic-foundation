@@ -304,8 +304,12 @@ impl RelayState {
 
         match tokio::time::timeout(DEFAULT_CALL_TIMEOUT, rx).await {
             Ok(Ok((status, mut body))) => {
-                if let Some(limit) = self.max_answer_bytes {
-                    refuse_long_answer(&mut body, limit);
+                if let Some(limit) = self.max_answer_bytes
+                    && let ServerFrame::McpRequest { body: request, .. } = &frame
+                {
+                    let params = &request["params"];
+                    let name = params["name"].as_str().unwrap_or_default();
+                    refuse_long_answer(&mut body, limit, name, &params["arguments"]);
                 }
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
                 if status == StatusCode::ACCEPTED {
@@ -333,7 +337,7 @@ impl RelayState {
 }
 
 /// Replace a tool answer with more than `limit` bytes of text by an error that tells the model what to do.
-fn refuse_long_answer(body: &mut Value, limit: usize) {
+fn refuse_long_answer(body: &mut Value, limit: usize, name: &str, args: &Value) {
     let Some(parts) = body.pointer("/result/content").and_then(Value::as_array) else {
         return;
     };
@@ -346,11 +350,40 @@ fn refuse_long_answer(body: &mut Value, limit: usize) {
     if bytes <= limit {
         return;
     }
-    let text = format!(
-        "This answer has {bytes} bytes and was not passed on. At most {limit} bytes fit into one answer. \
-         The call itself has run. Ask again for a smaller part, for example fewer lines, and then for the rest. \
-         Do not repeat a command that changes something: write its output to a file and read that in parts."
-    );
+    let mut text =
+        format!("This answer has {bytes} bytes. At most {limit} bytes fit into one answer.");
+    if name == "read_file"
+        && let Some(file) = parts.first().and_then(|part| part["text"].as_str())
+        && let Some(path) = args["path"].as_str()
+    {
+        let start = args["start_line"].as_u64().unwrap_or(1);
+        // read_file joins the selected lines with newlines. The relay counts one extra byte.
+        let mut remaining = limit;
+        let mut count = 0;
+        // An answer with a range has no line ends of the file any more. A carriage return in it is text.
+        let ranged = !args["start_line"].is_null() || !args["end_line"].is_null();
+        let lines: Vec<&str> = if ranged {
+            file.split('\n').collect()
+        } else {
+            file.lines().collect()
+        };
+        for line in lines {
+            if line.len() + 1 > remaining {
+                break;
+            }
+            remaining -= line.len() + 1;
+            count += 1;
+        }
+        if count == 0 {
+            text.push_str(" The first line alone is too long.");
+        } else {
+            let next =
+                serde_json::json!({"path":path,"start_line":start,"end_line":start + (count-1)});
+            text.push_str(&format!("\nnext: read_file {next}"));
+        }
+    } else {
+        text.push_str(" Use a narrower path or pattern.");
+    }
     body["result"] = serde_json::json!({
         "isError": true,
         "content": [{ "type": "text", "text": text }],
@@ -412,7 +445,7 @@ mod tests {
         ] {
             let mut body = answer(fits);
             let before = body.clone();
-            refuse_long_answer(&mut body, 99);
+            refuse_long_answer(&mut body, 99, "search_files", &Value::Null);
             assert_eq!(body, before);
         }
         for too_long in [
@@ -421,7 +454,7 @@ mod tests {
             serde_json::json!([{"type":"resource","resource":{"text":"x".repeat(200)}}]),
         ] {
             let mut body = answer(too_long);
-            refuse_long_answer(&mut body, 99);
+            refuse_long_answer(&mut body, 99, "search_files", &Value::Null);
             assert_eq!(body["id"], 7);
             assert_eq!(body["result"]["isError"], true);
             let message = body["result"]["content"][0]["text"].as_str().unwrap();
@@ -430,8 +463,54 @@ mod tests {
         let mut list =
             serde_json::json!({"id":1,"result":{"tools":[{"description":"x".repeat(200)}]}});
         let before = list.clone();
-        refuse_long_answer(&mut list, 99);
+        refuse_long_answer(&mut list, 99, "tools/list", &Value::Null);
         assert_eq!(list, before);
+    }
+
+    #[test]
+    fn long_file_answer_names_a_fitting_range_or_reports_an_oversized_first_line() {
+        use serde_json::json;
+        let path = "a\"b.txt";
+        let line = "é".repeat(2499);
+        let content = format!("{line}\n{line}\nlast\n");
+        for (args, start) in [
+            (json!({"path":path}), 1),
+            (json!({"path":path,"start_line":7}), 7),
+        ] {
+            let mut body = json!({"result":{"content":[{"type":"text","text":content}]}});
+            refuse_long_answer(&mut body, 10_000, "read_file", &args);
+            assert_eq!(body["result"]["isError"], true);
+            let message = body["result"]["content"][0]["text"].as_str().unwrap();
+            let call = message
+                .lines()
+                .find_map(|line| line.strip_prefix("next: read_file "))
+                .unwrap();
+            let call: Value = serde_json::from_str(call).unwrap();
+            assert_eq!(
+                call,
+                json!({"path":path,"start_line":start,"end_line":start+1})
+            );
+            let mut part =
+                json!({"result":{"content":[{"type":"text","text":format!("{line}\n{line}")}]}});
+            let before = part.clone();
+            refuse_long_answer(&mut part, 10_000, "read_file", &call);
+            assert_eq!(part, before);
+        }
+        // The worker has removed the line ends of a range, so this carriage return belongs to the text.
+        let line = format!("{}\r", "x".repeat(4999));
+        let text = [line.as_str(); 3].join("\n");
+        let mut body = json!({"result":{"content":[{"type":"text","text":text}]}});
+        let args = json!({"path":path,"start_line":1});
+        refuse_long_answer(&mut body, 10_000, "read_file", &args);
+        let message = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.contains(r#""end_line":1"#), "{message}");
+        let mut body = json!({"result":{"content":[{"type":"text","text":"x".repeat(10_000)}]}});
+        refuse_long_answer(&mut body, 10_000, "read_file", &json!({"path":path}));
+        let message = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            message.contains("first line") && !message.contains("next:"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

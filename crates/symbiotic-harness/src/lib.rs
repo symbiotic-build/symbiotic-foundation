@@ -1,11 +1,13 @@
 //! `symbiotic-harness`: thin worker-side sandboxed harness.
 //!
 //! Enforces a canonical `WorkspaceJail`, executes local workspace tools
-//! (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `run_command`)
+//! (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files` and optional shell tools)
 //! over JSON-RPC 2.0 payloads, and connects via HTTP/2 (`h2c`) to
 //! `POST /agent/streams/harness` (either through a sandbox relay's `harness.sock` or directly
 //! to `symbiotic-gateway`'s CLI socket).
 
+mod commands;
+pub use commands::parse_run_command_args;
 pub mod ndjson;
 pub mod protocol;
 
@@ -24,16 +26,13 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use thiserror::Error;
 use tokio::{
-    io::AsyncReadExt,
     net::UnixStream,
     sync::{Mutex, Semaphore, mpsc},
 };
@@ -43,11 +42,8 @@ const MAX_FILE_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_SEARCH_FILES: usize = 2000;
 const MAX_SEARCH_DIR_ENTRIES: usize = 2000;
-const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_SEARCH_ENCODED_BYTES: usize = MAX_NDJSON_FRAME_BYTES - 4096;
 const MAX_CONCURRENT_MCP_TASKS: usize = 16;
-const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
-const MAX_CMD_TIMEOUT_SECS: u64 = 120;
 
 /// Unified worker harness errors.
 #[derive(Debug, Error)]
@@ -198,22 +194,26 @@ impl WorkspaceJail {
 pub struct WorkerMcpServer {
     jail: WorkspaceJail,
     file_lock: Arc<Mutex<()>>,
-    cmd_lock: Arc<Mutex<()>>,
+    commands: Arc<Mutex<commands::Commands>>,
     allow_shell: bool,
 }
 
 impl WorkerMcpServer {
-    /// Construct a file-only worker MCP server (`run_command` disabled by default).
+    /// Construct a file-only worker MCP server (shell tools disabled by default).
     pub fn new(jail: WorkspaceJail) -> Self {
         Self::with_shell(jail, false)
     }
 
     /// Construct a worker MCP server with explicit opt-in shell execution.
     pub fn with_shell(jail: WorkspaceJail, allow_shell: bool) -> Self {
+        Self::with_output_limit(jail, allow_shell, 64 * 1024 * 1024)
+    }
+
+    fn with_output_limit(jail: WorkspaceJail, allow_shell: bool, limit: u64) -> Self {
         Self {
             jail,
             file_lock: Arc::new(Mutex::new(())),
-            cmd_lock: Arc::new(Mutex::new(())),
+            commands: Arc::new(Mutex::new(commands::Commands::new(limit))),
             allow_shell,
         }
     }
@@ -223,7 +223,7 @@ impl WorkerMcpServer {
         Self::tool_names_for(false)
     }
 
-    /// Advertised tool names with optional `run_command`.
+    /// Advertised tool names with optional shell tools.
     pub fn tool_names_for(allow_shell: bool) -> Vec<String> {
         let mut names = vec![
             "read_file".into(),
@@ -233,7 +233,7 @@ impl WorkerMcpServer {
             "search_files".into(),
         ];
         if allow_shell {
-            names.push("run_command".into());
+            names.extend(["run_command", "read_command", "stop_command"].map(String::from));
         }
         names
     }
@@ -299,7 +299,7 @@ impl WorkerMcpServer {
             "edit_file" => self.tool_edit_file(args).await,
             "list_dir" => self.tool_list_dir(args),
             "search_files" => self.tool_search_files(args),
-            "run_command" => self.tool_run_command(args).await,
+            "run_command" | "read_command" | "stop_command" => self.command_tool(name, args).await,
             other => Err(HarnessError::Workspace(format!("unknown_tool: {other}"))),
         }
     }
@@ -650,154 +650,6 @@ impl WorkerMcpServer {
         }
         Ok(())
     }
-
-    async fn tool_run_command(&self, args: &Value) -> Result<String> {
-        if !self.allow_shell {
-            return Err(HarnessError::Workspace("shell_tool_disabled".into()));
-        }
-        let (command, timeout_secs) = parse_run_command_args(args)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-
-        let _lock = tokio::time::timeout_at(deadline, self.cmd_lock.lock())
-            .await
-            .map_err(|_| HarnessError::Workspace("command_timed_out".into()))?;
-        let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(&self.jail.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        for key in [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "SYMBIOTIC_VAULT_KEY",
-        ] {
-            cmd.env_remove(key);
-        }
-        let mut child = cmd.spawn()?;
-        let pid = child.id();
-        let mut pg_guard = ProcessGroupGuard::new(pid);
-
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-
-        struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
-        impl<T> AbortOnDrop<T> {
-            async fn join(&mut self) -> Option<std::result::Result<T, tokio::task::JoinError>> {
-                let res = match self.0.as_mut() {
-                    Some(handle) => Some(handle.await),
-                    None => None,
-                };
-                self.0 = None;
-                res
-            }
-        }
-        impl<T> Drop for AbortOnDrop<T> {
-            fn drop(&mut self) {
-                if let Some(handle) = self.0.take() {
-                    handle.abort();
-                }
-            }
-        }
-
-        let mut stdout_guard = AbortOnDrop(Some(tokio::spawn(async move {
-            let mut pipe = stdout_pipe;
-            read_bounded_stream(&mut pipe, MAX_CMD_OUTPUT_BYTES).await
-        })));
-        let mut stderr_guard = AbortOnDrop(Some(tokio::spawn(async move {
-            let mut pipe = stderr_pipe;
-            read_bounded_stream(&mut pipe, MAX_CMD_OUTPUT_BYTES).await
-        })));
-
-        let wait_fut = async {
-            #[cfg(unix)]
-            let maybe_status = if let Some(raw_pid) = pid {
-                wait_child_exited_no_reap(raw_pid).await?;
-                None
-            } else {
-                Some(child.wait().await?)
-            };
-            #[cfg(not(unix))]
-            let maybe_status = Some(child.wait().await?);
-
-            // Kill any remaining processes in `-pgid` immediately on shell exit (closing
-            // any inherited pipe FDs held by background children) BEFORE reaping `child`
-            // so `pgid` cannot be recycled and background children never stall pipe EOF.
-            pg_guard.kill_and_drain_before_reap().await;
-            let status = match maybe_status {
-                Some(status) => status,
-                None => child.wait().await?,
-            };
-            let (stdout_res, stderr_res) = tokio::join!(stdout_guard.join(), stderr_guard.join());
-            let (out_bytes, out_trunc) = stdout_res
-                .ok_or_else(|| std::io::Error::other("stdout task missing"))?
-                .map_err(|e| std::io::Error::other(format!("stdout join: {e}")))??;
-            let (err_bytes, err_trunc) = stderr_res
-                .ok_or_else(|| std::io::Error::other("stderr task missing"))?
-                .map_err(|e| std::io::Error::other(format!("stderr join: {e}")))??;
-            Ok::<_, std::io::Error>((status, out_bytes, out_trunc, err_bytes, err_trunc))
-        };
-
-        let result = tokio::time::timeout_at(deadline, wait_fut).await;
-        match result {
-            Ok(Ok((status, out_bytes, out_trunc, err_bytes, err_trunc))) => {
-                let stdout = format_capped_utf8(&out_bytes, out_trunc);
-                let stderr = format_capped_utf8(&err_bytes, err_trunc);
-                let code = status.code().unwrap_or(-1);
-                Ok(format!(
-                    "exit_code={code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-                ))
-            }
-            Ok(Err(e)) => {
-                pg_guard.kill_and_drain_before_reap().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    let _ = tokio::join!(child.wait(), stdout_guard.join(), stderr_guard.join());
-                })
-                .await;
-                Err(e.into())
-            }
-            Err(_) => {
-                pg_guard.kill_and_drain_before_reap().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    let _ = tokio::join!(child.wait(), stdout_guard.join(), stderr_guard.join());
-                })
-                .await;
-                Err(HarnessError::Workspace("command_timed_out".into()))
-            }
-        }
-    }
-}
-
-/// Parse and validate `run_command` tool arguments without spawning a subprocess.
-pub fn parse_run_command_args(args: &Value) -> Result<(&str, u64)> {
-    let command = args
-        .get("command")
-        .and_then(Value::as_str)
-        .ok_or_else(|| HarnessError::Workspace("run_command requires 'command'".into()))?;
-    let timeout_secs = match args.get("timeout_secs") {
-        None => DEFAULT_CMD_TIMEOUT_SECS,
-        Some(raw) => {
-            let secs = raw.as_u64().ok_or_else(|| {
-                HarnessError::Workspace(format!(
-                    "run_command 'timeout_secs' must be an integer between 1 and {MAX_CMD_TIMEOUT_SECS}"
-                ))
-            })?;
-            if !(1..=MAX_CMD_TIMEOUT_SECS).contains(&secs) {
-                return Err(HarnessError::Workspace(format!(
-                    "run_command 'timeout_secs' must be between 1 and {MAX_CMD_TIMEOUT_SECS}"
-                )));
-            }
-            secs
-        }
-    };
-    Ok((command, timeout_secs))
 }
 
 #[derive(Debug)]
@@ -1105,132 +957,6 @@ fn append_search_match(
     Ok(true)
 }
 
-#[cfg(unix)]
-async fn wait_child_exited_no_reap(pid: u32) -> std::io::Result<()> {
-    let id = pid as libc::id_t;
-    tokio::task::spawn_blocking(move || {
-        loop {
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: `info` is valid writable storage for `siginfo_t`; `WEXITED | WNOWAIT`
-            // waits for child `pid` to exit without reaping it so its PGID cannot be recycled
-            // before `ProcessGroupGuard::kill_now` signals `-pgid`.
-            let rc =
-                unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
-    })
-    .await
-    .map_err(|e| std::io::Error::other(format!("waitid task failed: {e}")))?
-}
-
-struct ProcessGroupGuard {
-    pid: Option<u32>,
-}
-
-impl ProcessGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
-
-    fn kill_now(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.take()
-            && let Ok(pgid) = i32::try_from(pid)
-            && pgid > 0
-        {
-            // SAFETY: `pgid` came from a child spawned with `process_group(0)` that has
-            // not yet been reaped (`waitid(..., WNOWAIT)` leaves it un-reaped until after
-            // this call), so sending `SIGKILL` to `-pgid` kills its process group cleanly.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    }
-
-    async fn kill_and_drain_before_reap(&mut self) {
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            if let Some(pid) = self.pid.take()
-                && let Ok(pgid) = i32::try_from(pid)
-                && pgid > 0
-            {
-                let mut saw_live = false;
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-                while tokio::time::Instant::now() < deadline {
-                    // SAFETY: `pgid` came from a child spawned with `process_group(0)` that has
-                    // not yet been reaped (`waitid(..., WNOWAIT)` keeps it un-reaped until this
-                    // method returns), so `pgid` cannot be recycled during this drain loop.
-                    let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-                    if rc == 0 {
-                        saw_live = true;
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    } else if saw_live {
-                        // Brief grace check in case a descendant was mid-fork (`SIDL`) on XNU/BSD.
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
-                            continue;
-                        }
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        #[cfg(not(all(unix, not(target_os = "linux"))))]
-        self.kill_now();
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
-async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
-    pipe: &mut Option<R>,
-    limit: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let Some(pipe) = pipe.as_mut() else {
-        return Ok((Vec::new(), false));
-    };
-    let mut kept = Vec::new();
-    let mut truncated = false;
-    let mut scratch = [0u8; 8192];
-    loop {
-        let n = pipe.read(&mut scratch).await?;
-        if n == 0 {
-            break;
-        }
-        if kept.len() < limit {
-            let take = (limit - kept.len()).min(n);
-            kept.extend_from_slice(&scratch[..take]);
-            if take < n {
-                truncated = true;
-            }
-        } else {
-            truncated = true;
-        }
-    }
-    Ok((kept, truncated))
-}
-
-fn format_capped_utf8(bytes: &[u8], truncated: bool) -> String {
-    let mut text = String::from_utf8_lossy(bytes).into_owned();
-    if truncated {
-        text.push_str("\n...[truncated]");
-    }
-    text
-}
-
 fn tool_definitions(allow_shell: bool) -> Value {
     let mut tools = vec![
         json!({
@@ -1295,18 +1021,7 @@ fn tool_definitions(allow_shell: bool) -> Value {
         }),
     ];
     if allow_shell {
-        tools.push(json!({
-            "name": "run_command",
-            "description": "Run a shell command inside the workspace root.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string" },
-                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 }
-                },
-                "required": ["command"]
-            }
-        }));
+        tools.extend(commands::definitions());
     }
     Value::Array(tools)
 }
@@ -1599,6 +1314,7 @@ impl ToolAnswers {
     async fn stop(mut self) {
         self.running.abort_all();
         while self.running.join_next().await.is_some() {}
+        self.server.stop_running().await;
     }
 }
 
@@ -1613,7 +1329,7 @@ impl HarnessClient {
         Self::invoke_with_shell(socket_path, workspace_root, run_id_header, false, request).await
     }
 
-    /// Execute one invocation end-to-end, optionally enabling the `run_command` shell tool.
+    /// Execute one invocation end-to-end, optionally enabling shell tools.
     pub async fn invoke_with_shell(
         socket_path: &Path,
         workspace_root: &Path,

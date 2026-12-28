@@ -551,19 +551,14 @@ async fn full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blockin
     let fifo = ws.join("release.fifo");
     let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-    let ready_marker = ws.join("first_started");
 
     let cli_sock = dir.path().join("worker-admission.sock");
     let listener = UnixListener::bind(&cli_sock).unwrap();
-    let ws_server = ws.clone();
-    let ready_server = ready_marker.clone();
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let io = TokioIo::new(stream);
         let svc = service_fn(move |req: Request<Incoming>| {
-            let ws_req = ws_server.clone();
-            let ready_req = ready_server.clone();
             async move {
                 let (tx, rx) = frame_channel(STREAM_CHANNEL_CAPACITY);
                 let mut reader = NdjsonReader::new(req.into_body(), MAX_NDJSON_FRAME_BYTES);
@@ -581,38 +576,32 @@ async fn full_duplex_harness_rejects_17th_concurrent_mcp_request_without_blockin
                     .await
                     .unwrap();
 
-                    let first_cmd = "touch first_started && read line < release.fifo";
-                    let wait_cmd = "read line < release.fifo";
-                    for idx in 1..=16usize {
-                        tx.send(ServerFrame::McpRequest {
-                            id: format!("mcp-{idx}"),
+                    let call = |id: usize, name: &str, arguments: serde_json::Value| {
+                        ServerFrame::McpRequest {
+                            id: format!("mcp-{id}"),
                             body: serde_json::json!({
                                 "jsonrpc": "2.0",
-                                "id": idx,
+                                "id": id,
                                 "method": "tools/call",
-                                "params": {
-                                    "name": "run_command",
-                                    "arguments": {
-                                        "command": if idx == 1 { first_cmd } else { wait_cmd },
-                                        "timeout_secs": 30
-                                    }
-                                }
+                                "params": {"name":name,"arguments":arguments}
                             }),
-                        })
-                        .await
-                        .unwrap();
-                    }
-
-                    // Wait deterministically until the first worker command holds the FIFO gate.
-                    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                    while !ready_req.exists() {
-                        assert!(
-                            tokio::time::Instant::now() < ready_deadline,
-                            "timed out waiting for first worker command to signal {} in {}",
-                            ready_req.display(),
-                            ws_req.display()
-                        );
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    };
+                    let command = "read line < release.fifo";
+                    let start = serde_json::json!({"command":command,"wait_secs":0});
+                    tx.send(call(0, "run_command", start)).await.unwrap();
+                    // The answer comes at once, and the command waits at the FIFO.
+                    let line = reader.next_line().await.unwrap().unwrap();
+                    let ClientFrame::McpResponse { body, .. } =
+                        serde_json::from_str(&line).unwrap()
+                    else {
+                        panic!("expected the answer to the start: {line}");
+                    };
+                    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+                    assert!(text.contains("command_id: c1\nstate: running\n"), "{text}");
+                    for idx in 1..=16 {
+                        let wait = serde_json::json!({"command_id":"c1","wait_secs":30});
+                        tx.send(call(idx, "read_command", wait)).await.unwrap();
                     }
 
                     tx.send(ServerFrame::McpRequest {
