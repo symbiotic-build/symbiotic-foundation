@@ -1,4 +1,5 @@
 use super::*;
+use std::fs::OpenOptions;
 
 #[tokio::test]
 async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {
@@ -126,6 +127,145 @@ async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {
             "stale temp file left behind: {name}"
         );
     }
+}
+
+#[tokio::test]
+async fn write_and_edit_file_handle_absolute_paths_and_refuse_symlinked_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    #[cfg(unix)]
+    if std::env::var_os("SYMBIOTIC_HARNESS_ALIAS_CHILD").is_some() {
+        let parent = root.join("proj");
+        let worktree = parent.join("worktree");
+        fs::create_dir_all(&worktree).unwrap();
+        let note = worktree.join("note.txt");
+        fs::write(&note, "before").unwrap();
+        std::os::unix::fs::symlink(&worktree, parent.join("current")).unwrap();
+        std::env::set_current_dir(&parent).unwrap();
+        let alias_srv = WorkerMcpServer::new(WorkspaceJail::new("current").unwrap());
+        let abs_note = parent
+            .join("current/note.txt")
+            .to_string_lossy()
+            .into_owned();
+        let (_, w) = alias_srv.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":abs_note,"content":"after"}}})).await;
+        assert_eq!(w["result"]["isError"], json!(false), "{w}");
+        let (_, e) = alias_srv.handle_rpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":abs_note,"target":"after","replacement":"edited"}}})).await;
+        assert_eq!(e["result"]["isError"], json!(false), "{e}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "edited");
+        return;
+    }
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+
+    let abs_target = root.join("abs-notes.txt");
+    let abs_str = abs_target.to_string_lossy().into_owned();
+    let (_, aw) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":abs_str,"content":"hello world"}}})).await;
+    assert_eq!(aw["result"]["isError"], json!(false), "{aw}");
+    assert_eq!(fs::read_to_string(&abs_target).unwrap(), "hello world");
+
+    let (_, ae) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":abs_str,"target":"world","replacement":"rust"}}})).await;
+    assert_eq!(ae["result"]["isError"], json!(false), "{ae}");
+    assert_eq!(fs::read_to_string(&abs_target).unwrap(), "hello rust");
+
+    #[cfg(unix)]
+    {
+        let real_dir = root.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let existing = real_dir.join("note.txt");
+        fs::write(&existing, "orig").unwrap();
+        std::os::unix::fs::symlink(&real_dir, root.join("linkdir")).unwrap();
+        let abs_linked = root.join("linkdir/note.txt").to_string_lossy().into_owned();
+        for (id, path) in [(3, "linkdir/note.txt"), (4, abs_linked.as_str())] {
+            let (_, wr) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"write_file","arguments":{"path":path,"content":"bad"}}})).await;
+            assert_eq!(
+                wr["result"]["isError"],
+                json!(true),
+                "expected linkdir write refusal for {path}: {wr}"
+            );
+            let (_, ed) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":id + 10,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":path,"target":"orig","replacement":"bad"}}})).await;
+            assert_eq!(
+                ed["result"]["isError"],
+                json!(true),
+                "expected linkdir edit refusal for {path}: {ed}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "orig");
+
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "tests::workspace_io::write_and_edit_file_handle_absolute_paths_and_refuse_symlinked_parents", "--nocapture"])
+            .env("SYMBIOTIC_HARNESS_ALIAS_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child alias test failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_jail_resolves_parent_after_symlink_without_lexical_collapse() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let proj = root.join("proj");
+    let worktrees = root.join("worktrees");
+    let topic = worktrees.join("topic");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&topic).unwrap();
+    fs::write(proj.join("note.txt"), "keep").unwrap();
+    std::os::unix::fs::symlink(&topic, proj.join("current")).unwrap();
+
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(proj.join("current/..")).unwrap());
+    let (_, w) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"note.txt","content":"inside"}}})).await;
+    assert_eq!(w["result"]["isError"], json!(false), "{w}");
+    assert_eq!(
+        fs::read_to_string(worktrees.join("note.txt")).unwrap(),
+        "inside"
+    );
+    assert_eq!(fs::read_to_string(proj.join("note.txt")).unwrap(), "keep");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_file_respects_restrictive_umask_in_isolated_process() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("SYMBIOTIC_HARNESS_UMASK_CHILD").is_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        // SAFETY: isolated child test process with no concurrent file creation.
+        unsafe { libc::umask(0o077) };
+        let (_, wr) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"secret.txt","content":"s"}}})).await;
+        assert_eq!(wr["result"]["isError"], json!(false), "{wr}");
+        let mode = fs::metadata(dir.path().join("secret.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "new file must obey restrictive umask 0077, got {mode:#o}"
+        );
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "tests::workspace_io::write_file_respects_restrictive_umask_in_isolated_process",
+            "--nocapture",
+        ])
+        .env("SYMBIOTIC_HARNESS_UMASK_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child umask test failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[tokio::test]

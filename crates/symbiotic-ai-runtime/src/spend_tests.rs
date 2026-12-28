@@ -78,7 +78,7 @@ fn steps(history: usize, explicit: bool, retention: std::time::Duration) -> Vec<
         let tx = conn.transaction().unwrap();
         tx.execute(
             "INSERT INTO spend_accounts(account,used) VALUES ('account',?1)",
-            [if explicit { 0 } else { history }],
+            [i64::try_from(if explicit { 0 } else { history }).unwrap()],
         )
         .unwrap();
         {
@@ -101,13 +101,18 @@ fn steps(history: usize, explicit: bool, retention: std::time::Duration) -> Vec<
     }
     let count = Arc::new(AtomicUsize::new(0));
     let c = count.clone();
-    ledger.0.lock().unwrap().progress_handler(
-        1,
-        Some(move || {
-            c.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    );
+    ledger
+        .0
+        .lock()
+        .unwrap()
+        .progress_handler(
+            1,
+            Some(move || {
+                c.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
     let mut result = Vec::new();
     let r = reservation("runtime:current:1");
     if explicit {
@@ -219,16 +224,21 @@ fn settlement_work_does_not_grow_with_confirmed_purge_history() {
         };
         ledger.reserve_explicit(&reservation, 1).unwrap();
         let counter = Arc::new(AtomicUsize::new(0));
-        ledger.0.lock().unwrap().progress_handler(
-            1,
-            Some({
-                let counter = counter.clone();
-                move || {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    false
-                }
-            }),
-        );
+        ledger
+            .0
+            .lock()
+            .unwrap()
+            .progress_handler(
+                1,
+                Some({
+                    let counter = counter.clone();
+                    move || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                }),
+            )
+            .unwrap();
         ledger
             .finish(
                 &reservation.reference,

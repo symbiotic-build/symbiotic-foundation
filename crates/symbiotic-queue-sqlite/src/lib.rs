@@ -4,6 +4,8 @@
 //! queue-bound model providers, hosts with their own queue) never contains
 //! SQLite, whatever features other crates in the same build enable.
 
+#![forbid(unsafe_code)]
+
 pub mod jobs;
 
 use async_trait::async_trait;
@@ -286,6 +288,130 @@ impl SqliteQueue {
         Ok(outcome)
     }
 
+    async fn heartbeat_inner(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: Option<u32>,
+        lease_seconds: u64,
+    ) -> Result<(), QueueError> {
+        lease_deadline(self.now(), lease_seconds)?;
+        let item_id = item_id.clone();
+        let worker_id = worker_id.to_owned();
+        let item = self
+            .with_connection(move |conn, _clock| {
+                let (item_id, worker_id) = (&item_id, worker_id.as_str());
+                update_running_item(conn, item_id, worker_id, expected_attempt, _clock, |conn| {
+                    let now = _clock();
+                    let lease_until = lease_deadline(now, lease_seconds)?;
+                    conn.execute(
+                        "update queue_items set lease_until = ?2, updated_at = ?3 where item_id = ?1",
+                        params![item_id.0, ts(lease_until), ts(now)],
+                    )
+                    .map_err(storage_error)?;
+                    get_required(conn, item_id)
+                })
+            })
+            .await?;
+        self.emit(item, None).await;
+        Ok(())
+    }
+
+    async fn complete_inner(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: Option<u32>,
+    ) -> Result<(), QueueError> {
+        let now = self.now();
+        let item_id = item_id.clone();
+        let worker_id = worker_id.to_owned();
+        let item = self
+            .with_connection(move |conn, _clock| {
+                let (item_id, worker_id) = (&item_id, worker_id.as_str());
+                update_running_item(conn, item_id, worker_id, expected_attempt, _clock, |conn| {
+                    conn.execute(
+                        "update queue_items
+                 set status = 'succeeded',
+                     lease_owner = null,
+                     lease_until = null,
+                     last_error = null,
+                     last_error_class = null,
+                     updated_at = ?2
+                 where item_id = ?1",
+                        params![item_id.0, ts(now)],
+                    )
+                    .map_err(storage_error)?;
+                    get_required(conn, item_id)
+                })
+            })
+            .await?;
+        self.emit(item, None).await;
+        Ok(())
+    }
+
+    async fn fail_with_inner(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: Option<u32>,
+        failure: Failure,
+    ) -> Result<FailOutcome, QueueError> {
+        let now = self.now();
+        let run_after = failure
+            .run_after
+            .unwrap_or_else(|| now + ChronoDuration::seconds(1));
+        let item_id = item_id.clone();
+        let worker_id = worker_id.to_owned();
+        let (item, outcome) = self
+            .with_connection(move |conn, _clock| {
+                let (item_id, worker_id) = (&item_id, worker_id.as_str());
+                update_running_item(conn, item_id, worker_id, expected_attempt, _clock, |conn| {
+                    let item = get_required(conn, item_id)?;
+                    let exhausted = item.attempt >= item.max_attempts;
+                    let status = if failure.run_after.is_none() {
+                        QueueStatus::Stopped
+                    } else if exhausted {
+                        QueueStatus::Dead
+                    } else {
+                        QueueStatus::Failed
+                    };
+                    conn.execute(
+                        "update queue_items
+                 set status = ?2,
+                     run_after = ?3,
+                     lease_owner = null,
+                     lease_until = null,
+                     last_error = ?4,
+                     last_error_class = ?5,
+                     updated_at = ?6
+                 where item_id = ?1",
+                        params![
+                            item_id.0,
+                            status_str(status),
+                            ts(run_after),
+                            failure.error.code(),
+                            failure.error_class.map(|class| class.as_str()),
+                            ts(now)
+                        ],
+                    )
+                    .map_err(storage_error)?;
+                    let updated = get_required(conn, item_id)?;
+                    let outcome = if failure.run_after.is_none() {
+                        FailOutcome::Stopped
+                    } else if exhausted {
+                        FailOutcome::MovedToDead
+                    } else {
+                        FailOutcome::RetryScheduled
+                    };
+                    Ok((updated, outcome))
+                })
+            })
+            .await?;
+        self.emit(item, Some(failure.error)).await;
+        Ok(outcome)
+    }
+
     async fn emit(&self, item: QueueItem, error: Option<symbiotic_core::DiagnosticCode>) {
         if let Some(sink) = &self.event_sink {
             sink.record_queue_event(QueueEvent {
@@ -524,57 +650,33 @@ impl QueueBackend for SqliteQueue {
         worker_id: &str,
         lease_seconds: u64,
     ) -> Result<(), QueueError> {
-        // Reject invalid durations before waiting for a connection.
-        lease_deadline(self.now(), lease_seconds)?;
-        let item_id = item_id.clone();
-        let worker_id = worker_id.to_owned();
-        let item = self
-            .with_connection(move |conn, _clock| {
-                let (item_id, worker_id) = (&item_id, worker_id.as_str());
-                update_running_item(conn, item_id, worker_id, _clock, |conn| {
-                    // Renewal deadlines follow write-transaction order, not
-                    // the order in which async callers reached the blocking pool.
-                    let now = _clock();
-                    let lease_until = lease_deadline(now, lease_seconds)?;
-                    conn.execute(
-                "update queue_items set lease_until = ?2, updated_at = ?3 where item_id = ?1",
-                params![item_id.0, ts(lease_until), ts(now)],
-            )
-            .map_err(storage_error)?;
-                    get_required(conn, item_id)
-                })
-            })
-            .await?;
-        self.emit(item, None).await;
-        Ok(())
+        self.heartbeat_inner(item_id, worker_id, None, lease_seconds)
+            .await
+    }
+
+    async fn heartbeat_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
+        lease_seconds: u64,
+    ) -> Result<(), QueueError> {
+        self.heartbeat_inner(item_id, worker_id, Some(expected_attempt), lease_seconds)
+            .await
     }
 
     async fn complete(&self, item_id: &QueueItemId, worker_id: &str) -> Result<(), QueueError> {
-        let now = self.now();
-        let item_id = item_id.clone();
-        let worker_id = worker_id.to_owned();
-        let item = self
-            .with_connection(move |conn, _clock| {
-                let (item_id, worker_id) = (&item_id, worker_id.as_str());
-                update_running_item(conn, item_id, worker_id, _clock, |conn| {
-                    conn.execute(
-                        "update queue_items
-                 set status = 'succeeded',
-                     lease_owner = null,
-                     lease_until = null,
-                     last_error = null,
-                     last_error_class = null,
-                     updated_at = ?2
-                 where item_id = ?1",
-                        params![item_id.0, ts(now)],
-                    )
-                    .map_err(storage_error)?;
-                    get_required(conn, item_id)
-                })
-            })
-            .await?;
-        self.emit(item, None).await;
-        Ok(())
+        self.complete_inner(item_id, worker_id, None).await
+    }
+
+    async fn complete_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
+    ) -> Result<(), QueueError> {
+        self.complete_inner(item_id, worker_id, Some(expected_attempt))
+            .await
     }
 
     async fn fail(
@@ -604,59 +706,19 @@ impl QueueBackend for SqliteQueue {
         worker_id: &str,
         failure: Failure,
     ) -> Result<FailOutcome, QueueError> {
-        let now = self.now();
-        let run_after = failure
-            .run_after
-            .unwrap_or_else(|| now + ChronoDuration::seconds(1));
-        let item_id = item_id.clone();
-        let worker_id = worker_id.to_owned();
-        let (item, outcome) = self
-            .with_connection(move |conn, _clock| {
-                let (item_id, worker_id) = (&item_id, worker_id.as_str());
-                update_running_item(conn, item_id, worker_id, _clock, |conn| {
-                    let item = get_required(conn, item_id)?;
-                    let exhausted = item.attempt >= item.max_attempts;
-                    let status = if failure.run_after.is_none() {
-                        QueueStatus::Stopped
-                    } else if exhausted {
-                        QueueStatus::Dead
-                    } else {
-                        QueueStatus::Failed
-                    };
-                    conn.execute(
-                        "update queue_items
-                 set status = ?2,
-                     run_after = ?3,
-                     lease_owner = null,
-                     lease_until = null,
-                     last_error = ?4,
-                     last_error_class = ?5,
-                     updated_at = ?6
-                 where item_id = ?1",
-                        params![
-                            item_id.0,
-                            status_str(status),
-                            ts(run_after),
-                            failure.error.code(),
-                            failure.error_class.map(|class| class.as_str()),
-                            ts(now)
-                        ],
-                    )
-                    .map_err(storage_error)?;
-                    let updated = get_required(conn, item_id)?;
-                    let outcome = if failure.run_after.is_none() {
-                        FailOutcome::Stopped
-                    } else if exhausted {
-                        FailOutcome::MovedToDead
-                    } else {
-                        FailOutcome::RetryScheduled
-                    };
-                    Ok((updated, outcome))
-                })
-            })
-            .await?;
-        self.emit(item, Some(failure.error)).await;
-        Ok(outcome)
+        self.fail_with_inner(item_id, worker_id, None, failure)
+            .await
+    }
+
+    async fn fail_with_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
+        failure: Failure,
+    ) -> Result<FailOutcome, QueueError> {
+        self.fail_with_inner(item_id, worker_id, Some(expected_attempt), failure)
+            .await
     }
 
     async fn reclaim_expired_leases(&self, queue_id: &QueueId) -> Result<usize, QueueError> {
@@ -939,6 +1001,7 @@ fn update_running_item<T>(
     conn: &mut Connection,
     item_id: &QueueItemId,
     worker_id: &str,
+    expected_attempt: Option<u32>,
     clock: &symbiotic_queue::jobs::JobClock,
     update: impl FnOnce(&Connection) -> Result<T, QueueError>,
 ) -> Result<T, QueueError> {
@@ -954,6 +1017,13 @@ fn update_running_item<T>(
     if current.lease_owner.as_deref() != Some(worker_id) {
         return Err(QueueError::LeaseMismatch(
             symbiotic_core::DiagnosticCode::InvalidConfiguration,
+        ));
+    }
+    if let Some(expected) = expected_attempt
+        && current.attempt != expected
+    {
+        return Err(QueueError::LeaseMismatch(
+            symbiotic_core::DiagnosticCode::LeaseExpired,
         ));
     }
     if current

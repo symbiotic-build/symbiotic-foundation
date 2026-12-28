@@ -132,9 +132,10 @@ fn invariants(
             .all(|w| w[0]["seq"].as_i64().unwrap() < w[1]["seq"].as_i64().unwrap()),
         "event sequence must strictly increase"
     );
-    let request_count: usize = conn
+    let request_count: i64 = conn
         .query_row("SELECT count(*) FROM requests", [], |row| row.get(0))
         .unwrap();
+    let request_count = usize::try_from(request_count).unwrap();
     assert_eq!(
         all.iter().filter(|e| e["kind"] == "model.request").count(),
         request_count,

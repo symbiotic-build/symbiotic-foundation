@@ -2,6 +2,8 @@
 name = "symbiotic-harness"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -24,3 +26,6 @@ tokio = { workspace = true, features = ["net", "io-util", "process", "rt-multi-t
 hyper = { version = "1", features = ["http2", "server"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

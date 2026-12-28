@@ -9,6 +9,8 @@
 //! `symbiotic-queue-sqlite` crate. The `conformance` feature exposes the checks
 //! every backend must pass.
 
+#![forbid(unsafe_code)]
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -191,27 +193,16 @@ pub trait QueueBackend: Send + Sync {
     /// Force-enqueue `request` only while `current` is still the newest item
     /// for its idempotency key; otherwise return that newest item unchanged,
     /// as `ActiveDuplicate` or `TerminalDuplicate`. The check and the insert
-    /// are one step, so two callers holding the same superseded item cannot
-    /// both replace it. The default is not atomic; both Foundation backends
-    /// are.
+    /// must be one atomic step, so two callers holding the same superseded item
+    /// cannot both replace it.
     /// A Failed item reclaimed with LeaseExpired may also be replaced; the
     /// caller must establish that the expired claim never dispatched. Retire
     /// that old item as Stopped atomically so it cannot be claimed again.
     async fn enqueue_replacing(
         &self,
-        mut request: EnqueueRequest,
+        request: EnqueueRequest,
         current: &QueueItemId,
-    ) -> Result<EnqueueOutcome, QueueError> {
-        request.force = false;
-        let newest = self.enqueue(request.clone()).await?;
-        if newest.item.item_id != *current
-            || newest.disposition != EnqueueDisposition::TerminalDuplicate
-        {
-            return Ok(newest);
-        }
-        request.force = true;
-        self.enqueue(request).await
-    }
+    ) -> Result<EnqueueOutcome, QueueError>;
     async fn claim(&self, request: ClaimRequest) -> Result<Vec<QueueItem>, QueueError>;
     async fn claim_item(
         &self,
@@ -227,7 +218,22 @@ pub trait QueueBackend: Send + Sync {
         worker_id: &str,
         lease_seconds: u64,
     ) -> Result<(), QueueError>;
+    /// Renew a lease only while `worker_id` still holds `expected_attempt`.
+    async fn heartbeat_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
+        lease_seconds: u64,
+    ) -> Result<(), QueueError>;
     async fn complete(&self, item_id: &QueueItemId, worker_id: &str) -> Result<(), QueueError>;
+    /// Mark an item succeeded only while `worker_id` still holds `expected_attempt`.
+    async fn complete_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
+    ) -> Result<(), QueueError>;
     async fn fail(
         &self,
         item_id: &QueueItemId,
@@ -242,6 +248,14 @@ pub trait QueueBackend: Send + Sync {
         &self,
         item_id: &QueueItemId,
         worker_id: &str,
+        failure: Failure,
+    ) -> Result<FailOutcome, QueueError>;
+    /// Record a failure only while `worker_id` still holds `expected_attempt`.
+    async fn fail_with_fenced(
+        &self,
+        item_id: &QueueItemId,
+        worker_id: &str,
+        expected_attempt: u32,
         failure: Failure,
     ) -> Result<FailOutcome, QueueError>;
     /// Return items whose lease expired to `Failed`, or to `Dead` when that

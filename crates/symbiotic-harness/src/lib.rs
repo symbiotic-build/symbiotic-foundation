@@ -21,7 +21,7 @@ use protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -82,19 +82,41 @@ pub type Result<T> = std::result::Result<T, HarnessError>;
 #[derive(Clone, Debug)]
 pub struct WorkspaceJail {
     root: PathBuf,
+    raw_root: Option<PathBuf>,
 }
 
 impl WorkspaceJail {
     /// Open a jail rooted at `root` (canonicalized at construction time).
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
-        let canon = fs::canonicalize(root.as_ref())
+        let input = root.as_ref();
+        // Resolve the supplied path on the filesystem FIRST so symlinks before `..`
+        // (e.g. `current/..`) follow the OS target instead of lexical collapse.
+        let canon = fs::canonicalize(input)
             .map_err(|e| HarnessError::Workspace(format!("workspace_root_invalid: {e}")))?;
         if !canon.is_dir() {
             return Err(HarnessError::Workspace(
                 "workspace_root_not_directory".into(),
             ));
         }
-        Ok(Self { root: canon })
+        let raw_root = if input
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            None
+        } else {
+            let abs = if input.is_absolute() {
+                input.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| HarnessError::Workspace(format!("workspace_cwd_invalid: {e}")))?
+                    .join(input)
+            };
+            Some(abs)
+        };
+        Ok(Self {
+            root: canon,
+            raw_root,
+        })
     }
 
     /// Canonicalized workspace root path.
@@ -116,6 +138,9 @@ impl WorkspaceJail {
     }
 
     /// Resolve a target path for write/create, rejecting `..` traversal or symlink escapes.
+    ///
+    /// Prefer [`WorkspaceJail::write_file_confined`] for writes so directory traversal and rename
+    /// happen relative to verified `O_NOFOLLOW` directory descriptors without a pathname TOCTOU window.
     pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf> {
         let joined = self.join_checked(raw)?;
         if raw.ends_with('/')
@@ -164,7 +189,215 @@ impl WorkspaceJail {
         Ok(resolved)
     }
 
-    fn join_checked(&self, raw: &str) -> Result<PathBuf> {
+    /// Atomically write `bytes` to `raw` relative to verified `O_NOFOLLOW | O_DIRECTORY` descriptors
+    /// rooted at `self.root`, eliminating pathname symlink-swap TOCTOU races between check and write.
+    #[cfg(unix)]
+    pub fn write_file_confined(&self, raw: &str, bytes: &[u8]) -> Result<()> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let raw_path = Self::validate_raw_path(raw)?;
+        if raw.ends_with('/')
+            || raw.ends_with(std::path::MAIN_SEPARATOR)
+            || raw == "."
+            || raw.ends_with("/.")
+            || raw_path.file_name().is_none()
+        {
+            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
+        }
+        // Preserve requested components below the workspace root (no canonicalize)
+        // so the O_NOFOLLOW descriptor walk enforces the same link policy on
+        // absolute and relative paths alike.
+        let rel = if raw_path.is_absolute() {
+            raw_path
+                .strip_prefix(&self.root)
+                .or_else(|_| {
+                    self.raw_root
+                        .as_deref()
+                        .ok_or(())
+                        .and_then(|r| raw_path.strip_prefix(r).map_err(|_| ()))
+                })
+                .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {raw}")))?
+        } else {
+            raw_path
+        };
+        let components: Vec<std::ffi::OsString> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        let (file_os, dir_segs) = components
+            .split_last()
+            .ok_or_else(|| HarnessError::Workspace(format!("not_a_file: {raw}")))?;
+
+        let root_c = CString::new(self.root.as_os_str().as_bytes())
+            .map_err(|_| HarnessError::Workspace("invalid NUL in workspace root".into()))?;
+        // SAFETY: `root_c` is a valid NUL-terminated path; returned fd is checked >= 0 before wrapping in OwnedFd.
+        let root_raw = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: `root_raw` is a newly opened, uniquely owned file descriptor.
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        for seg in dir_segs {
+            let seg_c = CString::new(seg.as_bytes())
+                .map_err(|_| HarnessError::Workspace("invalid NUL in path segment".into()))?;
+            // SAFETY: `dir_fd` is a valid live directory fd and `seg_c` is NUL-terminated.
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    // SAFETY: `dir_fd` is live and `seg_c` is NUL-terminated.
+                    if unsafe { libc::mkdirat(dir_fd.as_raw_fd(), seg_c.as_ptr(), 0o755) } != 0 {
+                        let mk_err = std::io::Error::last_os_error();
+                        if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                            return Err(mk_err.into());
+                        }
+                    }
+                    // SAFETY: reopen strictly with O_NOFOLLOW | O_DIRECTORY so a symlink race fails closed.
+                    let retry_raw = unsafe {
+                        libc::openat(
+                            dir_fd.as_raw_fd(),
+                            seg_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if retry_raw < 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    // SAFETY: `retry_raw` is a newly opened, uniquely owned fd.
+                    dir_fd = unsafe { OwnedFd::from_raw_fd(retry_raw) };
+                } else {
+                    return Err(HarnessError::Workspace(format!(
+                        "symlink_or_dir_escape ({raw}): {err}"
+                    )));
+                }
+            } else {
+                // SAFETY: `next_raw` is a newly opened, uniquely owned fd.
+                dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+            }
+        }
+
+        let file_c = CString::new(file_os.as_bytes())
+            .map_err(|_| HarnessError::Workspace("invalid NUL in filename".into()))?;
+        let mut existing_mode: Option<libc::mode_t> = None;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir_fd` is live, `file_c` is NUL-terminated, and `st.as_mut_ptr()` points to writable storage for `libc::stat`.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                file_c.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            // SAFETY: `fstatat` returned 0, so it initialized the `libc::stat` value in `st`.
+            let st = unsafe { st.assume_init() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
+            }
+            existing_mode = Some(st.st_mode & 0o777);
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(err.into());
+            }
+        }
+        let create_mode: libc::mode_t = existing_mode.unwrap_or(0o666);
+
+        let mut tmp_file_and_name = None;
+        for _ in 0..64 {
+            let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".symbiotic-tmp-{}-{seq}", std::process::id());
+            let tmp_c = CString::new(tmp_name.as_str()).expect("no NUL in tmp name");
+            // SAFETY: `dir_fd` is live, `tmp_c` is NUL-terminated; O_CREAT|O_EXCL|O_NOFOLLOW prevents following links.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    create_mode as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is newly opened and uniquely owned.
+                tmp_file_and_name = Some((unsafe { File::from_raw_fd(fd) }, tmp_c));
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(err.into());
+            }
+        }
+        let (mut file, tmp_c) = tmp_file_and_name.ok_or_else(|| {
+            HarnessError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exhausted unique temporary filenames",
+            ))
+        })?;
+        struct DirTmpGuard<'a> {
+            dir_fd: &'a OwnedFd,
+            name: Option<CString>,
+        }
+        impl Drop for DirTmpGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(name) = self.name.take() {
+                    // SAFETY: `dir_fd` outlives guard and `name` is NUL-terminated.
+                    let _ = unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), name.as_ptr(), 0) };
+                }
+            }
+        }
+        let mut guard = DirTmpGuard {
+            dir_fd: &dir_fd,
+            name: Some(tmp_c),
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if let Some(mode) = existing_mode {
+            #[allow(clippy::unnecessary_cast)] // libc::mode_t is u16 on macOS, u32 on Linux
+            file.set_permissions(fs::Permissions::from_mode(mode as u32))?;
+        }
+        drop(file);
+
+        let name_ref = guard.name.as_ref().expect("tmp name alive");
+        // SAFETY: `dir_fd` is live and both names are NUL-terminated single segments within `dir_fd`.
+        if unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                name_ref.as_ptr(),
+                dir_fd.as_raw_fd(),
+                file_c.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        guard.name = None;
+        Ok(())
+    }
+
+    fn validate_raw_path(raw: &str) -> Result<&Path> {
         if raw.is_empty() || raw.bytes().any(|b| b == 0) {
             return Err(HarnessError::Workspace("invalid_or_empty_path".into()));
         }
@@ -176,13 +409,22 @@ impl WorkspaceJail {
                 "parent_dir_forbidden: {raw}"
             )));
         }
+        Ok(p)
+    }
+
+    fn join_checked(&self, raw: &str) -> Result<PathBuf> {
+        let p = Self::validate_raw_path(raw)?;
         if p.is_absolute() {
             let canon_or_lex = if p.exists() {
                 fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
             } else {
                 p.to_path_buf()
             };
-            if !canon_or_lex.starts_with(&self.root) {
+            let within_alias = self
+                .raw_root
+                .as_deref()
+                .is_some_and(|r| canon_or_lex.starts_with(r));
+            if !canon_or_lex.starts_with(&self.root) && !within_alias {
                 return Err(HarnessError::Workspace(format!(
                     "path_escapes_workspace: {raw}"
                 )));
@@ -358,17 +600,13 @@ impl WorkerMcpServer {
             ));
         }
         let _lock = self.file_lock.lock().await;
-        let path = self.jail.resolve_for_write(raw)?;
         let len = content.len();
         let write_bytes = content.as_bytes().to_vec();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            write_file_atomically(&path, &write_bytes)
-        })
-        .await
-        .map_err(|e| HarnessError::Workspace(format!("write_task_failed: {e}")))??;
+        let jail = self.jail.clone();
+        let raw_owned = raw.to_string();
+        tokio::task::spawn_blocking(move || jail.write_file_confined(&raw_owned, &write_bytes))
+            .await
+            .map_err(|e| HarnessError::Workspace(format!("write_task_failed: {e}")))??;
         Ok(format!("wrote {len} bytes to {raw}"))
     }
 
@@ -435,7 +673,9 @@ impl WorkerMcpServer {
             ));
         }
         let write_bytes = updated.into_bytes();
-        tokio::task::spawn_blocking(move || write_file_atomically(&path, &write_bytes))
+        let jail = self.jail.clone();
+        let raw_owned = raw.to_string();
+        tokio::task::spawn_blocking(move || jail.write_file_confined(&raw_owned, &write_bytes))
             .await
             .map_err(|e| HarnessError::Workspace(format!("edit_task_failed: {e}")))??;
         Ok(format!("edited {raw}"))
@@ -845,71 +1085,6 @@ fn read_workspace_utf8_file(path: &Path, raw: &str, max_bytes: u64) -> Result<St
 }
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    struct TempCleanup(Option<PathBuf>);
-    impl Drop for TempCleanup {
-        fn drop(&mut self) {
-            if let Some(tmp) = self.0.take() {
-                let _ = fs::remove_file(tmp);
-            }
-        }
-    }
-
-    let parent = path
-        .parent()
-        .ok_or_else(|| HarnessError::Workspace("target file has no parent directory".into()))?;
-    let existing_meta = match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(HarnessError::Workspace(format!(
-                    "not_a_file: {}",
-                    path.display()
-                )));
-            }
-            Some(meta)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
-    };
-    let existing_perms = existing_meta.map(|m| m.permissions());
-
-    let mut file_and_path = None;
-    for _ in 0..64 {
-        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".symbiotic-tmp-{}-{seq}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                file_and_path = Some((file, candidate));
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let (mut file, tmp_path) = file_and_path.ok_or_else(|| {
-        HarnessError::Io(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "exhausted unique temporary filenames",
-        ))
-    })?;
-    let mut cleanup = TempCleanup(Some(tmp_path.clone()));
-
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    if let Some(perms) = existing_perms {
-        fs::set_permissions(&tmp_path, perms)?;
-    }
-    fs::rename(&tmp_path, path)?;
-    cleanup.0 = None;
-    Ok(())
-}
 
 fn parse_optional_path<'a>(args: &'a Value, tool: &str) -> Result<&'a str> {
     match args.get("path") {

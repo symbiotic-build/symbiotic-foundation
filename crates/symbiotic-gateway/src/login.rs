@@ -14,10 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Seek, SeekFrom, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -560,10 +557,7 @@ fn private_file(path: &Path) -> Result<File> {
 }
 fn lock(path: &Path) -> Result<crate::ProcessLock> {
     let file = private_file(&sibling(path, ".lock"))?;
-    // SAFETY: descriptor is live; flock retains no pointers. Closing releases it.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(UNAVAILABLE);
-    }
+    file.try_lock().map_err(|_| UNAVAILABLE)?;
     Ok(crate::ProcessLock(file))
 }
 fn set_fence(file: &File, path: &Path, pending: bool) -> Result<()> {

@@ -5,6 +5,15 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{path::PathBuf, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// Validate a frame body length against `max_bytes`, rejecting zero and oversized frames.
+pub const fn check_frame_len(len: u32, max_bytes: u32) -> Result<u32, EgressError> {
+    if len == 0 || len > max_bytes {
+        Err(EgressError::LimitExceeded)
+    } else {
+        Ok(len)
+    }
+}
+
 /// Read exactly one frame; refuse an oversized length before allocating its body.
 pub async fn read_frame<T: DeserializeOwned>(
     reader: &mut (impl AsyncRead + Unpin),
@@ -14,9 +23,7 @@ pub async fn read_frame<T: DeserializeOwned>(
         .read_u32()
         .await
         .map_err(|_| EgressError::Transport)?;
-    if len == 0 || len > max_bytes {
-        return Err(EgressError::LimitExceeded);
-    }
+    let len = check_frame_len(len, max_bytes)?;
     let mut bytes = vec![0; len as usize];
     reader
         .read_exact(&mut bytes)
@@ -89,5 +96,31 @@ impl EgressClient for UnixEgressClient {
         })
         .await
         .map_err(|_| EgressError::Transport)?
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_check_frame_len_exact_bounds() {
+        let len: u32 = kani::any();
+        let max_bytes: u32 = kani::any();
+        match check_frame_len(len, max_bytes) {
+            Ok(accepted) => {
+                kani::assert(
+                    accepted == len && len > 0 && len <= max_bytes,
+                    "accepted len must satisfy 0 < len <= max_bytes",
+                );
+            }
+            Err(EgressError::LimitExceeded) => {
+                kani::assert(
+                    len == 0 || len > max_bytes,
+                    "only 0 or > max_bytes may be rejected",
+                );
+            }
+            Err(_) => kani::assert(false, "unexpected error variant"),
+        }
     }
 }

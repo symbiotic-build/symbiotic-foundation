@@ -1,5 +1,8 @@
 //! External interchange helpers. No Memory, business storage, authorization or
 //! mutation runtime is a dependency. Preserve original bytes before parsing.
+
+#![forbid(unsafe_code)]
+
 mod model;
 mod table;
 mod validate;

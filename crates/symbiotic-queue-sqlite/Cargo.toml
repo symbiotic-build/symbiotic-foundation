@@ -2,6 +2,7 @@
 name = "symbiotic-queue-sqlite"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -15,8 +16,8 @@ serde.workspace = true
 sha2.workspace = true
 hex.workspace = true
 rusqlite.workspace = true
-symbiotic-core = { path = "../symbiotic-core" }
-symbiotic-queue = { path = "../symbiotic-queue" }
+symbiotic-core = { version = "0.2.0", path = "../symbiotic-core" }
+symbiotic-queue = { version = "0.2.0", path = "../symbiotic-queue" }
 tokio.workspace = true
 
 [dev-dependencies]
@@ -25,3 +26,6 @@ symbiotic-queue = { path = "../symbiotic-queue", features = ["conformance"] }
 futures = "0.3"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

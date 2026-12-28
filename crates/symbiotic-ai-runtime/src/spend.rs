@@ -455,7 +455,17 @@ pub(crate) fn receipt_in(
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, Option<i64>>(8)?,
                     r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<u64>>(10)?,
+                    r.get::<_, Option<i64>>(10)?
+                        .map(|n| {
+                            u64::try_from(n).map_err(|e| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    10,
+                                    rusqlite::types::Type::Integer,
+                                    Box::new(e),
+                                )
+                            })
+                        })
+                        .transpose()?,
                 ))
             },
         )

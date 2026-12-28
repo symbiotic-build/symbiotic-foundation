@@ -1,5 +1,7 @@
 //! Bounded-step agent runtime. Interface: crates/symbiotic-agent/README.md.
 
+#![forbid(unsafe_code)]
+
 mod client;
 mod notes;
 mod policy;

@@ -5,6 +5,10 @@
 //! (kind, why-now, evidence, options, safe default, cost of delay, audience,
 //! state). Text fields follow the House Rules question format.
 
+// `schemars` emits doc comments as JSON schema `description` fields; keep
+// field-level docs unchanged here until a versioned schema bump.
+#![allow(missing_docs)]
+
 use serde::{Deserialize, Serialize};
 
 use crate::event::EventId;

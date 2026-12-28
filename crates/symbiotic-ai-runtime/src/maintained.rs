@@ -343,7 +343,7 @@ mod tests {
             .query_row(
                 "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL",
                 [],
-                |r| r.get::<_, usize>(0),
+                |r| r.get::<_, i64>(0),
             )
             .unwrap()
             != 0
@@ -353,10 +353,10 @@ mod tests {
         }
         assert_eq!(conn.query_row(
             "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL",
-            [], |r| r.get::<_, usize>(0)).unwrap(), 0);
+            [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(
             conn.query_row("SELECT count(*) FROM spend_receipts", [], |r| r
-                .get::<_, usize>(0))
+                .get::<_, i64>(0))
                 .unwrap(),
             129
         );
@@ -416,7 +416,7 @@ mod tests {
                 .query_row(
                     "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL",
                     [],
-                    |r| r.get::<_, usize>(0)
+                    |r| r.get::<_, i64>(0)
                 )
                 .unwrap(),
             0

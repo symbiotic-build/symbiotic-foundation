@@ -1020,14 +1020,9 @@ struct ProcessLock(std::fs::File);
 
 impl Drop for ProcessLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            // Closing alone leaves the flock held while a concurrently spawned
-            // child retains an inherited descriptor, even with O_CLOEXEC.
-            // SAFETY: this guard owns the live descriptor; flock retains no pointer.
-            let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-        }
+        // Explicit unlock releases the flock even if a concurrently spawned
+        // child briefly retains an inherited descriptor.
+        let _ = self.0.unlock();
     }
 }
 
@@ -1042,17 +1037,14 @@ fn lock_file(path: &std::path::Path, wait: bool) -> Result<ProcessLock, EgressEr
         .write(true)
         .open(path)
         .map_err(|_| EgressError::StateUnavailable)?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor belongs to this live File; flock retains no pointer.
-        let operation = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
-        if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
-            return Err(EgressError::StateUnavailable);
-        }
+    let locked = if wait {
+        file.lock().is_ok()
+    } else {
+        file.try_lock().is_ok()
+    };
+    if !locked {
+        return Err(EgressError::StateUnavailable);
     }
-    #[cfg(not(unix))]
-    return Err(EgressError::StateUnavailable);
     Ok(ProcessLock(file))
 }
 

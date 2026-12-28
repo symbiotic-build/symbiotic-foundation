@@ -3,6 +3,9 @@
 //! Keep this crate deliberately small. It should contain stable identifiers and
 //! policy labels that generic crates need to agree on, not product behavior.
 
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
 #[cfg(feature = "logging")]
 pub mod logging;
 
@@ -25,10 +28,12 @@ pub struct Timestamp(pub String);
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CampaignId(pub String);
 
+/// Stable identifier for a correlated invocation trace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TraceId(pub String);
 
 impl TraceId {
+    /// Generate a fresh random trace identifier.
     pub fn new() -> Self {
         Self(Uuid::new_v4().to_string())
     }
@@ -40,19 +45,23 @@ impl Default for TraceId {
     }
 }
 
+/// Stable identifier for a logical work queue.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QueueId(pub String);
 
 impl QueueId {
+    /// Wrap a queue identifier string.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 }
 
+/// Stable identifier for one durable queue item.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QueueItemId(pub String);
 
 impl QueueItemId {
+    /// Generate a fresh random queue item identifier.
     pub fn new() -> Self {
         Self(Uuid::new_v4().to_string())
     }
@@ -64,68 +73,87 @@ impl Default for QueueItemId {
     }
 }
 
+/// Operation name executed through a queue or model provider.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Operation(pub String);
 
 impl Operation {
+    /// Wrap an operation name.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 }
 
+/// Logical role binding linking a caller to a model configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RoleBinding(pub String);
 
 impl RoleBinding {
+    /// Wrap a role binding name.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 }
 
+/// Caller-supplied label identifying what triggered an invocation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InvocationSource(pub String);
 
 impl InvocationSource {
+    /// Wrap an invocation source label.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 }
 
+/// Coarse model capability tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTier {
+    /// Low-latency tier for lightweight tasks.
     Fast,
+    /// General-purpose tier balancing speed and quality.
     Balanced,
+    /// Highest-reasoning tier for complex tasks.
     Deep,
 }
 
+/// Upstream model provider or operator identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Operator(pub String);
 
 impl Operator {
+    /// Wrap an operator identifier.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 }
 
+/// Concrete model name within an operator.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelName(pub String);
 
 impl ModelName {
+    /// Wrap a model name.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 }
 
+/// Triple identifying a model operation, operator, and model name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelIdentity {
+    /// Operation executed by the model.
     pub operation: Operation,
+    /// Operator serving the model.
     pub operator: Operator,
+    /// Model identifier served by the operator.
     pub model: ModelName,
 }
 
 impl ModelIdentity {
+    /// Construct a model identity triple.
     pub fn new(
         operation: impl Into<String>,
         operator: impl Into<String>,
@@ -138,6 +166,7 @@ impl ModelIdentity {
         }
     }
 
+    /// Derive the shared queue identifier (`operation:operator:model`).
     pub fn queue_id(&self) -> QueueId {
         QueueId(format!(
             "{}:{}:{}",

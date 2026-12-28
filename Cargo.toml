@@ -16,27 +16,31 @@ members = [
     "crates/symbiotic-portability",
     "crates/symbiotic-agent",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 # 0.2.x: distinct from the runtime's same-named `symbiotic-core` / `symbiotic-queue`
 # (0.1.0) so both can coexist in the runtime lockfile. Crate map: docs/ARCHITECTURE.md.
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 authors = ["Symbiotic Contributors"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/symbiotic-build/symbiotic-foundation"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.dependencies]
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
-# Aligned with the symbiotic runtime (0.37 / libsqlite3-sys 0.35) so a single
-# `links = "sqlite3"` native lib exists when the memory kit + foundation are
-# path-linked into the runtime. Storage scope follows
+# Upgraded to rusqlite 0.44 / libsqlite3-sys 0.41 to clear CVE-2026-119375;
+# symbiotic-runtime (`Cargo.toml:71`) still pins 0.37 and must be aligned
+# before path-linking into the runtime. Storage scope follows
 # docs/architecture/boundary.md#storage-and-credentials.
-rusqlite = { version = "0.37", features = ["bundled", "chrono", "serde_json"] }
+rusqlite = { version = "0.44", default-features = false, features = ["cache", "bundled", "chrono", "serde_json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

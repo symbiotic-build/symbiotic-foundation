@@ -2,6 +2,7 @@
 name = "symbiotic-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -23,3 +24,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints]
+workspace = true

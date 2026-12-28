@@ -168,7 +168,7 @@ async fn recovery_expired_status_does_not_retain_late_completion() {
         db.query_row(
             "SELECT count(*) FROM egress_permits WHERE result IS NOT NULL",
             [],
-            |row| row.get::<_, u64>(0)
+            |row| row.get::<_, i64>(0)
         )
         .unwrap(),
         0
@@ -210,8 +210,10 @@ async fn recovery_idle_server_purges_completed_results_at_deadline() {
                 .query_row(
                     "SELECT count(*) FROM egress_permits WHERE result IS NOT NULL",
                     [],
-                    |row| row.get(0),
+                    |row| row.get::<_, i64>(0),
                 )
+                .unwrap()
+                .try_into()
                 .unwrap();
             if retained == 0 {
                 break;

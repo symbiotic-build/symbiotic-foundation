@@ -621,7 +621,7 @@ async fn a_symlinked_cache_dir_is_refused() {
         .unwrap();
     let conn = rusqlite::Connection::open(path).unwrap();
     let payloads = || {
-        conn.query_row("SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL", [], |row| row.get::<_, usize>(0)).unwrap()
+        conn.query_row("SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL", [], |row| row.get::<_, i64>(0)).unwrap()
     };
     assert_eq!(payloads(), 1);
     let elsewhere = private_tempdir();
@@ -1068,7 +1068,7 @@ async fn purging_a_source_removes_only_its_responses() {
         rusqlite::Connection::open(dir.path().join(symbiotic_ai_runtime::QUEUE_DATABASE)).unwrap();
     assert_eq!(
         conn.query_row("SELECT used FROM spend_accounts", [], |r| r
-            .get::<_, u64>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         3
     );
@@ -1076,7 +1076,7 @@ async fn purging_a_source_removes_only_its_responses() {
         conn.query_row(
             "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL",
             [],
-            |r| r.get::<_, u64>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         0

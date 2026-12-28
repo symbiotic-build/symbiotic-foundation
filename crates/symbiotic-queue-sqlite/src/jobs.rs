@@ -15,6 +15,18 @@ const COLUMNS: &str = "scope, id, key, digest, job_group, owners, kind, executio
 fn storage(_: impl std::fmt::Display) -> JobError {
     JobError::Storage
 }
+fn get_u64(row: &Row<'_>, idx: usize) -> rusqlite::Result<u64> {
+    let raw: i64 = row.get(idx)?;
+    u64::try_from(raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Integer, Box::new(e))
+    })
+}
+fn get_usize(row: &Row<'_>, idx: usize) -> rusqlite::Result<usize> {
+    let raw: i64 = row.get(idx)?;
+    usize::try_from(raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Integer, Box::new(e))
+    })
+}
 fn json(value: &impl Serialize) -> Result<String, JobError> {
     serde_json::to_string(value).map_err(storage)
 }
@@ -75,7 +87,7 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<JobRecord> {
             state,
             final_state: read_optional_json(row, 9)?,
             receipt: row.get(18)?,
-            delivery_generation: row.get(23)?,
+            delivery_generation: get_u64(row, 23)?,
             group: None,
             owners: Vec::new(),
             kind: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
@@ -117,7 +129,7 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<JobRecord> {
         final_state: read_optional_json(row, 9)?,
         payload: row.get(10)?,
         max_attempts: row.get(11)?,
-        generation: row.get(12)?,
+        generation: get_u64(row, 12)?,
         lease_until: read_optional_time(row, 13)?,
         cancel_requested: row.get(14)?,
         purged: row.get(15)?,
@@ -128,10 +140,10 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<JobRecord> {
         result_expired: row.get(20)?,
         created_at: read_time(row, 21)?,
         finished_at: read_optional_time(row, 22)?,
-        delivery_generation: row.get(23)?,
+        delivery_generation: get_u64(row, 23)?,
         delivery_until: read_optional_time(row, 24)?,
         diagnostic: read_optional_json(row, 25)?,
-        output_bytes: row.get(26)?,
+        output_bytes: get_usize(row, 26)?,
         admission: row.get(27)?,
     })
 }
@@ -334,7 +346,7 @@ impl SqlRows<'_> {
                     },
                     state: read_json(r, 2)?,
                     diagnostic: read_optional_json(r, 3)?,
-                    output_bytes: r.get(4)?,
+                    output_bytes: get_usize(r, 4)?,
                 })
             }),
         )
@@ -372,7 +384,7 @@ impl SqlRows<'_> {
             .query_row(
                 "SELECT coalesce(length(CAST(payload AS BLOB)),0) + coalesce(length(CAST(admission AS BLOB)),0) + coalesce(length(CAST(output AS BLOB)),0) + coalesce((SELECT length(CAST(recovery AS BLOB)) FROM spend_receipts WHERE reference=jobs.receipt),0) FROM jobs WHERE scope=?1 AND id=?2",
                 params![json(&id.scope)?, id.id],
-                |r| r.get(0),
+                |r| get_usize(r, 0),
             )
             .map_err(storage)
     }
@@ -468,10 +480,10 @@ impl SqlRows<'_> {
         // The JSON tuple has exactly the same canonical fields as job_input_bytes.
         // CAST to BLOB counts UTF-8 bytes, rather than SQLite's character count.
         self.conn.query_row("SELECT count(*), coalesce(sum(length(CAST(json_array(json(scope),key,job_group,json(owners),kind,json(execution),max_attempts) AS BLOB))+coalesce(length(payload),0)+coalesce(length(admission),0)),0) FROM jobs INDEXED BY jobs_claim WHERE scope=?1 AND state IN ('\"Pending\"','\"AwaitingAdmission\"','\"Running\"','\"Uncertain\"')",
-            [json(scope)?], |r| Ok(PendingUsage { items: r.get(0)?, bytes: r.get(1)? })).map_err(storage)
+            [json(scope)?], |r| Ok(PendingUsage { items: get_usize(r, 0)?, bytes: get_usize(r, 1)? })).map_err(storage)
     }
     fn live_count(&self, scope: &JobScope) -> Result<usize, JobError> {
-        self.conn.query_row("SELECT (SELECT count(*) FROM jobs INDEXED BY jobs_claim WHERE scope=?1 AND state IN ('\"Pending\"','\"AwaitingAdmission\"','\"Running\"','\"Uncertain\"')) + (SELECT count(*) FROM jobs INDEXED BY jobs_delivery WHERE scope=?1 AND state IN ('\"Succeeded\"','\"Failed\"','\"Cancelled\"','\"Refused\"','\"Purged\"'))", [json(scope)?], |r| r.get(0)).map_err(storage)
+        self.conn.query_row("SELECT (SELECT count(*) FROM jobs INDEXED BY jobs_claim WHERE scope=?1 AND state IN ('\"Pending\"','\"AwaitingAdmission\"','\"Running\"','\"Uncertain\"')) + (SELECT count(*) FROM jobs INDEXED BY jobs_delivery WHERE scope=?1 AND state IN ('\"Succeeded\"','\"Failed\"','\"Cancelled\"','\"Refused\"','\"Purged\"'))", [json(scope)?], |r| get_usize(r, 0)).map_err(storage)
     }
     fn select_with<T>(
         &mut self,
@@ -1558,8 +1570,10 @@ mod tests {
         }
     }
     fn count(conn: &Connection, table: &str) -> usize {
-        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-            .unwrap()
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+            get_usize(r, 0)
+        })
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1617,8 +1631,11 @@ mod tests {
         let observed = time.clone();
         let (started, ready) = std::sync::mpsc::channel();
         let mut started = Some(started);
-        queue.conn.lock().unwrap().authorizer(Some(
-            move |ctx: rusqlite::hooks::AuthContext<'_>| {
+        queue
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
                 if matches!(
                     ctx.action,
                     rusqlite::hooks::AuthAction::Transaction {
@@ -1629,8 +1646,8 @@ mod tests {
                     started.send(()).unwrap();
                 }
                 rusqlite::hooks::Authorization::Allow
-            },
-        ));
+            }))
+            .unwrap();
         let worker_queue = queue.clone();
         let worker_scope = scope.clone();
         let worker_config = config.clone();
@@ -2381,12 +2398,12 @@ mod tests {
                  INSERT INTO jobs ({}) SELECT {projection} FROM fixture
                  JOIN jobs seed ON seed.scope=?2 AND seed.id=CASE WHEN n>=?1 THEN printf('%08d',?1) WHEN n%2=1 THEN 'zz-tail-00000001' ELSE '00000000' END
                  WHERE n NOT IN (0,1,?1)", columns.join(",")
-            ), params![retained, json(&scope()).unwrap()]).unwrap();
+            ), params![retained as i64, json(&scope()).unwrap()]).unwrap();
             tx.execute("INSERT INTO job_owners(scope,owner,job_id)
                 SELECT j.scope,o.value,j.id FROM jobs j,json_each(j.owners) o
                 WHERE NOT EXISTS(SELECT 1 FROM job_owners WHERE scope=j.scope AND job_id=j.id AND owner=o.value)", []).unwrap();
             assert_eq!(
-                tx.query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, usize>(0))
+                tx.query_row("SELECT count(*) FROM jobs", [], |r| get_usize(r, 0))
                     .unwrap(),
                 retained as usize + 9
             );
@@ -2487,9 +2504,10 @@ mod tests {
             matches!(jobs_in_transaction(&mut tx, &scope(), &config, now, JobRequest::Completions { limit: 1, max_bytes: 100 }), Err(JobError::CompletionTooLarge { job, .. }) if job == row.id)
         );
         assert_eq!(
-            tx.query_row("SELECT delivery_generation FROM jobs", [], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
+            tx.query_row("SELECT delivery_generation FROM jobs", [], |r| get_u64(
+                r, 0
+            ))
+            .unwrap(),
             0
         );
         match jobs_in_transaction(

@@ -1314,7 +1314,7 @@ async fn jobs_stored_operations_survive_execution_config_changes_and_misses_do_n
     .unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM model_job_bindings", [], |r| r
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -1603,7 +1603,7 @@ async fn jobs_and_direct_dispatch_share_atomic_signed_attempt_acceptance() {
         .unwrap();
         assert_eq!(
             conn.query_row("SELECT count(*) FROM spend_receipts", [], |r| r
-                .get::<_, usize>(0))
+                .get::<_, i64>(0))
                 .unwrap(),
             1
         );
@@ -1611,7 +1611,7 @@ async fn jobs_and_direct_dispatch_share_atomic_signed_attempt_acceptance() {
             conn.query_row(
                 "SELECT count(*) FROM egress_permits WHERE consumed=1",
                 [],
-                |r| r.get::<_, usize>(0)
+                |r| r.get::<_, i64>(0)
             )
             .unwrap(),
             1

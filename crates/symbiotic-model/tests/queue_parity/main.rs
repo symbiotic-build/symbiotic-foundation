@@ -4,6 +4,28 @@
 //! stopped waiting. Loopback providers only.
 #![cfg(feature = "queue")]
 
+macro_rules! forward_fenced_to_inner {
+    ($($map:ident)?) => {
+        fn heartbeat_fenced<'a, 'b, 'c, 'd>(&'a self, id: &'b QueueItemId, w: &'c str, a: u32, l: u64)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), QueueError>> + Send + 'd>>
+        where 'a: 'd, 'b: 'd, 'c: 'd, Self: 'd {
+            Box::pin(async move { forward_fenced_to_inner!(@call self heartbeat_fenced ($($map)?) id (w, a, l)) })
+        }
+        fn complete_fenced<'a, 'b, 'c, 'd>(&'a self, id: &'b QueueItemId, w: &'c str, a: u32)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), QueueError>> + Send + 'd>>
+        where 'a: 'd, 'b: 'd, 'c: 'd, Self: 'd {
+            Box::pin(async move { forward_fenced_to_inner!(@call self complete_fenced ($($map)?) id (w, a)) })
+        }
+        fn fail_with_fenced<'a, 'b, 'c, 'd>(&'a self, id: &'b QueueItemId, w: &'c str, a: u32, f: Failure)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FailOutcome, QueueError>> + Send + 'd>>
+        where 'a: 'd, 'b: 'd, 'c: 'd, Self: 'd {
+            Box::pin(async move { forward_fenced_to_inner!(@call self fail_with_fenced ($($map)?) id (w, a, f)) })
+        }
+    };
+    (@call $self:ident $m:ident () $id:ident ($($arg:ident),+)) => { $self.inner.$m($id, $($arg),+).await };
+    (@call $self:ident $m:ident ($map:ident) $id:ident ($($arg:ident),+)) => { $self.inner.$m(&$self.$map($id), $($arg),+).await };
+}
+
 mod core_parity;
 mod job_dispatch;
 mod leases_and_abandonment;
@@ -466,6 +488,7 @@ impl QueueBackend for CountsRenewals {
         }
         self.inner.complete(item_id, worker_id).await
     }
+    forward_fenced_to_inner!();
     async fn fail(
         &self,
         item_id: &QueueItemId,
