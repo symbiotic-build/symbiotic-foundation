@@ -676,10 +676,17 @@ impl WorkerMcpServer {
                 "read_file 'start_line' must be <= 'end_line'".into(),
             ));
         }
+        // Resolve in-workspace symlinks for read_file (preserving the documented read contract),
+        // then open the canonical target strictly via confined descriptor walk (`H-01`).
+        let resolved_read = self.jail.resolve_existing(raw)?;
         #[cfg(unix)]
-        let file = self.jail.open_file_confined(raw)?;
+        let file = self.jail.open_file_confined(
+            resolved_read
+                .to_str()
+                .ok_or_else(|| HarnessError::Workspace(format!("non_utf8_path: {raw}")))?,
+        )?;
         #[cfg(not(unix))]
-        let file = fs::File::open(self.jail.resolve_existing(raw)?)?;
+        let file = fs::File::open(resolved_read)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
@@ -885,6 +892,7 @@ impl WorkerMcpServer {
         if stats.hit_match_limit
             || stats.hit_file_limit
             || stats.hit_dir_entry_limit
+            || stats.hit_depth_limit
             || stats.skipped_files > 0
             || stats.skipped_non_utf8_paths > 0
         {
@@ -895,6 +903,7 @@ impl WorkerMcpServer {
                 hit_match_limit: stats.hit_match_limit,
                 hit_file_limit: stats.hit_file_limit,
                 hit_dir_entry_limit: stats.hit_dir_entry_limit,
+                hit_depth_limit: stats.hit_depth_limit,
                 skipped_files: stats.skipped_files,
                 skipped_non_utf8_paths: stats.skipped_non_utf8_paths,
                 excluded_dirs_skipped: stats.skipped_excluded_dirs,
@@ -923,14 +932,11 @@ impl WorkerMcpServer {
         writer: &mut OuterJsonBoundedWriter,
         stats: &mut SearchStats,
     ) -> Result<()> {
-        if depth > MAX_SEARCH_DEPTH
-            || stats.hit_match_limit
-            || stats.hit_file_limit
-            || stats.hit_dir_entry_limit
-        {
-            if depth > MAX_SEARCH_DEPTH {
-                stats.hit_dir_entry_limit = true;
-            }
+        if depth > MAX_SEARCH_DEPTH {
+            stats.hit_depth_limit = true;
+            return Ok(());
+        }
+        if stats.hit_match_limit || stats.hit_file_limit || stats.hit_dir_entry_limit {
             return Ok(());
         }
         let mut entries = Vec::new();
@@ -1222,18 +1228,6 @@ fn read_bounded_utf8_file(
     read_bounded_utf8_from(file, max_bytes)
 }
 
-#[allow(dead_code)]
-fn read_workspace_utf8_file(path: &Path, raw: &str, max_bytes: u64) -> Result<String> {
-    read_bounded_utf8_file(path, max_bytes).map_err(|err| match err {
-        BoundedReadError::TooLarge => HarnessError::Workspace(format!("file_too_large: {raw}")),
-        BoundedReadError::Io(io_err) => HarnessError::Io(io_err),
-        BoundedReadError::InvalidUtf8 => HarnessError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        )),
-    })
-}
-
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn parse_optional_path<'a>(args: &'a Value, tool: &str) -> Result<&'a str> {
@@ -1275,6 +1269,7 @@ struct SearchStats {
     hit_match_limit: bool,
     hit_file_limit: bool,
     hit_dir_entry_limit: bool,
+    hit_depth_limit: bool,
     skipped_files: usize,
     skipped_non_utf8_paths: usize,
     skipped_excluded_dirs: usize,
@@ -1294,6 +1289,8 @@ struct SearchIncomplete {
     hit_match_limit: bool,
     hit_file_limit: bool,
     hit_dir_entry_limit: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hit_depth_limit: bool,
     skipped_files: usize,
     skipped_non_utf8_paths: usize,
     excluded_dirs_skipped: usize,

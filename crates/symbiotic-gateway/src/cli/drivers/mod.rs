@@ -288,15 +288,16 @@ mod hardening_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn apply_isolated_env_clears_inherited_secrets() {
-        // SAFETY: test-only env check with unique variable name.
-        unsafe {
-            std::env::set_var("SYMBIOTIC_TEST_UNLISTED_SECRET", "must-not-leak");
-        }
-        let mut cmd = Command::new("true");
+        // Spawn a real child shell through `apply_isolated_env` with an inherited secret
+        // passed only to the test wrapper (no unsafe process-wide `set_var`).
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("test -z \"${SYMBIOTIC_TEST_UNLISTED_SECRET+x}\"");
         let ctx = DriverContext {
-            binary: std::path::PathBuf::from("true"),
+            binary: std::path::PathBuf::from("sh"),
             runtime_dir: std::path::PathBuf::from("/tmp"),
             home_dir: None,
             api_key: None,
@@ -306,16 +307,12 @@ mod hardening_tests {
             default_model: Some("test".into()),
             claude_json_schema: None,
         };
+        // Set the synthetic secret BEFORE `apply_isolated_env` — `env_clear()` must wipe it
+        // from the actual spawned child process environment.
+        cmd.env("SYMBIOTIC_TEST_UNLISTED_SECRET", "must-not-leak");
         apply_isolated_env(&mut cmd, &ctx, &[]);
-        let envs: std::collections::BTreeMap<_, _> = cmd
-            .as_std()
-            .get_envs()
-            .map(|(k, v)| (k.to_os_string(), v.map(|x| x.to_os_string())))
-            .collect();
-        assert!(!envs.contains_key(std::ffi::OsStr::new("SYMBIOTIC_TEST_UNLISTED_SECRET")));
-        unsafe {
-            std::env::remove_var("SYMBIOTIC_TEST_UNLISTED_SECRET");
-        }
+        let status = cmd.as_std_mut().status().expect("spawn isolated probe");
+        assert!(status.success(), "inherited secret leaked into child env");
     }
 }
 

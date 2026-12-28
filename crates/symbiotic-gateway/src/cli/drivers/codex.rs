@@ -58,7 +58,6 @@ pub(crate) fn build_command(
             .arg("mcp_servers.worker.bearer_token_env_var=\"SYMBIOTIC_MCP_TOKEN\"")
             .arg("-c")
             .arg("mcp_servers.worker.default_tools_approval_mode=\"approve\"");
-        cmd.env("SYMBIOTIC_MCP_TOKEN", &ep.bearer_token);
     }
 
     cmd.arg("--")
@@ -69,6 +68,11 @@ pub(crate) fn build_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_isolated_env(&mut cmd, ctx, &[]);
+    if req.mode == Mode::McpBridge
+        && let Some(ep) = &ctx.mcp_endpoint
+    {
+        cmd.env("SYMBIOTIC_MCP_TOKEN", &ep.bearer_token);
+    }
     if let Some(api_key) = &ctx.api_key {
         cmd.env("OPENAI_API_KEY", api_key.as_str());
     }

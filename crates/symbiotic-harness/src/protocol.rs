@@ -215,6 +215,19 @@ mod kani_proofs {
     }
 }
 
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    #[test]
+    fn family_and_identity_exact_max_bounds() {
+        assert!(valid_family(&"a".repeat(MAX_FAMILY_LEN)));
+        assert!(!valid_family(&"a".repeat(MAX_FAMILY_LEN + 1)));
+        assert!(valid_identity(&"a".repeat(64)));
+        assert!(!valid_identity(&"a".repeat(65)));
+    }
+}
+
 /// NDJSON frame sent from worker (`symbiotic-harness`) to control (`symbiotic-gateway`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]

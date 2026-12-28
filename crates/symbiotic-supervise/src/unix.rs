@@ -218,12 +218,12 @@ fn spawn_here(mut command: Command) -> Result<ManagedChild, Error> {
     let mut writers = WRITERS.lock().map_err(|_| Error::Unavailable)?;
     let writers = writers.get_or_insert_with(HashSet::new);
     let mut fds = [-1; 2];
-    // S-01: On Linux `pipe2(O_CLOEXEC)` sets close-on-exec atomically. On non-Linux Unix
-    // targets lacking `pipe2`, `WRITERS` serializes spawns inside this crate and `FD_CLOEXEC`
-    // is applied immediately below before releasing `WRITERS`.
-    #[cfg(target_os = "linux")]
-    let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    // S-01: On Linux and BSD targets `pipe2(O_CLOEXEC)` sets close-on-exec atomically.
+    // On targets lacking `pipe2` (e.g. macOS), `WRITERS` serializes spawns inside this crate
+    // and `FD_CLOEXEC` is applied immediately below before releasing `WRITERS`.
+    // SAFETY: `fds` is a valid two-element buffer owned exclusively by this frame.
     #[cfg(any(
+        target_os = "linux",
         target_os = "freebsd",
         target_os = "netbsd",
         target_os = "openbsd",
@@ -243,6 +243,13 @@ fn spawn_here(mut command: Command) -> Result<ManagedChild, Error> {
     }
     // SAFETY: pipe succeeded; these descriptors have unique ownership.
     let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
     for fd in &fds {
         // SAFETY: both live pipe descriptors accept FD_CLOEXEC.
         if unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
