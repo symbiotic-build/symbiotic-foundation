@@ -18,7 +18,7 @@ use std::{
 };
 use symbiotic_harness::protocol::{InvokeRequest, UsageReport};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncBufReadExt, AsyncReadExt},
     process::{ChildStderr, Command},
     sync::watch,
     task::JoinHandle,
@@ -175,21 +175,25 @@ pub(crate) fn apply_isolated_env(
     ctx: &DriverContext,
     extra_clear_vars: &[&str],
 ) {
+    // Capture only minimal non-secret OS runtime variables before clearing inherited env
+    // so host secrets outside any fixed blocklist can never reach child CLI processes (G-01).
+    let mut keep: Vec<(&str, std::ffi::OsString)> = Vec::new();
     for key in [
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "SYMBIOTIC_VAULT_KEY",
+        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL",
     ] {
-        cmd.env_remove(key);
+        if let Some(val) = std::env::var_os(key) {
+            keep.push((key, val));
+        }
     }
-    for key in extra_clear_vars {
-        cmd.env_remove(key);
+    cmd.env_clear();
+    for (key, val) in keep {
+        cmd.env(key, val);
     }
     for (k, v) in &ctx.env {
         cmd.env(k, v);
+    }
+    for key in extra_clear_vars {
+        cmd.env_remove(key);
     }
     if let Some(home) = &ctx.home_dir {
         cmd.env("HOME", home);
@@ -202,6 +206,128 @@ pub(crate) fn apply_isolated_env(
         cmd.env("NO_PROXY", "127.0.0.1,localhost");
         cmd.env("no_proxy", "127.0.0.1,localhost");
     }
+}
+
+/// Maximum single NDJSON/RPC line length accepted from a child CLI stdout stream (G-02).
+pub(crate) const MAX_CLI_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum aggregate model response text buffered in memory per invocation (G-02).
+pub(crate) const MAX_CLI_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Read a single `\n`-terminated UTF-8 line from `reader`, failing if it exceeds `max_bytes`.
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::result::Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf().await.map_err(|e| e.to_string())?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > max_bytes {
+                return Err(format!("cli_line_too_large: exceeded {max_bytes} bytes"));
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(pos + 1);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            break;
+        }
+        let len = avail.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(format!("cli_line_too_large: exceeded {max_bytes} bytes"));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_bounded_line_and_push_bounded_text_enforce_caps() {
+        let mut ok_reader = tokio::io::BufReader::new(std::io::Cursor::new(b"hello\r\nworld\n"));
+        assert_eq!(
+            read_bounded_line(&mut ok_reader, 16)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            read_bounded_line(&mut ok_reader, 16)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("world")
+        );
+        assert_eq!(read_bounded_line(&mut ok_reader, 16).await.unwrap(), None);
+
+        let mut big_reader = tokio::io::BufReader::new(std::io::Cursor::new(vec![b'x'; 32]));
+        assert!(
+            read_bounded_line(&mut big_reader, 16)
+                .await
+                .unwrap_err()
+                .contains("cli_line_too_large")
+        );
+
+        let mut buf = "a".repeat(MAX_CLI_RESPONSE_BYTES - 1);
+        assert!(push_bounded_text(&mut buf, "b").is_ok());
+        assert!(
+            push_bounded_text(&mut buf, "c")
+                .unwrap_err()
+                .contains("cli_response_too_large")
+        );
+    }
+
+    #[test]
+    fn apply_isolated_env_clears_inherited_secrets() {
+        // SAFETY: test-only env check with unique variable name.
+        unsafe {
+            std::env::set_var("SYMBIOTIC_TEST_UNLISTED_SECRET", "must-not-leak");
+        }
+        let mut cmd = Command::new("true");
+        let ctx = DriverContext {
+            binary: std::path::PathBuf::from("true"),
+            runtime_dir: std::path::PathBuf::from("/tmp"),
+            home_dir: None,
+            api_key: None,
+            env: BTreeMap::new(),
+            egress_proxy: None,
+            mcp_endpoint: None,
+            default_model: Some("test".into()),
+            claude_json_schema: None,
+        };
+        apply_isolated_env(&mut cmd, &ctx, &[]);
+        let envs: std::collections::BTreeMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|x| x.to_os_string())))
+            .collect();
+        assert!(!envs.contains_key(std::ffi::OsStr::new("SYMBIOTIC_TEST_UNLISTED_SECRET")));
+        unsafe {
+            std::env::remove_var("SYMBIOTIC_TEST_UNLISTED_SECRET");
+        }
+    }
+}
+
+/// Append `text` onto `dst`, failing if aggregate buffered bytes would exceed `MAX_CLI_RESPONSE_BYTES`.
+pub(crate) fn push_bounded_text(dst: &mut String, text: &str) -> std::result::Result<(), String> {
+    if dst.len().saturating_add(text.len()) > MAX_CLI_RESPONSE_BYTES {
+        return Err(format!(
+            "cli_response_too_large: exceeded {MAX_CLI_RESPONSE_BYTES} bytes"
+        ));
+    }
+    dst.push_str(text);
+    Ok(())
 }
 
 /// Drain child stderr asynchronously without unbounded allocation so pipe buffers cannot deadlock.

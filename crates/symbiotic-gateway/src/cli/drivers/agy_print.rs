@@ -2,18 +2,16 @@
 //! turns its output into frames.
 
 use super::{
-    DriverContext, DriverOutcome, LatestUsage, accumulate_cli_usage, accumulate_usage,
-    agy_acp::StoredSession, agy_native, drain_stderr, record_latest_usage,
-    try_extract_structured_output, wait_cancelled,
+    DriverContext, DriverOutcome, LatestUsage, MAX_CLI_LINE_BYTES, MAX_CLI_RESPONSE_BYTES,
+    accumulate_cli_usage, accumulate_usage, agy_acp::StoredSession, agy_native, drain_stderr,
+    push_bounded_text, read_bounded_line, record_latest_usage, try_extract_structured_output,
+    wait_cancelled,
 };
 use crate::records::CliUsage;
 use serde_json::Value;
 use std::time::Instant;
 use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    sync::watch,
-};
+use tokio::{io::BufReader, sync::watch};
 
 #[derive(Debug)]
 pub enum AgyPrintEvent {
@@ -99,17 +97,22 @@ pub(crate) fn parse_snake_usage(v: &Value) -> Option<(UsageReport, CliUsage)> {
     let cache_read = cache_read_opt.unwrap_or(0);
     let cache_write = cache_write_opt.unwrap_or(0);
     let thinking = thinking_opt.unwrap_or(0);
+    let total_input_sum = input
+        .checked_add(cache_read)
+        .and_then(|s| s.checked_add(cache_write))?;
+    let total_output_sum = output.checked_add(thinking)?;
+    let sum_all = total_input_sum.checked_add(total_output_sum)?;
     let total = v
         .get("total_tokens")
         .and_then(Value::as_u64)
-        .unwrap_or(input + output + cache_read + cache_write + thinking);
+        .unwrap_or(sum_all);
     let total_input_opt = match (input_opt, cache_read_opt, cache_write_opt) {
         (None, None, None) => None,
-        _ => Some(input + cache_read + cache_write),
+        _ => Some(total_input_sum),
     };
     let total_output_opt = match (output_opt, thinking_opt) {
         (None, None) => None,
-        _ => Some(output + thinking),
+        _ => Some(total_output_sum),
     };
 
     Some((
@@ -160,7 +163,7 @@ pub(crate) async fn run(
         .take()
         .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr_task = drain_stderr(child.stderr.take());
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
 
     let mut full_response = String::new();
     let mut final_status = "success".to_string();
@@ -182,7 +185,7 @@ pub(crate) async fn run(
                 let _ = child.kill().await;
                 return Err("cancelled".into());
             }
-            res = lines.next_line() => res.map_err(|e| e.to_string())?,
+            res = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES) => res?,
         };
         let Some(line) = next else {
             break;
@@ -190,7 +193,7 @@ pub(crate) async fn run(
         match parse_stream_line(&line) {
             Some(AgyPrintEvent::Session(id)) => stored.id = Some(id),
             Some(AgyPrintEvent::TextDelta(text)) => {
-                full_response.push_str(&text);
+                push_bounded_text(&mut full_response, &text)?;
                 let _ = tx.send(ServerFrame::TextDelta { text }).await;
             }
             Some(AgyPrintEvent::Usage(u, cu)) => {
@@ -207,6 +210,11 @@ pub(crate) async fn run(
             }) => {
                 final_status = status;
                 if !response.is_empty() {
+                    if response.len() > MAX_CLI_RESPONSE_BYTES {
+                        return Err(format!(
+                            "cli_response_too_large: exceeded {MAX_CLI_RESPONSE_BYTES} bytes"
+                        ));
+                    }
                     full_response = response;
                 }
                 if so.is_some() {
@@ -249,6 +257,7 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn parses_agy_print_ndjson_events() {
@@ -283,5 +292,8 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        // G-04: checked_add rejects overflowing usage events instead of panicking or wrapping.
+        let overflow = json!({"input_tokens": u64::MAX, "output_tokens": 1u64});
+        assert!(parse_snake_usage(&overflow).is_none());
     }
 }

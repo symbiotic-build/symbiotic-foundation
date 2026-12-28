@@ -218,10 +218,25 @@ fn spawn_here(mut command: Command) -> Result<ManagedChild, Error> {
     let mut writers = WRITERS.lock().map_err(|_| Error::Unavailable)?;
     let writers = writers.get_or_insert_with(HashSet::new);
     let mut fds = [-1; 2];
-    // SAFETY: pipe writes exactly two descriptors to the supplied array.
+    // S-01: On Linux `pipe2(O_CLOEXEC)` sets close-on-exec atomically. On non-Linux Unix
+    // targets lacking `pipe2`, `WRITERS` serializes spawns inside this crate and `FD_CLOEXEC`
+    // is applied immediately below before releasing `WRITERS`.
     #[cfg(target_os = "linux")]
     let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
     let result = unsafe { libc::pipe(fds.as_mut_ptr()) };
     if result != 0 {
         return Err(io::Error::last_os_error().into());

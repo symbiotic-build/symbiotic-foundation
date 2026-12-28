@@ -879,6 +879,8 @@ fn validate_route(route: &RouteConfig, max_frame: u32) -> Result<(), EgressError
     let loopback = url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     });
@@ -1319,6 +1321,65 @@ mod request_encoding_tests {
             allocated <= 8 * route.max_input_bytes,
             "allocated {allocated} bytes for a {}-byte cap",
             route.max_input_bytes
+        );
+    }
+
+    #[test]
+    fn validate_route_branch_matrix_including_ipv6_loopback() {
+        let base = || RouteConfig {
+            tenant: "tenant".into(),
+            account: "account".into(),
+            account_sharing_key: None,
+            provider_request_limit: None,
+            max_attempts: 1,
+            request_budget: None,
+            answer_recovery: AnswerRecovery::default(),
+            route: "chat".into(),
+            secret_ref: String::new(),
+            secret: SecretSource::None,
+            destination: "https://example.com".into(),
+            model: "model".into(),
+            provider: RouteProvider::OpenAiChat {
+                operator: "test".into(),
+                thinking: None,
+                reasoning_effort: None,
+            },
+            allow_loopback_http: true,
+            max_input_bytes: 1024,
+            max_response_bytes: 1024,
+            max_field_bytes: 128,
+            max_output_tokens: 10,
+            max_in_flight: 1,
+            requests_per_minute: None,
+            input_units_per_minute: None,
+            timeout_seconds: 1,
+        };
+        let cases: &[(&str, bool, bool)] = &[
+            ("https://example.com/v1", false, true),
+            ("http://127.0.0.1:8080/v1", true, true),
+            ("http://[::1]:8080/v1", true, true),
+            ("http://localhost:8080/v1", true, true),
+            ("http://[::1]:8080/v1", false, false),
+            ("http://example.com/v1", true, false),
+            ("https://user:pass@example.com/v1", false, false),
+            ("https://example.com/v1?a=1", false, false),
+            ("https://example.com/v1#frag", false, false),
+        ];
+        for &(dest, allow_lb, want_ok) in cases {
+            let mut r = base();
+            r.destination = dest.into();
+            r.allow_loopback_http = allow_lb;
+            assert_eq!(
+                validate_route(&r, 65_536).is_ok(),
+                want_ok,
+                "validate_route({dest}, allow_loopback={allow_lb})"
+            );
+        }
+        let mut overflow = base();
+        overflow.max_field_bytes = usize::MAX;
+        assert_eq!(
+            validate_route(&overflow, 65_536),
+            Err(EgressError::InvalidFrameConfiguration)
         );
     }
 }

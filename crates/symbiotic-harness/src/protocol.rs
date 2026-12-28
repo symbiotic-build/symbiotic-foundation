@@ -173,6 +173,48 @@ pub fn valid_identity(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_family_bounds_and_alphabet() {
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let mut buf = [0u8; 4];
+        for i in 0..4 {
+            buf[i] = kani::any();
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let ok = valid_family(s);
+            let spec = !s.is_empty()
+                && s.len() <= MAX_FAMILY_LEN
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            assert_eq!(ok, spec);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_identity_bounds_and_alphabet() {
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let mut buf = [0u8; 4];
+        for i in 0..4 {
+            buf[i] = kani::any();
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let ok = valid_identity(s);
+            let spec = (1..=64).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            assert_eq!(ok, spec);
+        }
+    }
+}
+
 /// NDJSON frame sent from worker (`symbiotic-harness`) to control (`symbiotic-gateway`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]

@@ -43,6 +43,7 @@ const MAX_FILE_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_SEARCH_FILES: usize = 2000;
 const MAX_SEARCH_DIR_ENTRIES: usize = 2000;
+const MAX_SEARCH_DEPTH: usize = 64;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_SEARCH_ENCODED_BYTES: usize = MAX_NDJSON_FRAME_BYTES - 4096;
 const MAX_CONCURRENT_MCP_TASKS: usize = 16;
@@ -98,12 +99,10 @@ impl WorkspaceJail {
                 "workspace_root_not_directory".into(),
             ));
         }
-        let raw_root = if input
+        let raw_root = if !input
             .components()
             .any(|c| matches!(c, Component::ParentDir))
         {
-            None
-        } else {
             let abs = if input.is_absolute() {
                 input.to_path_buf()
             } else {
@@ -112,6 +111,20 @@ impl WorkspaceJail {
                     .join(input)
             };
             Some(abs)
+        } else if let (Some(parent), Some(Component::Normal(leaf))) =
+            (input.parent(), input.components().next_back())
+            && !parent.as_os_str().is_empty()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            // Support startup aliases like `../current` or `/proj/sub/../current`
+            // without collapsing symlinks before `..` (issue #291).
+            let alias = canon_parent.join(leaf);
+            match fs::canonicalize(&alias) {
+                Ok(resolved) if resolved == canon => Some(alias),
+                _ => None,
+            }
+        } else {
+            None
         };
         Ok(Self {
             root: canon,
@@ -187,6 +200,109 @@ impl WorkspaceJail {
             resolved.push(seg);
         }
         Ok(resolved)
+    }
+
+    /// Open an existing regular file strictly via `O_NOFOLLOW | O_DIRECTORY` descriptor walk
+    /// rooted at `self.root`, preventing pathname symlink-swap TOCTOU races on read/edit (`H-01`).
+    #[cfg(unix)]
+    pub fn open_file_confined(&self, raw: &str) -> Result<fs::File> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw_path = Self::validate_raw_path(raw)?;
+        if raw.ends_with('/')
+            || raw.ends_with(std::path::MAIN_SEPARATOR)
+            || raw == "."
+            || raw.ends_with("/.")
+            || raw_path.file_name().is_none()
+        {
+            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
+        }
+        let rel = if raw_path.is_absolute() {
+            raw_path
+                .strip_prefix(&self.root)
+                .or_else(|_| {
+                    self.raw_root
+                        .as_deref()
+                        .ok_or(())
+                        .and_then(|r| raw_path.strip_prefix(r).map_err(|_| ()))
+                })
+                .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {raw}")))?
+        } else {
+            raw_path
+        };
+        let components: Vec<std::ffi::OsString> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        let (file_os, dir_segs) = components
+            .split_last()
+            .ok_or_else(|| HarnessError::Workspace(format!("not_a_file: {raw}")))?;
+
+        let root_c = CString::new(self.root.as_os_str().as_bytes())
+            .map_err(|_| HarnessError::Workspace("invalid NUL in workspace root".into()))?;
+        // SAFETY: `root_c` is NUL-terminated; descriptor checked >= 0 before wrapping.
+        let root_raw = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: unique ownership of new fd.
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        for seg in dir_segs {
+            let seg_c = CString::new(seg.as_bytes())
+                .map_err(|_| HarnessError::Workspace("invalid NUL in path segment".into()))?;
+            // SAFETY: `dir_fd` is live and `seg_c` is NUL-terminated.
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(HarnessError::Workspace(format!(
+                        "symlink_escape_refused: {raw}"
+                    )));
+                }
+                return Err(err.into());
+            }
+            // SAFETY: unique ownership of new fd.
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+
+        let file_c = CString::new(file_os.as_bytes())
+            .map_err(|_| HarnessError::Workspace("invalid NUL in file name".into()))?;
+        // SAFETY: `dir_fd` is live, `file_c` is NUL-terminated; O_NOFOLLOW | O_NONBLOCK refuse symlinks and FIFO stalls.
+        let file_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                file_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if file_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(HarnessError::Workspace(format!(
+                    "symlink_escape_refused: {raw}"
+                )));
+            }
+            return Err(err.into());
+        }
+        // SAFETY: unique ownership of new fd.
+        Ok(unsafe { fs::File::from_raw_fd(file_raw) })
     }
 
     /// Atomically write `bytes` to `raw` relative to verified `O_NOFOLLOW | O_DIRECTORY` descriptors
@@ -560,15 +676,28 @@ impl WorkerMcpServer {
                 "read_file 'start_line' must be <= 'end_line'".into(),
             ));
         }
-        let path = self.jail.resolve_existing(raw)?;
-        let meta = fs::metadata(&path)?;
+        #[cfg(unix)]
+        let file = self.jail.open_file_confined(raw)?;
+        #[cfg(not(unix))]
+        let file = fs::File::open(self.jail.resolve_existing(raw)?)?;
+        let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
         }
         if meta.len() > MAX_FILE_READ_BYTES {
             return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
         }
-        let content = read_workspace_utf8_file(&path, raw, MAX_FILE_READ_BYTES)?;
+        let content =
+            read_bounded_utf8_from(file, MAX_FILE_READ_BYTES).map_err(|err| match err {
+                BoundedReadError::TooLarge => {
+                    HarnessError::Workspace(format!("file_too_large: {raw}"))
+                }
+                BoundedReadError::Io(io_err) => HarnessError::Io(io_err),
+                BoundedReadError::InvalidUtf8 => HarnessError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                )),
+            })?;
         if start.is_none() && end.is_none() {
             return Ok(content);
         }
@@ -629,11 +758,14 @@ impl WorkerMcpServer {
             .and_then(Value::as_str)
             .ok_or_else(|| HarnessError::Workspace("edit_file requires 'replacement'".into()))?;
         let _lock = self.file_lock.lock().await;
-        let path = self.jail.resolve_existing(raw)?;
-        let read_path = path.clone();
+        let jail = self.jail.clone();
         let raw_name = raw.to_string();
         let content = tokio::task::spawn_blocking(move || -> Result<String> {
-            let meta = fs::metadata(&read_path)?;
+            #[cfg(unix)]
+            let file = jail.open_file_confined(&raw_name)?;
+            #[cfg(not(unix))]
+            let file = fs::File::open(jail.resolve_existing(&raw_name)?)?;
+            let meta = file.metadata()?;
             if !meta.is_file() {
                 return Err(HarnessError::Workspace(format!("not_a_file: {raw_name}")));
             }
@@ -642,7 +774,16 @@ impl WorkerMcpServer {
                     "file_too_large: {raw_name}"
                 )));
             }
-            read_workspace_utf8_file(&read_path, &raw_name, MAX_FILE_READ_BYTES)
+            read_bounded_utf8_from(file, MAX_FILE_READ_BYTES).map_err(|err| match err {
+                BoundedReadError::TooLarge => {
+                    HarnessError::Workspace(format!("file_too_large: {raw_name}"))
+                }
+                BoundedReadError::Io(io_err) => HarnessError::Io(io_err),
+                BoundedReadError::InvalidUtf8 => HarnessError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                )),
+            })
         })
         .await
         .map_err(|e| HarnessError::Workspace(format!("edit_task_failed: {e}")))??;
@@ -739,7 +880,7 @@ impl WorkerMcpServer {
         let mut writer = OuterJsonBoundedWriter::new(MAX_SEARCH_ENCODED_BYTES - 2);
         writer.write_bytes(b"{\"matches\":[")?;
         let mut stats = SearchStats::default();
-        self.search_walk(&base, pattern, &mut writer, &mut stats)?;
+        self.search_walk(&base, pattern, 0, &mut writer, &mut stats)?;
         writer.set_limit(MAX_SEARCH_ENCODED_BYTES);
         if stats.hit_match_limit
             || stats.hit_file_limit
@@ -778,10 +919,18 @@ impl WorkerMcpServer {
         &self,
         dir: &Path,
         pattern: &str,
+        depth: usize,
         writer: &mut OuterJsonBoundedWriter,
         stats: &mut SearchStats,
     ) -> Result<()> {
-        if stats.hit_match_limit || stats.hit_file_limit || stats.hit_dir_entry_limit {
+        if depth > MAX_SEARCH_DEPTH
+            || stats.hit_match_limit
+            || stats.hit_file_limit
+            || stats.hit_dir_entry_limit
+        {
+            if depth > MAX_SEARCH_DEPTH {
+                stats.hit_dir_entry_limit = true;
+            }
             return Ok(());
         }
         let mut entries = Vec::new();
@@ -820,7 +969,7 @@ impl WorkerMcpServer {
                     stats.skipped_excluded_dirs += 1;
                     continue;
                 }
-                self.search_walk(&path, pattern, writer, stats)?;
+                self.search_walk(&path, pattern, depth + 1, writer, stats)?;
             } else if ft.is_file() {
                 if stats.scanned_files >= MAX_SEARCH_FILES {
                     stats.hit_file_limit = true;
@@ -1073,6 +1222,7 @@ fn read_bounded_utf8_file(
     read_bounded_utf8_from(file, max_bytes)
 }
 
+#[allow(dead_code)]
 fn read_workspace_utf8_file(path: &Path, raw: &str, max_bytes: u64) -> Result<String> {
     read_bounded_utf8_file(path, max_bytes).map_err(|err| match err {
         BoundedReadError::TooLarge => HarnessError::Workspace(format!("file_too_large: {raw}")),

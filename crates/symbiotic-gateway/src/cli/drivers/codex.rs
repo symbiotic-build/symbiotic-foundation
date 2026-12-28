@@ -1,16 +1,17 @@
 //! `codex exec --disable shell_tool --disable unified_exec --json --sandbox read-only --ephemeral` driver.
 
 use super::{
-    DriverContext, DriverOutcome, LatestUsage, accumulate_cli_usage, accumulate_usage,
-    apply_isolated_env, drain_stderr, prepare_empty_cwd, record_latest_usage,
-    try_extract_structured_output, wait_cancelled, write_private_file,
+    DriverContext, DriverOutcome, LatestUsage, MAX_CLI_LINE_BYTES, accumulate_cli_usage,
+    accumulate_usage, apply_isolated_env, drain_stderr, prepare_empty_cwd, push_bounded_text,
+    read_bounded_line, record_latest_usage, try_extract_structured_output, wait_cancelled,
+    write_private_file,
 };
 use crate::records::CliUsage;
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Instant};
 use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::Command,
     sync::watch,
 };
@@ -196,7 +197,7 @@ pub(crate) async fn run(
         .take()
         .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr_task = drain_stderr(child.stderr.take());
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
 
     let mut full_response = String::new();
     let mut usage = UsageReport {
@@ -216,7 +217,7 @@ pub(crate) async fn run(
                 let _ = child.kill().await;
                 return Err("cancelled".into());
             }
-            res = lines.next_line() => res.map_err(|e| e.to_string())?,
+            res = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES) => res?,
         };
         let Some(line) = next else {
             break;
@@ -224,9 +225,9 @@ pub(crate) async fn run(
         match parse_stream_line(&line) {
             Some(CodexEvent::MessageText(text)) => {
                 if !full_response.is_empty() {
-                    full_response.push('\n');
+                    push_bounded_text(&mut full_response, "\n")?;
                 }
-                full_response.push_str(&text);
+                push_bounded_text(&mut full_response, &text)?;
                 let _ = tx.send(ServerFrame::TextDelta { text }).await;
             }
             Some(CodexEvent::ToolEvent { name, status }) => {
