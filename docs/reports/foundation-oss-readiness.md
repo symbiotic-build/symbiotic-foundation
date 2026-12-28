@@ -41,7 +41,7 @@
   - Added `proptest` (`512` cases) on `symbiotic-authz::valid_identifier` and unit tests killing 7 real missed mutants in `symbiotic-authz` plus `Capability::NewEgressHost` in `symbiotic-ai-runtime`.
 - **F2 (`0b2ab98`) — Queue atomicity & claim-generation fencing:**
   - Removed the non-atomic default body of `QueueBackend::enqueue_replacing` (now required on all backends; updated test wrappers `ReferenceIds`, `EvictsOnce`, `InterceptJobs`).
-  - Added additive fenced methods on `QueueBackend`: `heartbeat_fenced`, `complete_fenced`, and `fail_with_fenced` taking `expected_attempt: u32`.
+  - Added **required** fenced methods on `QueueBackend` (breaking trait change with no default bodies): `heartbeat_fenced`, `complete_fenced`, and `fail_with_fenced` taking `expected_attempt: u32`. Custom external `QueueBackend` implementations must implement all three methods and check `claim_attempt` atomically with the mutation.
   - Implemented atomically inside `MemoryQueue` (mutex guard) and `SqliteQueue` (`IMMEDIATE` transaction), returning `QueueError::LeaseMismatch(DiagnosticCode::LeaseExpired)` on stale attempts.
   - Added `fenced_methods_reject_stale_attempt_for_same_worker` to `symbiotic-queue/src/conformance.rs`.
 - **F3 (`4d7b90d`) — MSRV compatibility fix & full workspace verification:**

@@ -82,19 +82,24 @@ pub type Result<T> = std::result::Result<T, HarnessError>;
 #[derive(Clone, Debug)]
 pub struct WorkspaceJail {
     root: PathBuf,
+    raw_root: PathBuf,
 }
 
 impl WorkspaceJail {
     /// Open a jail rooted at `root` (canonicalized at construction time).
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
-        let canon = fs::canonicalize(root.as_ref())
+        let raw_root = root.as_ref().to_path_buf();
+        let canon = fs::canonicalize(&raw_root)
             .map_err(|e| HarnessError::Workspace(format!("workspace_root_invalid: {e}")))?;
         if !canon.is_dir() {
             return Err(HarnessError::Workspace(
                 "workspace_root_not_directory".into(),
             ));
         }
-        Ok(Self { root: canon })
+        Ok(Self {
+            root: canon,
+            raw_root,
+        })
     }
 
     /// Canonicalized workspace root path.
@@ -176,23 +181,37 @@ impl WorkspaceJail {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
 
-        let checked = self.join_checked(raw)?;
+        if raw.is_empty() || raw.bytes().any(|b| b == 0) {
+            return Err(HarnessError::Workspace("invalid_or_empty_path".into()));
+        }
+        let raw_path = Path::new(raw);
+        if raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(HarnessError::Workspace(format!(
+                "parent_dir_forbidden: {raw}"
+            )));
+        }
         if raw.ends_with('/')
             || raw.ends_with(std::path::MAIN_SEPARATOR)
             || raw == "."
             || raw.ends_with("/.")
-            || Path::new(raw).file_name().is_none()
+            || raw_path.file_name().is_none()
         {
             return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
         }
-        if Path::new(raw).is_absolute()
-            && fs::symlink_metadata(Path::new(raw)).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
-        }
-        let rel = checked
-            .strip_prefix(&self.root)
-            .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {raw}")))?;
+        // Preserve requested components below the workspace root (no canonicalize)
+        // so the O_NOFOLLOW descriptor walk enforces the same link policy on
+        // absolute and relative paths alike.
+        let rel = if raw_path.is_absolute() {
+            raw_path
+                .strip_prefix(&self.root)
+                .or_else(|_| raw_path.strip_prefix(&self.raw_root))
+                .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {raw}")))?
+        } else {
+            raw_path
+        };
         let components: Vec<std::ffi::OsString> = rel
             .components()
             .filter_map(|c| match c {

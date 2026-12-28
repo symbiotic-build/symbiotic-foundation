@@ -709,8 +709,15 @@ pub async fn fenced_methods_reject_stale_attempt_for_same_worker(queue: Arc<dyn 
         .expect("claimed as attempt 1");
     assert_eq!(first.attempt, 1);
 
-    // Wait past lease expiry using a timer that works in both paused- and normal-clock modes.
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    // Wait past the returned lease deadline using the queue clock in both clock modes.
+    let deadline = first.lease_until.expect("claimed item has lease deadline");
+    while queue.now() <= deadline {
+        let wait = (deadline - queue.now())
+            .to_std()
+            .unwrap_or_default()
+            .saturating_add(std::time::Duration::from_millis(1));
+        tokio::time::sleep(wait).await;
+    }
     assert_eq!(queue.reclaim_expired_leases(&queue_id()).await.unwrap(), 1);
     let second = queue
         .claim_item(&item.item_id, "worker", 10, None)

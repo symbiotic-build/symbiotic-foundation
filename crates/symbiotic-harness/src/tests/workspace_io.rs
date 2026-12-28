@@ -120,32 +120,6 @@ async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {
         let _ = fs::remove_file(locked.join("probe"));
     }
 
-    // Absolute write/edit targets the exact path (no root nesting) and respects umask.
-    let root = fs::canonicalize(dir.path()).unwrap();
-    let abs_target = root.join("abs-notes.txt");
-    let abs_str = abs_target.to_string_lossy().into_owned();
-    let (_, aw) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"write_file","arguments":{"path":abs_str,"content":"hello world"}}})).await;
-    assert_eq!(aw["result"]["isError"], json!(false), "{aw}");
-    assert_eq!(fs::read_to_string(&abs_target).unwrap(), "hello world");
-    #[cfg(unix)]
-    {
-        let probe = root.join("umask-probe.txt");
-        fs::write(&probe, "p").unwrap();
-        assert_eq!(
-            fs::metadata(&abs_target).unwrap().permissions().mode() & 0o777,
-            fs::metadata(&probe).unwrap().permissions().mode() & 0o777
-        );
-    }
-    let (_, ae) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":abs_str,"target":"world","replacement":"rust"}}})).await;
-    assert_eq!(ae["result"]["isError"], json!(false), "{ae}");
-    assert_eq!(fs::read_to_string(&abs_target).unwrap(), "hello rust");
-    assert!(
-        !root
-            .join(root.file_name().unwrap())
-            .join("abs-notes.txt")
-            .exists()
-    );
-
     for entry in fs::read_dir(dir.path()).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(
@@ -153,6 +127,88 @@ async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {
             "stale temp file left behind: {name}"
         );
     }
+}
+
+#[tokio::test]
+async fn write_and_edit_file_handle_absolute_paths_and_refuse_symlinked_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+
+    let abs_target = root.join("abs-notes.txt");
+    let abs_str = abs_target.to_string_lossy().into_owned();
+    let (_, aw) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":abs_str,"content":"hello world"}}})).await;
+    assert_eq!(aw["result"]["isError"], json!(false), "{aw}");
+    assert_eq!(fs::read_to_string(&abs_target).unwrap(), "hello world");
+
+    let (_, ae) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":abs_str,"target":"world","replacement":"rust"}}})).await;
+    assert_eq!(ae["result"]["isError"], json!(false), "{ae}");
+    assert_eq!(fs::read_to_string(&abs_target).unwrap(), "hello rust");
+
+    #[cfg(unix)]
+    {
+        let real_dir = root.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let existing = real_dir.join("note.txt");
+        fs::write(&existing, "orig").unwrap();
+        std::os::unix::fs::symlink(&real_dir, root.join("linkdir")).unwrap();
+        let abs_linked = root.join("linkdir/note.txt").to_string_lossy().into_owned();
+        for (id, path) in [(3, "linkdir/note.txt"), (4, abs_linked.as_str())] {
+            let (_, wr) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"write_file","arguments":{"path":path,"content":"bad"}}})).await;
+            assert_eq!(
+                wr["result"]["isError"],
+                json!(true),
+                "expected linkdir write refusal for {path}: {wr}"
+            );
+            let (_, ed) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":id + 10,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":path,"target":"orig","replacement":"bad"}}})).await;
+            assert_eq!(
+                ed["result"]["isError"],
+                json!(true),
+                "expected linkdir edit refusal for {path}: {ed}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "orig");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_file_respects_restrictive_umask_in_isolated_process() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("SYMBIOTIC_HARNESS_UMASK_CHILD").is_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = WorkerMcpServer::new(WorkspaceJail::new(dir.path()).unwrap());
+        // SAFETY: isolated child test process with no concurrent file creation.
+        unsafe { libc::umask(0o077) };
+        let (_, wr) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"secret.txt","content":"s"}}})).await;
+        assert_eq!(wr["result"]["isError"], json!(false), "{wr}");
+        let mode = fs::metadata(dir.path().join("secret.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "new file must obey restrictive umask 0077, got {mode:#o}"
+        );
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "tests::workspace_io::write_file_respects_restrictive_umask_in_isolated_process",
+            "--nocapture",
+        ])
+        .env("SYMBIOTIC_HARNESS_UMASK_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child umask test failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[tokio::test]
