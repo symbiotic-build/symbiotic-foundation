@@ -319,6 +319,8 @@ mod kani_target_proofs {
         }
     }
 
+    // Short-input (len <= 4) symbolic check; exact 256/257-byte boundary is pinned in
+    // `passthrough_tests::anthropic_passthrough`.
     #[kani::proof]
     #[kani::unwind(6)]
     fn prove_query_valid_bounds_and_delimiters() {

@@ -350,6 +350,32 @@ async fn anthropic_passthrough_forwards_valid_query_string_and_rejects_malformed
     let (status, _, resp_body) = decoded(&read(caller).await);
     assert_eq!((status, resp_body.as_slice()), (200, raw_json.as_slice()));
 
+    let max_query = "a".repeat(256);
+    let max_target = format!("/v1/messages?{max_query}");
+    let caller_max = harness
+        .connect(&max_target, req_body, "anthropic-version: 2023-06-01\r\n")
+        .await;
+    let upstream_max = fixture.next().await;
+    assert!(
+        upstream_max
+            .head
+            .to_ascii_lowercase()
+            .starts_with(&format!("post {max_target} http/1.1\r\n")),
+        "expected exact 256-byte query forwarded upstream, got: {}",
+        upstream_max.head
+    );
+    upstream_max
+        .reply
+        .send(Reply {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: raw_json.to_vec(),
+        })
+        .ok()
+        .unwrap();
+    let (status_max, _, _) = decoded(&read(caller_max).await);
+    assert_eq!(status_max, 200);
+
     let long_query = format!("/v1/messages?{}", "a".repeat(257));
     for bad_target in [
         "/v1/messages?",

@@ -202,22 +202,21 @@ impl WorkspaceJail {
         Ok(resolved)
     }
 
-    /// Open an existing regular file strictly via `O_NOFOLLOW | O_DIRECTORY` descriptor walk
-    /// rooted at `self.root`, preventing pathname symlink-swap TOCTOU races on read/edit (`H-01`).
     #[cfg(unix)]
-    pub fn open_file_confined(&self, raw: &str) -> Result<fs::File> {
-        use std::ffi::CString;
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        use std::os::unix::ffi::OsStrExt;
-
-        let raw_path = Self::validate_raw_path(raw)?;
-        if raw.ends_with('/')
-            || raw.ends_with(std::path::MAIN_SEPARATOR)
-            || raw == "."
-            || raw.ends_with("/.")
+    fn split_confined_components(
+        &self,
+        raw_path: &Path,
+        label: &str,
+    ) -> Result<(std::ffi::OsString, Vec<std::ffi::OsString>)> {
+        let raw_os = raw_path.as_os_str();
+        if raw_os.is_empty()
+            || raw_os == "."
             || raw_path.file_name().is_none()
+            || label.ends_with('/')
+            || label.ends_with(std::path::MAIN_SEPARATOR)
+            || label.ends_with("/.")
         {
-            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
+            return Err(HarnessError::Workspace(format!("not_a_file: {label}")));
         }
         let rel = if raw_path.is_absolute() {
             raw_path
@@ -228,7 +227,7 @@ impl WorkspaceJail {
                         .ok_or(())
                         .and_then(|r| raw_path.strip_prefix(r).map_err(|_| ()))
                 })
-                .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {raw}")))?
+                .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {label}")))?
         } else {
             raw_path
         };
@@ -241,7 +240,20 @@ impl WorkspaceJail {
             .collect();
         let (file_os, dir_segs) = components
             .split_last()
-            .ok_or_else(|| HarnessError::Workspace(format!("not_a_file: {raw}")))?;
+            .ok_or_else(|| HarnessError::Workspace(format!("not_a_file: {label}")))?;
+        Ok((file_os.clone(), dir_segs.to_vec()))
+    }
+
+    #[cfg(unix)]
+    fn walk_confined_dir(
+        &self,
+        dir_segs: &[std::ffi::OsString],
+        label: &str,
+        create_missing: bool,
+    ) -> Result<std::os::fd::OwnedFd> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
 
         let root_c = CString::new(self.root.as_os_str().as_bytes())
             .map_err(|_| HarnessError::Workspace("invalid NUL in workspace root".into()))?;
@@ -271,114 +283,7 @@ impl WorkspaceJail {
             };
             if next_raw < 0 {
                 let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    return Err(HarnessError::Workspace(format!(
-                        "symlink_escape_refused: {raw}"
-                    )));
-                }
-                return Err(err.into());
-            }
-            // SAFETY: unique ownership of new fd.
-            dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
-        }
-
-        let file_c = CString::new(file_os.as_bytes())
-            .map_err(|_| HarnessError::Workspace("invalid NUL in file name".into()))?;
-        // SAFETY: `dir_fd` is live, `file_c` is NUL-terminated; O_NOFOLLOW | O_NONBLOCK refuse symlinks and FIFO stalls.
-        let file_raw = unsafe {
-            libc::openat(
-                dir_fd.as_raw_fd(),
-                file_c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            )
-        };
-        if file_raw < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                return Err(HarnessError::Workspace(format!(
-                    "symlink_escape_refused: {raw}"
-                )));
-            }
-            return Err(err.into());
-        }
-        // SAFETY: unique ownership of new fd.
-        Ok(unsafe { fs::File::from_raw_fd(file_raw) })
-    }
-
-    /// Atomically write `bytes` to `raw` relative to verified `O_NOFOLLOW | O_DIRECTORY` descriptors
-    /// rooted at `self.root`, eliminating pathname symlink-swap TOCTOU races between check and write.
-    #[cfg(unix)]
-    pub fn write_file_confined(&self, raw: &str, bytes: &[u8]) -> Result<()> {
-        use std::ffi::CString;
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
-
-        let raw_path = Self::validate_raw_path(raw)?;
-        if raw.ends_with('/')
-            || raw.ends_with(std::path::MAIN_SEPARATOR)
-            || raw == "."
-            || raw.ends_with("/.")
-            || raw_path.file_name().is_none()
-        {
-            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
-        }
-        // Preserve requested components below the workspace root (no canonicalize)
-        // so the O_NOFOLLOW descriptor walk enforces the same link policy on
-        // absolute and relative paths alike.
-        let rel = if raw_path.is_absolute() {
-            raw_path
-                .strip_prefix(&self.root)
-                .or_else(|_| {
-                    self.raw_root
-                        .as_deref()
-                        .ok_or(())
-                        .and_then(|r| raw_path.strip_prefix(r).map_err(|_| ()))
-                })
-                .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {raw}")))?
-        } else {
-            raw_path
-        };
-        let components: Vec<std::ffi::OsString> = rel
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(s) => Some(s.to_os_string()),
-                _ => None,
-            })
-            .collect();
-        let (file_os, dir_segs) = components
-            .split_last()
-            .ok_or_else(|| HarnessError::Workspace(format!("not_a_file: {raw}")))?;
-
-        let root_c = CString::new(self.root.as_os_str().as_bytes())
-            .map_err(|_| HarnessError::Workspace("invalid NUL in workspace root".into()))?;
-        // SAFETY: `root_c` is a valid NUL-terminated path; returned fd is checked >= 0 before wrapping in OwnedFd.
-        let root_raw = unsafe {
-            libc::open(
-                root_c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if root_raw < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: `root_raw` is a newly opened, uniquely owned file descriptor.
-        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
-
-        for seg in dir_segs {
-            let seg_c = CString::new(seg.as_bytes())
-                .map_err(|_| HarnessError::Workspace("invalid NUL in path segment".into()))?;
-            // SAFETY: `dir_fd` is a valid live directory fd and `seg_c` is NUL-terminated.
-            let next_raw = unsafe {
-                libc::openat(
-                    dir_fd.as_raw_fd(),
-                    seg_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if next_raw < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOENT) {
+                if create_missing && err.raw_os_error() == Some(libc::ENOENT) {
                     // SAFETY: `dir_fd` is live and `seg_c` is NUL-terminated.
                     if unsafe { libc::mkdirat(dir_fd.as_raw_fd(), seg_c.as_ptr(), 0o755) } != 0 {
                         let mk_err = std::io::Error::last_os_error();
@@ -399,16 +304,78 @@ impl WorkspaceJail {
                     }
                     // SAFETY: `retry_raw` is a newly opened, uniquely owned fd.
                     dir_fd = unsafe { OwnedFd::from_raw_fd(retry_raw) };
-                } else {
+                } else if err.raw_os_error() == Some(libc::ELOOP) {
                     return Err(HarnessError::Workspace(format!(
-                        "symlink_or_dir_escape ({raw}): {err}"
+                        "symlink_escape_refused: {label}"
                     )));
+                } else if create_missing {
+                    return Err(HarnessError::Workspace(format!(
+                        "symlink_or_dir_escape ({label}): {err}"
+                    )));
+                } else {
+                    return Err(err.into());
                 }
             } else {
-                // SAFETY: `next_raw` is a newly opened, uniquely owned fd.
+                // SAFETY: unique ownership of new fd.
                 dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
             }
         }
+        Ok(dir_fd)
+    }
+
+    /// Open an existing file referenced by a validated `&Path` (including non-UTF-8 Unix paths)
+    /// strictly via `O_NOFOLLOW | O_DIRECTORY` descriptor walk rooted at `self.root` (`H-01`).
+    #[cfg(unix)]
+    pub fn open_confined_path(&self, raw_path: &Path, label: &str) -> Result<fs::File> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let (file_os, dir_segs) = self.split_confined_components(raw_path, label)?;
+        let dir_fd = self.walk_confined_dir(&dir_segs, label, false)?;
+        let file_c = CString::new(file_os.as_bytes())
+            .map_err(|_| HarnessError::Workspace("invalid NUL in file name".into()))?;
+        // SAFETY: `dir_fd` is live, `file_c` is NUL-terminated; O_NOFOLLOW | O_NONBLOCK refuse symlinks and FIFO stalls.
+        let file_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                file_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if file_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(HarnessError::Workspace(format!(
+                    "symlink_escape_refused: {label}"
+                )));
+            }
+            return Err(err.into());
+        }
+        // SAFETY: unique ownership of new fd.
+        Ok(unsafe { fs::File::from_raw_fd(file_raw) })
+    }
+
+    /// Open an existing file strictly via `O_NOFOLLOW | O_DIRECTORY` descriptor walk
+    /// rooted at `self.root`, preventing pathname symlink-swap TOCTOU races on read/edit (`H-01`).
+    #[cfg(unix)]
+    pub fn open_file_confined(&self, raw: &str) -> Result<fs::File> {
+        let raw_path = Self::validate_raw_path(raw)?;
+        self.open_confined_path(raw_path, raw)
+    }
+
+    /// Atomically write `bytes` to `raw` relative to verified `O_NOFOLLOW | O_DIRECTORY` descriptors
+    /// rooted at `self.root`, eliminating pathname symlink-swap TOCTOU races between check and write.
+    #[cfg(unix)]
+    pub fn write_file_confined(&self, raw: &str, bytes: &[u8]) -> Result<()> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let raw_path = Self::validate_raw_path(raw)?;
+        let (file_os, dir_segs) = self.split_confined_components(raw_path, raw)?;
+        let dir_fd = self.walk_confined_dir(&dir_segs, raw, true)?;
 
         let file_c = CString::new(file_os.as_bytes())
             .map_err(|_| HarnessError::Workspace("invalid NUL in filename".into()))?;
@@ -676,35 +643,14 @@ impl WorkerMcpServer {
                 "read_file 'start_line' must be <= 'end_line'".into(),
             ));
         }
-        // Resolve in-workspace symlinks for read_file (preserving the documented read contract),
-        // then open the canonical target strictly via confined descriptor walk (`H-01`).
+        // Resolve in-workspace symlinks for read_file (preserving the documented read contract
+        // and non-UTF-8 Unix workspace paths), then open strictly via confined descriptor walk (`H-01`).
         let resolved_read = self.jail.resolve_existing(raw)?;
         #[cfg(unix)]
-        let file = self.jail.open_file_confined(
-            resolved_read
-                .to_str()
-                .ok_or_else(|| HarnessError::Workspace(format!("non_utf8_path: {raw}")))?,
-        )?;
+        let file = self.jail.open_confined_path(&resolved_read, raw)?;
         #[cfg(not(unix))]
         let file = fs::File::open(resolved_read)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
-        }
-        if meta.len() > MAX_FILE_READ_BYTES {
-            return Err(HarnessError::Workspace(format!("file_too_large: {raw}")));
-        }
-        let content =
-            read_bounded_utf8_from(file, MAX_FILE_READ_BYTES).map_err(|err| match err {
-                BoundedReadError::TooLarge => {
-                    HarnessError::Workspace(format!("file_too_large: {raw}"))
-                }
-                BoundedReadError::Io(io_err) => HarnessError::Io(io_err),
-                BoundedReadError::InvalidUtf8 => HarnessError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
-                )),
-            })?;
+        let content = read_workspace_bounded_file(file, raw, MAX_FILE_READ_BYTES)?;
         if start.is_none() && end.is_none() {
             return Ok(content);
         }
@@ -772,25 +718,7 @@ impl WorkerMcpServer {
             let file = jail.open_file_confined(&raw_name)?;
             #[cfg(not(unix))]
             let file = fs::File::open(jail.resolve_existing(&raw_name)?)?;
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err(HarnessError::Workspace(format!("not_a_file: {raw_name}")));
-            }
-            if meta.len() > MAX_FILE_READ_BYTES {
-                return Err(HarnessError::Workspace(format!(
-                    "file_too_large: {raw_name}"
-                )));
-            }
-            read_bounded_utf8_from(file, MAX_FILE_READ_BYTES).map_err(|err| match err {
-                BoundedReadError::TooLarge => {
-                    HarnessError::Workspace(format!("file_too_large: {raw_name}"))
-                }
-                BoundedReadError::Io(io_err) => HarnessError::Io(io_err),
-                BoundedReadError::InvalidUtf8 => HarnessError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
-                )),
-            })
+            read_workspace_bounded_file(file, &raw_name, MAX_FILE_READ_BYTES)
         })
         .await
         .map_err(|e| HarnessError::Workspace(format!("edit_task_failed: {e}")))??;
@@ -1226,6 +1154,24 @@ fn read_bounded_utf8_file(
 ) -> std::result::Result<String, BoundedReadError> {
     let file = fs::File::open(path).map_err(BoundedReadError::Io)?;
     read_bounded_utf8_from(file, max_bytes)
+}
+
+fn read_workspace_bounded_file(file: fs::File, label: &str, max_bytes: u64) -> Result<String> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(HarnessError::Workspace(format!("not_a_file: {label}")));
+    }
+    if meta.len() > max_bytes {
+        return Err(HarnessError::Workspace(format!("file_too_large: {label}")));
+    }
+    read_bounded_utf8_from(file, max_bytes).map_err(|err| match err {
+        BoundedReadError::TooLarge => HarnessError::Workspace(format!("file_too_large: {label}")),
+        BoundedReadError::Io(io_err) => HarnessError::Io(io_err),
+        BoundedReadError::InvalidUtf8 => HarnessError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+    })
 }
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);

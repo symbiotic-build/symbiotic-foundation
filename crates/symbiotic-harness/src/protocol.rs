@@ -221,8 +221,8 @@ mod bound_tests {
 
     #[test]
     fn family_and_identity_exact_max_bounds() {
-        assert!(valid_family(&"a".repeat(MAX_FAMILY_LEN)));
-        assert!(!valid_family(&"a".repeat(MAX_FAMILY_LEN + 1)));
+        assert!(valid_family(&"a".repeat(64)));
+        assert!(!valid_family(&"a".repeat(65)));
         assert!(valid_identity(&"a".repeat(64)));
         assert!(!valid_identity(&"a".repeat(65)));
     }

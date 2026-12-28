@@ -291,28 +291,49 @@ mod hardening_tests {
     #[cfg(unix)]
     #[test]
     fn apply_isolated_env_clears_inherited_secrets() {
-        // Spawn a real child shell through `apply_isolated_env` with an inherited secret
-        // passed only to the test wrapper (no unsafe process-wide `set_var`).
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg("test -z \"${SYMBIOTIC_TEST_UNLISTED_SECRET+x}\"");
-        let ctx = DriverContext {
-            binary: std::path::PathBuf::from("sh"),
-            runtime_dir: std::path::PathBuf::from("/tmp"),
-            home_dir: None,
-            api_key: None,
-            env: BTreeMap::new(),
-            egress_proxy: None,
-            mcp_endpoint: None,
-            default_model: Some("test".into()),
-            claude_json_schema: None,
-        };
-        // Set the synthetic secret BEFORE `apply_isolated_env` — `env_clear()` must wipe it
-        // from the actual spawned child process environment.
-        cmd.env("SYMBIOTIC_TEST_UNLISTED_SECRET", "must-not-leak");
-        apply_isolated_env(&mut cmd, &ctx, &[]);
-        let status = cmd.as_std_mut().status().expect("spawn isolated probe");
-        assert!(status.success(), "inherited secret leaked into child env");
+        // Re-exec this test binary with the synthetic secret in its *inherited host env*
+        // (zero unsafe `set_var`, zero `cmd.env` on the probe command under test).
+        const SECRET_KEY: &str = "SYMBIOTIC_TEST_UNLISTED_SECRET";
+        const PROBE_FLAG: &str = "SYMBIOTIC_TEST_ISOLATION_PROBE";
+        if std::env::var_os(PROBE_FLAG).is_some() {
+            assert_eq!(
+                std::env::var_os(SECRET_KEY).as_deref(),
+                Some(std::ffi::OsStr::new("must-not-leak")),
+                "wrapper process must genuinely inherit the synthetic secret"
+            );
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(format!("test -z \"${{{SECRET_KEY}+x}}\""));
+            let ctx = DriverContext {
+                binary: std::path::PathBuf::from("sh"),
+                runtime_dir: std::path::PathBuf::from("/tmp"),
+                home_dir: None,
+                api_key: None,
+                env: BTreeMap::new(),
+                egress_proxy: None,
+                mcp_endpoint: None,
+                default_model: Some("test".into()),
+                claude_json_schema: None,
+            };
+            apply_isolated_env(&mut cmd, &ctx, &[]);
+            let status = cmd.as_std_mut().status().expect("spawn isolated probe");
+            assert!(
+                status.success(),
+                "inherited host secret leaked into child env"
+            );
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "cli::drivers::hardening_tests::apply_isolated_env_clears_inherited_secrets",
+            ])
+            .env(PROBE_FLAG, "1")
+            .env(SECRET_KEY, "must-not-leak")
+            .status()
+            .expect("spawn probe test binary");
+        assert!(status.success(), "isolated env subprocess probe failed");
     }
 }
 
