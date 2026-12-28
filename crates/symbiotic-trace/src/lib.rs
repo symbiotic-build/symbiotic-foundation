@@ -1,5 +1,7 @@
 //! Normalized invocation traces and pluggable sinks.
 
+#![forbid(unsafe_code)]
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

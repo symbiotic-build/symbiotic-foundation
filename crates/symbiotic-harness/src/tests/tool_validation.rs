@@ -23,6 +23,32 @@ fn workspace_jail_blocks_traversal_symlink_escape_and_invalid_paths() {
     #[cfg(unix)]
     assert!(jail.resolve_for_write("escape.txt").is_err());
     assert!(jail.resolve_for_write("sub/created.txt").is_ok());
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, ws.join("escape_dir")).unwrap();
+        assert!(jail.write_file_confined("escape.txt", b"pwned").is_err());
+        assert!(
+            jail.write_file_confined("escape_dir/pwned.txt", b"pwned")
+                .is_err()
+        );
+        assert!(
+            jail.write_file_confined("../outside/pwned.txt", b"pwned")
+                .is_err()
+        );
+        assert!(jail.write_file_confined("escape_dir", b"pwned").is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "top-secret"
+        );
+        assert!(!outside.join("pwned.txt").exists());
+        jail.write_file_confined("safe/nested/note.txt", b"ok-confined")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(ws.join("safe/nested/note.txt")).unwrap(),
+            "ok-confined"
+        );
+    }
 }
 
 #[tokio::test]

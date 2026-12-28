@@ -1,4 +1,5 @@
 use super::*;
+use std::fs::OpenOptions;
 
 #[tokio::test]
 async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {

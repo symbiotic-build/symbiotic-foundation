@@ -4,6 +4,8 @@
 //! queue-bound model providers, hosts with their own queue) never contains
 //! SQLite, whatever features other crates in the same build enable.
 
+#![forbid(unsafe_code)]
+
 pub mod jobs;
 
 use async_trait::async_trait;
