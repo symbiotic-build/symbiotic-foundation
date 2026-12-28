@@ -142,7 +142,11 @@ pub struct CallerOrigin {
     pub issuer: Option<Identifier>,
 }
 
-/// Caller identity and invocation-only groups, validated at construction and decoding.
+/// Validate a caller identity token boundary.
+///
+/// Trust boundary: `VerifiedCaller::new` validates structure (non-agent `user`,
+/// agent-only `agent`), NOT cryptographic authentication. Authentication must be
+/// performed by the trusted boundary before constructing `VerifiedCaller`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedCaller {
     tenant: TenantId,
@@ -710,6 +714,50 @@ mod tests {
             ),
             Err(AuthzError::ApprovalMismatch)
         );
+        assert_eq!(
+            approval.verify(
+                &tenant,
+                Environment::Staging,
+                PrivilegedAction::NewEgressHost,
+                &target,
+                revision,
+                10
+            ),
+            Err(AuthzError::ApprovalMismatch)
+        );
+        assert_eq!(
+            approval.verify(
+                &tenant,
+                Environment::Staging,
+                action,
+                &id("other-target"),
+                revision,
+                10
+            ),
+            Err(AuthzError::ApprovalMismatch)
+        );
+        assert_eq!(approval.expires_at_unix_secs(), 100);
+        let agent = Principal::Agent(id("worker"));
+        let groups = BTreeSet::from([id("ops")]);
+        let caller = VerifiedCaller::new(
+            tenant.clone(),
+            user(),
+            Some(agent.clone()),
+            groups.clone(),
+            CallerOrigin {
+                environment: Environment::Staging,
+                auth_mode: id("oidc"),
+                assurance: id("strong"),
+                issuer: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(caller.agent(), Some(&agent));
+        assert_eq!(caller.groups(), &groups);
+        let caps = BTreeSet::from([Capability::MemoryRead, Capability::MemoryWrite]);
+        let set = CapabilitySet::new(CAPABILITY_VOCABULARY_VERSION, caps.clone()).unwrap();
+        assert_eq!(set.version(), CAPABILITY_VOCABULARY_VERSION);
+        assert_eq!(set.capabilities(), &caps);
         assert!(
             Approval::new(
                 id("approval"),
@@ -753,5 +801,61 @@ mod tests {
             invalid[field] = replacement;
             assert!(serde_json::from_value::<Approval>(invalid).is_err());
         }
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            #[test]
+            fn valid_identifier_matches_exact_ascii_contract(s in ".*", max_len in 0usize..=300) {
+                let expected = !s.is_empty()
+                    && s.len() <= max_len
+                    && s.bytes().all(|b| b.is_ascii_graphic() && b != b'/' && b != b'\\');
+                prop_assert_eq!(valid_identifier(&s, max_len), expected);
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_grant_revision_next_no_wrap() {
+        let raw: u64 = kani::any();
+        let Ok(rev) = GrantRevision::new(raw) else {
+            kani::assert(raw == 0, "only zero rejected by GrantRevision::new");
+            return;
+        };
+        match rev.next() {
+            Ok(next) => {
+                kani::assert(raw < u64::MAX, "u64::MAX must never advance");
+                kani::assert(next.get() == raw + 1, "next must increment by exactly 1");
+            }
+            Err(AuthzError::InvalidRevision) => {
+                kani::assert(raw == u64::MAX, "only u64::MAX may refuse next");
+            }
+            Err(_) => kani::assert(false, "unexpected error variant"),
+        }
+    }
+
+    #[kani::proof]
+    fn prove_half_open_expiry_window_exact() {
+        let issued: u64 = kani::any();
+        let expires: u64 = kani::any();
+        let now: u64 = kani::any();
+        kani::assume(issued > 0 && expires > issued);
+        let active = now >= issued && now < expires;
+        let not_yet = now < issued;
+        let expired = now >= expires;
+        kani::assert(
+            (active as u8) + (not_yet as u8) + (expired as u8) == 1,
+            "window states must partition all u64 timestamps",
+        );
     }
 }

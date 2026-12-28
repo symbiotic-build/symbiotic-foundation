@@ -3,6 +3,7 @@ name = "symbiotic-portability"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.93"
+publish = false
 license.workspace = true
 description = "External typed record interchange and explicit presentation formats"
 
@@ -17,3 +18,6 @@ csv = "1.4"
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

@@ -238,6 +238,24 @@ mod tests {
             }),
             Err(AuthzDenial::InvalidApproval)
         );
+        let egress_cap = grants(Capability::NewEgressHost);
+        let egress_approval = Approval::new(
+            id("egress-approval"),
+            t.clone(),
+            Environment::Staging,
+            symbiotic_authz::Principal::User(id("approver")),
+            PrivilegedAction::NewEgressHost,
+            target.clone(),
+            revision,
+            10,
+            20,
+        )
+        .unwrap();
+        let mut egress_req = request(&c, &egress_cap, &t, Capability::NewEgressHost);
+        egress_req.approval = Some(&egress_approval);
+        egress_req.approval_target = Some(&target);
+        egress_req.min_revision = Some(revision);
+        assert_eq!(authorize_invocation(egress_req), Ok(()));
         for denial in [
             AuthzDenial::TenantMismatch,
             AuthzDenial::EnvironmentMismatch,

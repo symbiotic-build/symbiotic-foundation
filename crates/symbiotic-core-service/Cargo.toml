@@ -2,6 +2,8 @@
 name = "symbiotic-core-service"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+publish = false
 license.workspace = true
 
 [[bin]]
@@ -24,3 +26,6 @@ libc = "0.2"
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["hooks"] }
 tempfile = "3"
+
+[lints]
+workspace = true

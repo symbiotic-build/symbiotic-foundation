@@ -182,3 +182,39 @@ mod tests {
         assert_eq!(delay_ms(1, 1_000, u64::MAX, 0), Err(InvalidJitter));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_backoff_ms_bounded_and_panic_free() {
+        let attempt: u32 = kani::any();
+        let base_ms: u64 = kani::any();
+        let out = backoff_ms(attempt, base_ms);
+        let effective_base = base_ms.max(1);
+        let cap = 30_000u64.max(effective_base);
+        kani::assert(out >= effective_base, "backoff must be >= max(base, 1)");
+        kani::assert(out <= cap, "backoff must be <= max(30_000, max(base, 1))");
+    }
+
+    #[kani::proof]
+    fn prove_delay_ms_clamped_and_rejects_max_jitter() {
+        let attempt: u32 = kani::any();
+        let base_ms: u64 = kani::any();
+        let max_jitter: u64 = kani::any();
+        let seed: u64 = kani::any();
+        match delay_ms(attempt, base_ms, max_jitter, seed) {
+            Ok(ms) => {
+                kani::assert(max_jitter < u64::MAX, "u64::MAX jitter must error");
+                kani::assert(
+                    (1..=120_000).contains(&ms),
+                    "delay must clamp to 1..=120_000",
+                );
+            }
+            Err(InvalidJitter) => {
+                kani::assert(max_jitter == u64::MAX, "only u64::MAX jitter may error");
+            }
+        }
+    }
+}

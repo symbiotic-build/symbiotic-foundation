@@ -16,16 +16,20 @@ members = [
     "crates/symbiotic-portability",
     "crates/symbiotic-agent",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 # 0.2.x: distinct from the runtime's same-named `symbiotic-core` / `symbiotic-queue`
 # (0.1.0) so both can coexist in the runtime lockfile. Crate map: docs/ARCHITECTURE.md.
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 authors = ["Symbiotic Contributors"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/symbiotic-build/symbiotic-foundation"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.dependencies]
 async-trait = "0.1"

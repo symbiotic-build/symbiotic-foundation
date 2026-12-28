@@ -2,6 +2,7 @@
 name = "symbiotic-authz"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -13,3 +14,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+proptest = "1.12.0"
+
+[lints]
+workspace = true

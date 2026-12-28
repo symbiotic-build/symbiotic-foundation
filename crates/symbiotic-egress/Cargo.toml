@@ -2,10 +2,15 @@
 name = "symbiotic-egress"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Versioned admitted model egress protocol and local socket client"
+
+[lints]
+workspace = true
 
 [dependencies]
 async-trait.workspace = true

@@ -4,6 +4,10 @@
 //! `detail` holds numbers and enumeration tokens only, so prompt, output and
 //! transcript text cannot ride in an event.
 
+// `schemars` emits doc comments as JSON schema `description` fields; keep
+// field-level docs unchanged here until a versioned schema bump.
+#![allow(missing_docs)]
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

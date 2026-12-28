@@ -2,6 +2,8 @@
 name = "symbiotic-supervise"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -21,3 +23,6 @@ name = "symbiotic-supervise-test-fixture"
 test = false
 doc = false
 path = "tests/fixtures/process_fixture.rs"
+
+[lints]
+workspace = true
