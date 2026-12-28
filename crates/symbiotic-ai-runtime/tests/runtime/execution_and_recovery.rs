@@ -582,7 +582,7 @@ async fn fdn_idle_runtime_deletes_expired_recovery_without_reopening() {
         conn.query_row(
             "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL",
             [],
-            |r| r.get::<_, u64>(0),
+            |r| r.get::<_, i64>(0),
         )
         .unwrap()
     };
@@ -598,7 +598,7 @@ async fn fdn_idle_runtime_deletes_expired_recovery_without_reopening() {
     assert_eq!(raw.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM spend_receipts", [], |r| r
-            .get::<_, u64>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -639,7 +639,7 @@ async fn fdn_idle_maintenance_failure_remains_visible_after_success() {
         conn.query_row(
             "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL",
             [],
-            |r| r.get::<_, u64>(0),
+            |r| r.get::<_, i64>(0),
         )
         .unwrap()
     };
@@ -684,7 +684,7 @@ async fn fdn_maintenance_lives_while_a_provider_survives_every_runtime() {
         conn.query_row(
             "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL",
             [],
-            |r| r.get::<_, u64>(0),
+            |r| r.get::<_, i64>(0),
         )
         .unwrap()
     };
@@ -768,7 +768,7 @@ async fn fdn_saved_answer_expires_at_retention_without_reopening() {
         conn.query_row(
             "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL",
             [],
-            |r| r.get::<_, u64>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         0
@@ -994,11 +994,11 @@ async fn fdn_discard_and_erasure_preserve_accounting_and_completion() {
     assert_eq!(evidence(), before);
     assert_eq!(
         conn.query_row("SELECT used FROM spend_accounts", [], |r| r
-            .get::<_, u64>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         3
     );
-    assert_eq!(conn.query_row("SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL", [], |r| r.get::<_,u64>(0)).unwrap(), 0);
+    assert_eq!(conn.query_row("SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[tokio::test]
@@ -1023,7 +1023,7 @@ async fn fdn_implicit_success_is_never_recovered_and_unknown_still_blocks() {
     assert_eq!(raw.calls.load(Ordering::SeqCst), 2);
     let conn =
         rusqlite::Connection::open(dir.path().join(symbiotic_ai_runtime::QUEUE_DATABASE)).unwrap();
-    assert_eq!(conn.query_row("SELECT count(*) FROM spend_receipts WHERE attempt_limit IS NOT NULL OR recovery IS NOT NULL OR attempts_used!=0", [], |r| r.get::<_,u64>(0)).unwrap(), 0);
+    assert_eq!(conn.query_row("SELECT count(*) FROM spend_receipts WHERE attempt_limit IS NOT NULL OR recovery IS NOT NULL OR attempts_used!=0", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     let unknown = Loopback::new(unique_identity()).failing(ModelError::Timeout(
         symbiotic_core::DiagnosticCode::HttpTimeout,
     ));
@@ -1092,7 +1092,7 @@ async fn fdn_original_ceiling_survives_reconciliation_and_changed_configuration(
         .unwrap(),
         (3, 3)
     );
-    assert_eq!(conn.query_row("SELECT count(*) FROM queue_items WHERE json_type(payload_json, '$.logical_retry') IS NOT NULL", [], |r| r.get::<_,u64>(0)).unwrap(), 0);
+    assert_eq!(conn.query_row("SELECT count(*) FROM queue_items WHERE json_type(payload_json, '$.logical_retry') IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[tokio::test]
@@ -1392,7 +1392,7 @@ async fn proc1_distinct_accepted_handoffs_consume_their_own_reservations() {
                 symbiotic_core::DiagnosticCode::SpendReconciliationRequired
             );
         }
-        let (used, owners): (u64, u64) = conn.query_row(
+        let (used, owners): (i64, i64) = conn.query_row(
             "SELECT (SELECT used FROM spend_accounts WHERE account=?1), count(DISTINCT dispatch_owner) FROM spend_receipts WHERE dispatch_owner IS NOT NULL",
             [&account], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();

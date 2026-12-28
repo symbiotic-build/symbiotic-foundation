@@ -18,6 +18,16 @@ pub(crate) struct RequestBudgetAdmission {
 
 // A request or idle tick must never drain an arbitrarily large expired cohort.
 const EXPIRY_BATCH_SIZE: usize = 64;
+
+fn get_u64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
+    let raw: i64 = row.get(idx)?;
+    u64::try_from(raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Integer, Box::new(e))
+    })
+}
+fn sql_i64(value: u64) -> Result<i64, EgressError> {
+    i64::try_from(value).map_err(|_| EgressError::StateUnavailable)
+}
 const REGISTRY_SCHEMA_VERSION: u16 = 9;
 
 // Stored receipt identity/status; accounting is projected from the ledger on reads.
@@ -221,9 +231,9 @@ impl Registry {
              FROM egress_permits WHERE invocation_key=?1 ORDER BY ordinal DESC LIMIT 1", [&invocation_key],
             |row| Ok(PreviousAttempt {
                 binding: row.get(0)?, ordinal: row.get(1)?, receipt: row.get(2)?,
-                record_sequence: row.get(3)?, consumed: row.get(4)?,
-                grant_revision: row.get(5)?, accepted_attempts: row.get(6)?,
-                expires_at: row.get(7)?,
+                record_sequence: get_u64(row, 3)?, consumed: row.get(4)?,
+                grant_revision: get_u64(row, 5)?, accepted_attempts: row.get(6)?,
+                expires_at: get_u64(row, 7)?,
             })).optional().map_err(state)?;
         let mut accepted_attempts = 0;
         if let Some(previous) = previous {
@@ -276,7 +286,7 @@ impl Registry {
         }
         let token = Uuid::new_v4().to_string();
         tx.execute("INSERT INTO egress_permits (attempt_digest, invocation_key, invocation_binding, ordinal, token, record_sequence, recovery_expires_at, grant_key, grant_revision, accepted_attempts, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![attempt_digest, invocation_key, binding, a.attempt_ordinal, token, a.record_sequence, a.recovery_expires_at, grant_key, a.grant_revision, accepted_attempts, a.expires_at]).map_err(state)?;
+            params![attempt_digest, invocation_key, binding, a.attempt_ordinal, token, sql_i64(a.record_sequence)?, sql_i64(a.recovery_expires_at)?, grant_key, sql_i64(a.grant_revision)?, accepted_attempts, sql_i64(a.expires_at)?]).map_err(state)?;
         Ok(PermitGrant {
             permit: DispatchPermit {
                 token,
@@ -289,7 +299,7 @@ impl Registry {
     pub(crate) fn publish_revision(&mut self, grant: &GrantRevision) -> Result<(), EgressError> {
         let key = digest(&(&grant.tenant, &grant.incarnation))?;
         // A stale update can never roll back authorization, including after restart.
-        let changed = self.0.execute("INSERT INTO egress_grant_revisions (grant_key, revision) VALUES (?1, ?2) ON CONFLICT(grant_key) DO UPDATE SET revision=excluded.revision WHERE revision<=excluded.revision", params![key, grant.revision]).map_err(state)?;
+        let changed = self.0.execute("INSERT INTO egress_grant_revisions (grant_key, revision) VALUES (?1, ?2) ON CONFLICT(grant_key) DO UPDATE SET revision=excluded.revision WHERE revision<=excluded.revision", params![key, sql_i64(grant.revision)?]).map_err(state)?;
         if changed != 1 {
             return Err(EgressError::RouteRefused);
         }
@@ -305,7 +315,7 @@ impl Registry {
             .query_row(
                 "SELECT revision FROM egress_grant_revisions WHERE grant_key=?1",
                 [key],
-                |r| r.get(0),
+                |r| get_u64(r, 0),
             )
             .optional()
             .map_err(state)?;
@@ -517,7 +527,7 @@ impl Registry {
         let current_time = clock()?;
         let previous: Option<(u32, u64)> = tx.query_row(
             "SELECT failed_sends, last_failure FROM egress_request_failures WHERE request_key=?1",
-            [&key], |row| Ok((row.get(0)?, row.get(1)?)),
+            [&key], |row| Ok((row.get(0)?, get_u64(row, 1)?)),
         ).optional().map_err(state)?;
         let previous = previous.filter(|&(_, last_failure)| {
             !policy.renewal_seconds.is_some_and(|seconds| {
@@ -539,7 +549,7 @@ impl Registry {
                 params![
                     key,
                     failures + 1,
-                    previous.map_or(current_time, |(_, time)| time.max(current_time))
+                    sql_i64(previous.map_or(current_time, |(_, time)| time.max(current_time)))?
                 ],
             )
             .map_err(state)?;
@@ -581,7 +591,7 @@ impl Registry {
                     receipt,
                     json,
                     result.receipt.attempt_digest,
-                    (self.1)()?,
+                    sql_i64((self.1)()?)?,
                     mode == AnswerRecovery::Off
                 ],
             )
@@ -619,7 +629,7 @@ impl Registry {
                     tx.execute(
                         "UPDATE egress_request_failures SET failed_sends=?2, last_failure=?3
                          WHERE request_key=?1",
-                        params![budget.key, failures, last_failure],
+                        params![budget.key, failures, sql_i64(last_failure)?],
                     )
                     .map_err(state)?;
                 } else {
@@ -635,7 +645,7 @@ impl Registry {
                 tx.execute(
                     "UPDATE egress_request_failures SET last_failure=MAX(last_failure, ?2)
                      WHERE request_key=?1",
-                    params![budget.key, (self.1)()?],
+                    params![budget.key, sql_i64((self.1)()?)?],
                 )
                 .map_err(state)?;
             }
@@ -685,11 +695,11 @@ impl Registry {
                     Ok((
                         row.get::<_, bool>(0)?,
                         row.get::<_, u8>(1)?,
-                        row.get::<_, u64>(2)?,
+                        get_u64(row, 2)?,
                         row.get::<_, Option<String>>(3)?,
                         row.get::<_, Option<String>>(4)?,
                         row.get::<_, bool>(5)?,
-                        row.get::<_, u64>(6)?,
+                        get_u64(row, 6)?,
                         row.get::<_, bool>(7)?,
                     ))
                 },
@@ -761,7 +771,7 @@ impl Registry {
         // result is due. Use the partial deadline index for both the probe and batch.
         let due: bool = self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM egress_permits WHERE recovery_expires_at<=?1 AND result IS NOT NULL)",
-            [time], |row| row.get(0),
+            [sql_i64(time)?], |row| row.get(0),
         ).map_err(state)?;
         if !due {
             return Ok(());
@@ -773,7 +783,10 @@ impl Registry {
                 WHERE recovery_expires_at<=?1 AND result IS NOT NULL
                 ORDER BY recovery_expires_at LIMIT ?2
             )",
-                params![time, EXPIRY_BATCH_SIZE],
+                params![
+                    sql_i64(time)?,
+                    i64::try_from(EXPIRY_BATCH_SIZE).map_err(|_| EgressError::StateUnavailable)?
+                ],
             )
             .map_err(state)?;
         Ok(())
@@ -989,8 +1002,10 @@ mod tests {
             .query_row(
                 "SELECT failed_sends FROM egress_request_failures",
                 [],
-                |row| row.get(0),
+                |row| get_u64(row, 0),
             )
+            .unwrap()
+            .try_into()
             .unwrap();
         assert_eq!(failures, 1, "refusal must leave two attempts unused");
         finish_released(&mut registry, retry);
@@ -1143,7 +1158,7 @@ mod tests {
                     .admit_request(&receipt.attempt_digest, "same-request".into(), None)
                     .unwrap();
                 // Both retirement and later admission must fit this fixed VM bound.
-                registry.0.progress_handler(500, Some(|| true));
+                registry.0.progress_handler(500, Some(|| true)).unwrap();
                 let tx = registry.0.transaction().unwrap();
                 SqliteSpendLedger::finish_in(
                     &tx,
@@ -1180,11 +1195,14 @@ mod tests {
                         .spend_state,
                     resolution
                 );
-                registry.0.progress_handler(0, None::<fn() -> bool>);
+                registry
+                    .0
+                    .progress_handler(0, None::<fn() -> bool>)
+                    .unwrap();
             }
         }
         let (_, retry) = accepted_request(&mut registry, "after-history");
-        registry.0.progress_handler(500, Some(|| true));
+        registry.0.progress_handler(500, Some(|| true)).unwrap();
         registry
             .admit_request(&retry.attempt_digest, "same-request".into(), None)
             .unwrap();
@@ -1214,7 +1232,7 @@ mod tests {
             )
             .unwrap();
         assert!(sql.contains("request_key IS NOT NULL"), "{sql}");
-        let candidates: usize = registry.0.query_row("SELECT count(*) FROM egress_permits INDEXED BY egress_unresolved_request WHERE consumed=1 AND finished=0 AND request_key IS NOT NULL", [], |r| r.get(0)).unwrap();
+        let candidates: i64 = registry.0.query_row("SELECT count(*) FROM egress_permits INDEXED BY egress_unresolved_request WHERE consumed=1 AND finished=0 AND request_key IS NOT NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(candidates, 1);
     }
 
@@ -1265,8 +1283,10 @@ mod tests {
             .query_row(
                 "SELECT failed_sends FROM egress_request_failures",
                 [],
-                |row| row.get(0),
+                |row| get_u64(row, 0),
             )
+            .unwrap()
+            .try_into()
             .unwrap();
         assert_eq!(failures, 3);
         let bound: bool = registry
@@ -1291,7 +1311,7 @@ mod tests {
                     .0
                     .execute(
                         "INSERT INTO egress_request_failures VALUES ('request', 2, ?1)",
-                        [last_failure],
+                        [i64::try_from(last_failure).unwrap()],
                     )
                     .unwrap();
                 let policy = RequestBudget {
@@ -1313,7 +1333,7 @@ mod tests {
                     .query_row(
                         "SELECT failed_sends, last_failure FROM egress_request_failures",
                         [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, get_u64(row, 1)?)),
                     )
                     .unwrap();
                 assert_eq!(
@@ -1345,7 +1365,7 @@ mod tests {
                     .query_row(
                         "SELECT failed_sends, last_failure FROM egress_request_failures",
                         [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, get_u64(row, 1)?)),
                     )
                     .optional()
                     .unwrap();
@@ -1600,7 +1620,8 @@ mod tests {
                     started.send(()).unwrap();
                 }
                 rusqlite::hooks::Authorization::Allow
-            }));
+            }))
+            .unwrap();
         let worker = std::thread::spawn(move || {
             let result = registry.consume(&attempt, &permit, &reservation(&attempt), 1);
             (registry, result)
@@ -1638,7 +1659,7 @@ mod tests {
                 registry
                     .0
                     .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                        .get::<_, u64>(0))
+                        .get::<_, i64>(0))
                     .unwrap(),
                 0
             );
@@ -1792,16 +1813,19 @@ mod tests {
             )
             .unwrap();
         // Bound VM work as well as updated rows: LIMIT alone must not hide a scan.
-        registry.0.progress_handler(20000, Some(|| true));
+        registry.0.progress_handler(20000, Some(|| true)).unwrap();
         registry.purge_expired(attempt.recovery_expires_at).unwrap();
-        registry.0.progress_handler(0, None::<fn() -> bool>);
+        registry
+            .0
+            .progress_handler(0, None::<fn() -> bool>)
+            .unwrap();
         let remaining = || {
             registry
                 .0
                 .query_row(
                     "SELECT count(*) FROM egress_permits WHERE result IS NOT NULL",
                     [],
-                    |row| row.get::<_, usize>(0),
+                    |row| row.get::<_, i64>(0),
                 )
                 .unwrap()
         };
@@ -1826,12 +1850,14 @@ mod tests {
             .query_row(
                 "SELECT count(*) FROM egress_permits WHERE result IS NOT NULL",
                 [],
-                |row| row.get(0),
+                |row| get_u64(row, 0),
             )
+            .unwrap()
+            .try_into()
             .unwrap();
         assert_eq!(remaining, 10000 - 128);
         // Before the next deadline, lookup must not scan the remaining results.
-        registry.0.progress_handler(1000, Some(|| true));
+        registry.0.progress_handler(1000, Some(|| true)).unwrap();
         registry
             .purge_expired(attempt.recovery_expires_at - 1)
             .unwrap();
@@ -1880,7 +1906,7 @@ mod tests {
         attempt.record_sequence = 10001;
         // Interrupt any admission needing 1,000 VM instructions. An indexed
         // predecessor lookup fits; an aggregate over 10,000 receipts cannot.
-        registry.0.progress_handler(1000, Some(|| true));
+        registry.0.progress_handler(1000, Some(|| true)).unwrap();
         assert!(registry.issue(&attempt, 20000).is_ok());
         registry
             .publish_revision(&GrantRevision {
@@ -2121,7 +2147,7 @@ mod tests {
                 .query_row(
                     "SELECT count(*) FROM egress_permits WHERE result IS NOT NULL",
                     [],
-                    |row| row.get::<_, u64>(0)
+                    |row| row.get::<_, i64>(0)
                 )
                 .unwrap(),
             0

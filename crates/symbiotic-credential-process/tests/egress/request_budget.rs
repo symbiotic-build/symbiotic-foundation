@@ -395,8 +395,10 @@ async fn regression_request_budget_answer_rejections_share_allowance_across_rest
                     .query_row(
                         "SELECT failed_sends FROM egress_request_failures",
                         [],
-                        |row| row.get(0),
+                        |row| row.get::<_, i64>(0),
                     )
+                    .unwrap()
+                    .try_into()
                     .unwrap();
                 assert_eq!(failures, 3);
                 let observed: u32 = conn.query_row(
@@ -449,7 +451,7 @@ async fn regression_request_budget_answer_validation_precedes_completion_and_upd
             assert_eq!(
                 conn.execute(
                     "UPDATE egress_request_failures SET last_failure=?1",
-                    [completion_floor - 60]
+                    [i64::try_from(completion_floor - 60).unwrap()]
                 )
                 .unwrap(),
                 1
@@ -464,7 +466,7 @@ async fn regression_request_budget_answer_validation_precedes_completion_and_upd
             .query_row(
                 "SELECT failed_sends, last_failure FROM egress_request_failures",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, u64::try_from(row.get::<_, i64>(1)?).unwrap())),
             )
             .unwrap();
         assert_eq!(failures, 1);
@@ -1103,8 +1105,10 @@ async fn regression_request_budget_concurrent_dispatches_cannot_overspend() {
                     .query_row(
                         "SELECT failed_sends FROM egress_request_failures",
                         [],
-                        |row| row.get(0),
+                        |row| row.get::<_, i64>(0),
                     )
+                    .unwrap()
+                    .try_into()
                     .unwrap();
                 assert_eq!(
                     debits, admitted,
@@ -1158,7 +1162,7 @@ async fn regression_request_budget_positive_renewal_and_success_clear() {
         // Simulate time, including rollback, without waiting for production renewal.
         conn.execute(
             "UPDATE egress_request_failures SET last_failure=?1",
-            [unix_seconds() + 3600],
+            [i64::try_from(unix_seconds() + 3600).unwrap()],
         )
         .unwrap();
         assert_request_budget_refused(
@@ -1166,7 +1170,7 @@ async fn regression_request_budget_positive_renewal_and_success_clear() {
         );
         conn.execute(
             "UPDATE egress_request_failures SET last_failure=?1",
-            [unix_seconds() - 60],
+            [i64::try_from(unix_seconds() - 60).unwrap()],
         )
         .unwrap();
         let renewed = request_budget_call(&fixture, &process, "renewed", false, false).await;

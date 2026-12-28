@@ -153,7 +153,8 @@ fn paid_resolution(
     now: chrono::DateTime<Utc>,
     max_bytes: usize,
 ) -> Result<JobResolution, JobError> {
-    let bytes: usize = tx.query_row("SELECT coalesce(length(CAST(recovery AS BLOB)),0) FROM spend_receipts WHERE reference=?1", [receipt.reservation.reference.as_str()], |r| r.get(0)).map_err(|_| JobError::Storage)?;
+    let bytes_raw: i64 = tx.query_row("SELECT coalesce(length(CAST(recovery AS BLOB)),0) FROM spend_receipts WHERE reference=?1", [receipt.reservation.reference.as_str()], |r| r.get(0)).map_err(|_| JobError::Storage)?;
+    let bytes = usize::try_from(bytes_raw).map_err(|_| JobError::Storage)?;
     let (erased, deadline) =
         spend::constrain_job_recovery_in(tx, &receipt.reservation.reference, invocation, now)
             .map_err(|_| JobError::Storage)?;
@@ -462,7 +463,13 @@ impl ModelJobs {
                 let receipt = delivery.completion.receipt.clone();
                 let reference = receipt.as_deref();
                 let len: usize = match reference {
-                    Some(reference) if !delivery.completion.result_expired && !delivery.completion.purged => tx.query_row("SELECT coalesce(length(CAST(recovery AS BLOB)),4) FROM spend_receipts WHERE reference=?1 AND recovery_expires_at>?2", params![reference, now.to_rfc3339()], |r| r.get(0)).optional().map_err(|_| JobError::Storage)?.unwrap_or(4),
+                    Some(reference) if !delivery.completion.result_expired && !delivery.completion.purged => {
+                        let raw: Option<i64> = tx.query_row("SELECT coalesce(length(CAST(recovery AS BLOB)),4) FROM spend_receipts WHERE reference=?1 AND recovery_expires_at>?2", params![reference, now.to_rfc3339()], |r| r.get(0)).optional().map_err(|_| JobError::Storage)?;
+                        match raw {
+                            Some(n) => usize::try_from(n).map_err(|_| JobError::Storage)?,
+                            None => 4,
+                        }
+                    }
                     _ => 4,
                 };
                 // Wire shape is {delivery,output}; recovery is canonical compact JSON.
@@ -1464,7 +1471,7 @@ mod review_tests {
             let conn = jobs.ledger.0.lock().expect("ledger");
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM spend_receipts", [], |r| r
-                    .get::<_, usize>(0))
+                    .get::<_, i64>(0))
                     .expect("reservations"),
                 0
             );
@@ -1593,15 +1600,17 @@ mod review_tests {
                     ..
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
-            }));
+            }))
+            .expect("authorizer");
         let result = jobs.request_sync(JobRequest::PurgeOwner("owner".into()));
-        let conn = jobs.ledger.0.lock().expect("ledger");
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let mut conn = jobs.ledger.0.lock().expect("ledger");
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .expect("clear authorizer");
         assert!(matches!(
             result.expect("purge without answer reads"),
             JobResponse::Changed(1)
         ));
-        assert_eq!(conn.query_row("SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL", [], |r| r.get::<_, usize>(0)).expect("erased recovery"), 0);
+        assert_eq!(conn.query_row("SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL OR recovery_expires_at IS NOT NULL", [], |r| r.get::<_, i64>(0)).expect("erased recovery"), 0);
     }
 
     #[tokio::test]
@@ -1654,14 +1663,16 @@ mod review_tests {
                         steps.fetch_add(1, Ordering::Relaxed);
                         false
                     }),
-                );
+                )
+                .unwrap();
             }
             assert!(!jobs.needs_execution("chat".into()).await.expect("lookup"));
             jobs.ledger
                 .0
                 .lock()
                 .expect("ledger")
-                .progress_handler(0, None::<fn() -> bool>);
+                .progress_handler(0, None::<fn() -> bool>)
+                .expect("clear progress_handler");
             measurements.push(steps.swap(0, Ordering::Relaxed));
             previous = retained;
         }

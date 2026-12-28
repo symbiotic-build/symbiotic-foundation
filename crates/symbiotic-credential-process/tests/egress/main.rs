@@ -667,11 +667,17 @@ fn ledger_totals(fixture: &Fixture) -> (u64, u64) {
         conn.query_row(
             "SELECT coalesce(sum(used), 0) FROM spend_accounts",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0),
         )
+        .unwrap()
+        .try_into()
         .unwrap(),
-        conn.query_row("SELECT count(*) FROM spend_receipts", [], |r| r.get(0))
-            .unwrap(),
+        conn.query_row("SELECT count(*) FROM spend_receipts", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+        .try_into()
+        .unwrap(),
     )
 }
 

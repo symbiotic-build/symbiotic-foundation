@@ -221,7 +221,6 @@ pub(crate) fn rows(
     let mut stmt = conn.prepare(sql)?;
     let names = stmt
         .column_names()
-        .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
     let mut cursor = stmt.query(args)?;

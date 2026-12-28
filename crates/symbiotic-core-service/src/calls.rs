@@ -516,15 +516,21 @@ mod tests {
                 let line = json!({"call":"job.list","args":args}).to_string();
                 let steps = Arc::new(AtomicUsize::new(0));
                 let counter = Arc::clone(&steps);
-                store.conn.progress_handler(
-                    1,
-                    Some(move || {
-                        counter.fetch_add(1, Ordering::Relaxed);
-                        false
-                    }),
-                );
+                store
+                    .conn
+                    .progress_handler(
+                        1,
+                        Some(move || {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            false
+                        }),
+                    )
+                    .unwrap();
                 let response = dispatch(&mut store, &line);
-                store.conn.progress_handler(0, None::<fn() -> bool>);
+                store
+                    .conn
+                    .progress_handler(0, None::<fn() -> bool>)
+                    .unwrap();
                 let steps = steps.load(Ordering::Relaxed);
                 let response: Value = serde_json::from_str(&response).unwrap();
                 assert_eq!(

@@ -243,8 +243,10 @@ fn copies(dir: &std::path::Path) -> usize {
         .query_row(
             "SELECT count(*) FROM spend_receipts WHERE recovery IS NOT NULL",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0),
         )
+        .unwrap()
+        .try_into()
         .unwrap()
 }
 
@@ -1188,7 +1190,7 @@ async fn known_zero_retry_uses_frozen_job_ceiling_and_settles_each_attempt() {
             .query_row(
                 "SELECT count(*) FROM spend_receipts WHERE state='released'",
                 [],
-                |r| r.get::<_, usize>(0)
+                |r| r.get::<_, i64>(0)
             )
             .unwrap(),
         1
@@ -1246,7 +1248,7 @@ async fn exhausted_account_refuses_job_visibly_without_dispatch_or_reservation()
     assert_eq!(
         sql(dir.path())
             .query_row("SELECT count(*) FROM spend_receipts", [], |r| r
-                .get::<_, usize>(0))
+                .get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -1566,7 +1568,7 @@ async fn review_19_model_api_rejects_handler_enqueue_atomically() {
     );
     assert_eq!(
         sql(dir.path())
-            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, usize>(0))
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -1648,7 +1650,7 @@ async fn review_4_direct_settlement_respects_purge_even_after_confirmation() {
             .query_row(
                 "SELECT count(*) FROM spend_receipts WHERE state='settled'",
                 [],
-                |r| r.get::<_, usize>(0)
+                |r| r.get::<_, i64>(0)
             )
             .unwrap(),
         1
@@ -1671,7 +1673,7 @@ async fn purge_before_reservation_prevents_later_recovery_even_after_confirmatio
         assert_eq!(
             sql(dir.path())
                 .query_row("SELECT count(*) FROM spend_receipts", [], |r| r
-                    .get::<_, usize>(0))
+                    .get::<_, i64>(0))
                 .unwrap(),
             0
         );
