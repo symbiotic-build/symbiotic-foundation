@@ -1,8 +1,9 @@
 //! `claude --print --output-format stream-json --verbose` driver.
 
 use super::{
-    DriverContext, DriverOutcome, LatestUsage, MAX_ARGV_ELEMENT_BYTES, accumulate_cli_usage,
-    accumulate_usage, apply_isolated_env, drain_stderr, prepare_empty_cwd, record_latest_usage,
+    DriverContext, DriverOutcome, LatestUsage, MAX_ARGV_ELEMENT_BYTES, MAX_CLI_LINE_BYTES,
+    MAX_CLI_RESPONSE_BYTES, accumulate_cli_usage, accumulate_usage, apply_isolated_env,
+    drain_stderr, prepare_empty_cwd, push_bounded_text, read_bounded_line, record_latest_usage,
     try_extract_structured_output, wait_cancelled, write_private_file,
 };
 use crate::records::CliUsage;
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Instant};
 use symbiotic_harness::protocol::{InvokeRequest, Mode, ServerFrame, UsageReport};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::Command,
     sync::watch,
 };
@@ -170,9 +171,13 @@ pub fn parse_stream_line(line: &str) -> Option<ClaudeEvent> {
 
             // Core accounting follows Anthropic semantics where `normalized.input_tokens` includes
             // both uncached input tokens and cache read/creation tokens.
+            let total_input_sum = input
+                .checked_add(cache_read)
+                .and_then(|s| s.checked_add(cache_create))?;
+            let total_tokens = total_input_sum.checked_add(output)?;
             let total_input_opt = match (input_opt, cache_read_opt, cache_create_opt) {
                 (None, None, None) => None,
-                _ => Some(input + cache_read + cache_create),
+                _ => Some(total_input_sum),
             };
 
             Some(ClaudeEvent::Result {
@@ -185,7 +190,7 @@ pub fn parse_stream_line(line: &str) -> Option<ClaudeEvent> {
                     cache_read_tokens: cache_read,
                     cache_creation_tokens: cache_create,
                     thinking_tokens: 0,
-                    total_tokens: input + output + cache_read + cache_create,
+                    total_tokens,
                     reported_cost_usd,
                     cost_basis: cost_basis.into(),
                     duration_ms,
@@ -267,7 +272,7 @@ pub(crate) async fn run(
         .take()
         .ok_or_else(|| "missing child stdout".to_string())?;
     let stderr_task = drain_stderr(child.stderr.take());
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
 
     let mut full_response = String::new();
     let mut final_status = "success".to_string();
@@ -285,14 +290,14 @@ pub(crate) async fn run(
                 let _ = child.kill().await;
                 return Err("cancelled".into());
             }
-            res = lines.next_line() => res.map_err(|e| e.to_string())?,
+            res = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES) => res?,
         };
         let Some(line) = next else {
             break;
         };
         match parse_stream_line(&line) {
             Some(ClaudeEvent::TextDelta(text)) => {
-                full_response.push_str(&text);
+                push_bounded_text(&mut full_response, &text)?;
                 let _ = tx.send(ServerFrame::TextDelta { text }).await;
             }
             Some(ClaudeEvent::ToolEvent { name, status }) => {
@@ -313,6 +318,11 @@ pub(crate) async fn run(
             }) => {
                 final_status = status;
                 if !response.is_empty() {
+                    if response.len() > MAX_CLI_RESPONSE_BYTES {
+                        return Err(format!(
+                            "cli_response_too_large: exceeded {MAX_CLI_RESPONSE_BYTES} bytes"
+                        ));
+                    }
                     full_response = response;
                 }
                 if so.is_some() {

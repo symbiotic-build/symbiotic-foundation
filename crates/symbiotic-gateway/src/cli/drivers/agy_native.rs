@@ -154,8 +154,19 @@ impl OutputReader<'_> {
         match std::str::from_utf8(&line).ok().and_then(parse_stream_line) {
             Some(AgyPrintEvent::Session(id)) => self.stored.id = Some(id),
             Some(AgyPrintEvent::Usage(_, step)) => {
+                let mut overflowed = false;
                 for (name, value) in step.raw_provider.as_object().into_iter().flatten() {
-                    *self.steps.entry(name.clone()).or_default() += value.as_u64().unwrap_or(0);
+                    let entry = self.steps.entry(name.clone()).or_default();
+                    match entry.checked_add(value.as_u64().unwrap_or(0)) {
+                        Some(next) => *entry = next,
+                        None => {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                }
+                if overflowed {
+                    return;
                 }
                 if let Some((_, sum)) = parse_snake_usage(&json!(self.steps)) {
                     self.usage = sum;

@@ -293,6 +293,70 @@ fn query_valid(query: &str) -> bool {
             .all(|b| (b'!'..=b'~').contains(&b) && !b"#\\".contains(&b))
 }
 
+#[cfg(kani)]
+mod kani_target_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_path_valid_rejects_protocol_relative_and_control() {
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let mut buf = [0u8; 4];
+        for i in 0..4 {
+            buf[i] = kani::any();
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let ok = path_valid(s);
+            if ok {
+                assert!(s.starts_with('/'));
+                assert!(!s.starts_with("//"));
+                assert!(
+                    s.bytes()
+                        .all(|b| (b'!'..=b'~').contains(&b) && !b"?%#\\".contains(&b))
+                );
+            }
+        }
+    }
+
+    // Short-input (len <= 4) symbolic check; exact 256/257-byte boundary is pinned in
+    // `passthrough_tests::anthropic_passthrough`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_query_valid_bounds_and_delimiters() {
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let mut buf = [0u8; 4];
+        for i in 0..4 {
+            buf[i] = kani::any();
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let ok = query_valid(s);
+            if ok {
+                assert!(!s.is_empty() && s.len() <= MAX_QUERY_BYTES);
+                assert!(
+                    s.bytes()
+                        .all(|b| (b'!'..=b'~').contains(&b) && !b"#\\".contains(&b))
+                );
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_overlaps_retry_receipt_panic_free() {
+        let len: usize = kani::any();
+        kani::assume(len <= 5);
+        let mut buf = [0u8; 5];
+        for i in 0..5 {
+            buf[i] = kani::any();
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let _ = overlaps_retry_receipt(s);
+        }
+    }
+}
+
 fn split_request_target(target: &str) -> Option<(&str, Option<&str>)> {
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => {

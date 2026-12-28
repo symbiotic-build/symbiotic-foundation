@@ -12,7 +12,7 @@ use hyper::{
     header::{AUTHORIZATION, CONTENT_TYPE},
     service::service_fn,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -145,17 +145,25 @@ impl McpRelay {
                         let state = state.clone();
                         conns.spawn(async move {
                             let _conn_permit = conn_permit;
-                            let _ = hyper::server::conn::http1::Builder::new()
-                                .serve_connection(
-                                    TokioIo::new(stream),
-                                    service_fn(move |req| {
-                                        let state = state.clone();
-                                        async move {
-                                            Ok::<_, std::convert::Infallible>(state.handle(req).await)
-                                        }
-                                    }),
-                                )
-                                .await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(300),
+                                hyper::server::conn::http1::Builder::new()
+                                    .timer(TokioTimer::new())
+                                    .header_read_timeout(std::time::Duration::from_secs(10))
+                                    .keep_alive(false)
+                                    .serve_connection(
+                                        TokioIo::new(stream),
+                                        service_fn(move |req| {
+                                            let state = state.clone();
+                                            async move {
+                                                Ok::<_, std::convert::Infallible>(
+                                                    state.handle(req).await,
+                                                )
+                                            }
+                                        }),
+                                    ),
+                            )
+                            .await;
                         });
                     }
                 }

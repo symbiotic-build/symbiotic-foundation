@@ -1138,3 +1138,58 @@ async fn write_file_rejects_directory_form_path_without_overwriting_existing_fil
 
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "original");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_jail_accepts_parent_alias_writes_and_edits_issue_291() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let proj = base.join("proj");
+    let sub = proj.join("sub");
+    let target = base.join("worktrees/topic");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let link = proj.join("current");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    // Start via `/.../proj/sub/../current` — alias `/.../proj/current` must work for write/edit.
+    let jail = WorkspaceJail::new(sub.join("../current")).unwrap();
+    let srv = WorkerMcpServer::new(jail);
+    let alias_note = link.join("note.txt");
+    let (_, w) = srv
+        .handle_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "write_file",
+                "arguments": { "path": alias_note.to_str().unwrap(), "content": "hello v1" }
+            }
+        }))
+        .await;
+    assert_eq!(
+        w["result"]["isError"],
+        json!(false),
+        "write via alias failed: {w}"
+    );
+    let (_, e) = srv
+        .handle_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "edit_file",
+                "arguments": { "path": alias_note.to_str().unwrap(), "target": "v1", "replacement": "v2" }
+            }
+        }))
+        .await;
+    assert_eq!(
+        e["result"]["isError"],
+        json!(false),
+        "edit via alias failed: {e}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("note.txt")).unwrap(),
+        "hello v2"
+    );
+}
