@@ -176,16 +176,23 @@ impl WorkspaceJail {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
 
-        let _checked = self.join_checked(raw)?;
-        let rel = Path::new(raw);
+        let checked = self.join_checked(raw)?;
         if raw.ends_with('/')
             || raw.ends_with(std::path::MAIN_SEPARATOR)
             || raw == "."
             || raw.ends_with("/.")
-            || rel.file_name().is_none()
+            || Path::new(raw).file_name().is_none()
         {
             return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
         }
+        if Path::new(raw).is_absolute()
+            && fs::symlink_metadata(Path::new(raw)).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
+        }
+        let rel = checked
+            .strip_prefix(&self.root)
+            .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {raw}")))?;
         let components: Vec<std::ffi::OsString> = rel
             .components()
             .filter_map(|c| match c {
@@ -259,28 +266,31 @@ impl WorkspaceJail {
 
         let file_c = CString::new(file_os.as_bytes())
             .map_err(|_| HarnessError::Workspace("invalid NUL in filename".into()))?;
-        let mut existing_mode: libc::mode_t = 0o644;
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `dir_fd` is live, `file_c` is NUL-terminated, `st` is valid writable storage for `libc::stat`.
-        if unsafe {
+        let mut existing_mode: Option<libc::mode_t> = None;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir_fd` is live, `file_c` is NUL-terminated, and `st.as_mut_ptr()` points to writable storage for `libc::stat`.
+        let stat_rc = unsafe {
             libc::fstatat(
                 dir_fd.as_raw_fd(),
                 file_c.as_ptr(),
-                &mut st,
+                st.as_mut_ptr(),
                 libc::AT_SYMLINK_NOFOLLOW,
             )
-        } == 0
-        {
+        };
+        if stat_rc == 0 {
+            // SAFETY: `fstatat` returned 0, so it initialized the `libc::stat` value in `st`.
+            let st = unsafe { st.assume_init() };
             if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
                 return Err(HarnessError::Workspace(format!("not_a_file: {raw}")));
             }
-            existing_mode = st.st_mode & 0o777;
+            existing_mode = Some(st.st_mode & 0o777);
         } else {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::ENOENT) {
                 return Err(err.into());
             }
         }
+        let create_mode: libc::mode_t = existing_mode.unwrap_or(0o666);
 
         let mut tmp_file_and_name = None;
         for _ in 0..64 {
@@ -297,7 +307,7 @@ impl WorkspaceJail {
                         | libc::O_EXCL
                         | libc::O_NOFOLLOW
                         | libc::O_CLOEXEC,
-                    existing_mode as libc::c_uint,
+                    create_mode as libc::c_uint,
                 )
             };
             if fd >= 0 {
@@ -334,7 +344,10 @@ impl WorkspaceJail {
         };
         file.write_all(bytes)?;
         file.sync_all()?;
-        let _ = file.set_permissions(fs::Permissions::from_mode(existing_mode as u32));
+        if let Some(mode) = existing_mode {
+            #[allow(clippy::unnecessary_cast)] // libc::mode_t is u16 on macOS, u32 on Linux
+            file.set_permissions(fs::Permissions::from_mode(mode as u32))?;
+        }
         drop(file);
 
         let name_ref = guard.name.as_ref().expect("tmp name alive");

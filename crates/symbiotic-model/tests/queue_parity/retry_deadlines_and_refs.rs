@@ -123,6 +123,7 @@ impl QueueBackend for ReferenceIds {
             .complete(&self.stored_id(item_id), worker_id)
             .await
     }
+    forward_fenced_to_inner!(stored_id);
     async fn fail(
         &self,
         item_id: &QueueItemId,

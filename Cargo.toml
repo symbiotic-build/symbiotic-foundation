@@ -36,9 +36,9 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
-# Aligned with the symbiotic runtime (0.37 / libsqlite3-sys 0.35) so a single
-# `links = "sqlite3"` native lib exists when the memory kit + foundation are
-# path-linked into the runtime. Storage scope follows
+# Upgraded to rusqlite 0.44 / libsqlite3-sys 0.41 to clear CVE-2026-119375;
+# symbiotic-runtime (`Cargo.toml:71`) still pins 0.37 and must be aligned
+# before path-linking into the runtime. Storage scope follows
 # docs/architecture/boundary.md#storage-and-credentials.
 rusqlite = { version = "0.44", default-features = false, features = ["cache", "bundled", "chrono", "serde_json"] }
 serde = { version = "1", features = ["derive"] }

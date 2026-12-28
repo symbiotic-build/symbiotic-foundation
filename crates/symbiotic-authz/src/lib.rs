@@ -845,17 +845,47 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(4)]
     fn prove_half_open_expiry_window_exact() {
+        let tenant = TenantId("t".into());
+        let target = Identifier("s".into());
+        let rev = GrantRevision(NonZeroU64::new(1).unwrap());
         let issued: u64 = kani::any();
         let expires: u64 = kani::any();
         let now: u64 = kani::any();
         kani::assume(issued > 0 && expires > issued);
-        let active = now >= issued && now < expires;
-        let not_yet = now < issued;
-        let expired = now >= expires;
-        kani::assert(
-            (active as u8) + (not_yet as u8) + (expired as u8) == 1,
-            "window states must partition all u64 timestamps",
+        let approval = Approval::new(
+            Identifier("a".into()),
+            tenant.clone(),
+            Environment::Production,
+            Principal::User(Identifier("u".into())),
+            PrivilegedAction::SecretRotation,
+            target.clone(),
+            rev,
+            issued,
+            expires,
+        )
+        .unwrap();
+        let res = approval.verify(
+            &tenant,
+            Environment::Production,
+            PrivilegedAction::SecretRotation,
+            &target,
+            rev,
+            now,
         );
+        if now < issued {
+            kani::assert(
+                matches!(res, Err(AuthzError::ApprovalNotYetActive)),
+                "now < issued must return ApprovalNotYetActive",
+            );
+        } else if now >= expires {
+            kani::assert(
+                matches!(res, Err(AuthzError::ApprovalExpired)),
+                "now >= expires must return ApprovalExpired",
+            );
+        } else {
+            kani::assert(res.is_ok(), "issued <= now < expires must verify ok");
+        }
     }
 }

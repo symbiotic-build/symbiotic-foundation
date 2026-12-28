@@ -53,7 +53,7 @@
 
 | Crate / Harness | Result | Solver Time | What Is Proved |
 |---|---|---:|---|
-| `symbiotic-authz::kani_proofs::prove_half_open_expiry_window_exact` | **SUCCESS** | `0.024 s` | Half-open `[issued, expires)` partitions all `u64` timestamps exactly. |
+| `symbiotic-authz::kani_proofs::prove_half_open_expiry_window_exact` | **SUCCESS** | `2.397 s` | Calls `Approval::verify` directly over all `u64` `(issued, expires, now)` triples with `0 < issued < expires`. |
 | `symbiotic-authz::kani_proofs::prove_grant_revision_next_no_wrap` | **SUCCESS** | `0.122 s` | `GrantRevision::next` increments by 1 and rejects only `u64::MAX`. |
 | `symbiotic-core::retry::kani_proofs::prove_backoff_ms_bounded_and_panic_free` | **SUCCESS** | `0.377 s` | Total panic freedom and exact `[max(base, 1), max(30_000, max(base, 1))]` bound. |
 | `symbiotic-core::retry::kani_proofs::prove_delay_ms_clamped_and_rejects_max_jitter` | **SUCCESS** | `0.269 s` | Exact `1..=120_000 ms` clamp and `u64::MAX` jitter refusal. |
@@ -73,7 +73,7 @@
 - `cargo fmt --all -- --check`: **PASS**
 - `cargo audit -f Cargo.lock`: **`0` vulnerabilities, `0` unsound, `0` yanked** (1 allowed warning: `chrono 0.4.45` unmaintained)
 - Public leak scans (`check_public_infra_leaks.py --tree .` & `scan_secret_leaks.py --tree .`): **`0` / `0` findings**
-- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **0 warnings** (MSRV `1.89` clean)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **0 warnings** (verified on `nightly-2026-10-25` with inherited `rust-version = "1.89"`; note `symbiotic-portability` declares `rust-version = "1.93"`, and a standalone `1.89` compiler run has not yet been executed)
 - `cargo clippy -p symbiotic-model --no-default-features --locked -- -D warnings`: **0 warnings**
 - `cargo test --workspace --locked`: **83 suites, `1,300` passed, `0` failed, `1` ignored** (all crates including `symbiotic-credential-process` passed cleanly in one run)
 - `cargo kani` (`authz`, `core`, `egress`): **`5/5` verified**
@@ -89,7 +89,8 @@
 
 ## 6. Honest Notes & Open Items Before Public Release
 
-- **`symbiotic-runtime` `rusqlite` alignment:** `/Users/k/p/symbiotic-runtime/Cargo.toml:71` still pins `rusqlite = "0.37"` (`bundled-sqlcipher`) — align to `0.44` before linking `symbiotic-queue-sqlite` into `symbiotic-runtime` (`links = "sqlite3"`).
+- **`symbiotic-runtime` `rusqlite` alignment:** `symbiotic-runtime/Cargo.toml:71` still pins `rusqlite = "0.37"` (`bundled-sqlcipher`) — align to `0.44` before linking `symbiotic-queue-sqlite` into `symbiotic-runtime` (`links = "sqlite3"`).
 - **Transient macOS XNU `bind_path` test flake under heavy load:** `symbiotic-credential-process`'s `supervision_concurrent_binders_preserve_the_winning_stale_socket_replacement` failed once in parallel load (round 9, `0` winners) and passed all 512 rounds (`0.34 s`) when re-run individually. `server::bind_path` intentionally fails closed on any non-`ECONNREFUSED` `connect()` error.
-- **No push/PR/publish performed:** All F0–F3 commits remain local on `oss-hardening` awaiting operator sign-off before pushing, opening a PR, or publishing Tier-0/1 to crates.io.
+- **Review & release status:** In review under PR `#290` (`oss-hardening`); no crates.io publishing performed.
+- **In-workspace symlinks on write/edit:** `WorkspaceJail::write_file_confined` refuses symlink components (`O_NOFOLLOW`) to fail closed against symlink-swap escapes, while reads still resolve links staying inside `root`. Revisit only if internal-symlink writes are explicitly required.
 - **Deferred:** `symbiotic-core` `decision.rs`/`event.rs` field-level doc comments (deferred to avoid altering `schemars` JSON schemas until a versioned schema bump); `cargo-mutants` on `symbiotic-credential-process` `validate_route` and killing the 17 remaining `memory.rs` mutants.

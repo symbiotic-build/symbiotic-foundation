@@ -703,14 +703,14 @@ pub async fn failure_without_retry_deadline_stops_with_attempts_remaining(
 pub async fn fenced_methods_reject_stale_attempt_for_same_worker(queue: Arc<dyn QueueBackend>) {
     let item = queue.enqueue(request("fenced")).await.unwrap().item;
     let first = queue
-        .claim_item(&item.item_id, "worker", 2, None)
+        .claim_item(&item.item_id, "worker", 1, None)
         .await
         .unwrap()
         .expect("claimed as attempt 1");
     assert_eq!(first.attempt, 1);
 
-    // Advance past lease expiry so the same worker reclaims as attempt 2.
-    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    // Wait past lease expiry using a timer that works in both paused- and normal-clock modes.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     assert_eq!(queue.reclaim_expired_leases(&queue_id()).await.unwrap(), 1);
     let second = queue
         .claim_item(&item.item_id, "worker", 10, None)
@@ -744,7 +744,7 @@ pub async fn fenced_methods_reject_stale_attempt_for_same_worker(queue: Arc<dyn 
         Err(QueueError::LeaseMismatch(_))
     ));
 
-    // Current attempt 2 succeeds.
+    // Current attempt 2 succeeds for heartbeat and complete.
     queue
         .heartbeat_fenced(&item.item_id, "worker", 2, 10)
         .await
@@ -755,6 +755,32 @@ pub async fn fenced_methods_reject_stale_attempt_for_same_worker(queue: Arc<dyn 
         .unwrap();
     let done = queue.get_item(&item.item_id).await.unwrap().unwrap();
     assert_eq!(done.status, QueueStatus::Succeeded);
+
+    let item2 = queue.enqueue(request("fenced-fail")).await.unwrap().item;
+    let c = queue
+        .claim_item(&item2.item_id, "worker", 10, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let f = Failure {
+        error: symbiotic_core::DiagnosticCode::QueueFailure,
+        error_class: Some(symbiotic_core::FailureClass::Queue),
+        run_after: Some(queue.now() + chrono::Duration::seconds(1)),
+    };
+    let out = queue
+        .fail_with_fenced(&item2.item_id, "worker", c.attempt, f)
+        .await
+        .unwrap();
+    assert!(matches!(out, FailOutcome::RetryScheduled));
+    assert_eq!(
+        queue
+            .get_item(&item2.item_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        QueueStatus::Failed
+    );
 }
 
 /// A cooldown extension accepted before a claim must keep both claim APIs pending.

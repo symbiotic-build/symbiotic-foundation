@@ -127,12 +127,33 @@ where
     ) -> Result<(), QueueError> {
         self.backend.heartbeat(id, worker, lease).await
     }
+    async fn heartbeat_fenced(
+        &self,
+        id: &symbiotic_core::QueueItemId,
+        worker: &str,
+        expected_attempt: u32,
+        lease: u64,
+    ) -> Result<(), QueueError> {
+        self.backend
+            .heartbeat_fenced(id, worker, expected_attempt, lease)
+            .await
+    }
     async fn complete(
         &self,
         id: &symbiotic_core::QueueItemId,
         worker: &str,
     ) -> Result<(), QueueError> {
         self.backend.complete(id, worker).await
+    }
+    async fn complete_fenced(
+        &self,
+        id: &symbiotic_core::QueueItemId,
+        worker: &str,
+        expected_attempt: u32,
+    ) -> Result<(), QueueError> {
+        self.backend
+            .complete_fenced(id, worker, expected_attempt)
+            .await
     }
     async fn fail(
         &self,
@@ -150,6 +171,17 @@ where
         failure: Failure,
     ) -> Result<FailOutcome, QueueError> {
         self.backend.fail_with(id, worker, failure).await
+    }
+    async fn fail_with_fenced(
+        &self,
+        id: &symbiotic_core::QueueItemId,
+        worker: &str,
+        expected_attempt: u32,
+        failure: Failure,
+    ) -> Result<FailOutcome, QueueError> {
+        self.backend
+            .fail_with_fenced(id, worker, expected_attempt, failure)
+            .await
     }
     async fn reclaim_expired_leases(
         &self,

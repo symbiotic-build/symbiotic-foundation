@@ -120,6 +120,32 @@ async fn write_and_edit_file_replace_atomically_and_preserve_permissions() {
         let _ = fs::remove_file(locked.join("probe"));
     }
 
+    // Absolute write/edit targets the exact path (no root nesting) and respects umask.
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let abs_target = root.join("abs-notes.txt");
+    let abs_str = abs_target.to_string_lossy().into_owned();
+    let (_, aw) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"write_file","arguments":{"path":abs_str,"content":"hello world"}}})).await;
+    assert_eq!(aw["result"]["isError"], json!(false), "{aw}");
+    assert_eq!(fs::read_to_string(&abs_target).unwrap(), "hello world");
+    #[cfg(unix)]
+    {
+        let probe = root.join("umask-probe.txt");
+        fs::write(&probe, "p").unwrap();
+        assert_eq!(
+            fs::metadata(&abs_target).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&probe).unwrap().permissions().mode() & 0o777
+        );
+    }
+    let (_, ae) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"edit_file","arguments":{"path":abs_str,"target":"world","replacement":"rust"}}})).await;
+    assert_eq!(ae["result"]["isError"], json!(false), "{ae}");
+    assert_eq!(fs::read_to_string(&abs_target).unwrap(), "hello rust");
+    assert!(
+        !root
+            .join(root.file_name().unwrap())
+            .join("abs-notes.txt")
+            .exists()
+    );
+
     for entry in fs::read_dir(dir.path()).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(

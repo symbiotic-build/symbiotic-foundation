@@ -278,6 +278,7 @@ impl QueueBackend for EvictsOnce {
     async fn complete(&self, item_id: &QueueItemId, worker_id: &str) -> Result<(), QueueError> {
         self.inner.complete(item_id, worker_id).await
     }
+    forward_fenced_to_inner!();
     async fn fail(
         &self,
         item_id: &QueueItemId,
@@ -629,6 +630,7 @@ impl QueueBackend for PausesOneEnqueue {
     async fn complete(&self, item_id: &QueueItemId, worker_id: &str) -> Result<(), QueueError> {
         self.inner.complete(item_id, worker_id).await
     }
+    forward_fenced_to_inner!();
     async fn fail(
         &self,
         item_id: &QueueItemId,

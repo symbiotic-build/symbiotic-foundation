@@ -223,21 +223,17 @@ pub trait QueueBackend: Send + Sync {
         &self,
         item_id: &QueueItemId,
         worker_id: &str,
-        _expected_attempt: u32,
+        expected_attempt: u32,
         lease_seconds: u64,
-    ) -> Result<(), QueueError> {
-        self.heartbeat(item_id, worker_id, lease_seconds).await
-    }
+    ) -> Result<(), QueueError>;
     async fn complete(&self, item_id: &QueueItemId, worker_id: &str) -> Result<(), QueueError>;
     /// Mark an item succeeded only while `worker_id` still holds `expected_attempt`.
     async fn complete_fenced(
         &self,
         item_id: &QueueItemId,
         worker_id: &str,
-        _expected_attempt: u32,
-    ) -> Result<(), QueueError> {
-        self.complete(item_id, worker_id).await
-    }
+        expected_attempt: u32,
+    ) -> Result<(), QueueError>;
     async fn fail(
         &self,
         item_id: &QueueItemId,
@@ -259,11 +255,9 @@ pub trait QueueBackend: Send + Sync {
         &self,
         item_id: &QueueItemId,
         worker_id: &str,
-        _expected_attempt: u32,
+        expected_attempt: u32,
         failure: Failure,
-    ) -> Result<FailOutcome, QueueError> {
-        self.fail_with(item_id, worker_id, failure).await
-    }
+    ) -> Result<FailOutcome, QueueError>;
     /// Return items whose lease expired to `Failed`, or to `Dead` when that
     /// lease was their last allowed attempt.
     async fn reclaim_expired_leases(&self, queue_id: &QueueId) -> Result<usize, QueueError>;
