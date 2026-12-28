@@ -82,46 +82,38 @@ pub type Result<T> = std::result::Result<T, HarnessError>;
 #[derive(Clone, Debug)]
 pub struct WorkspaceJail {
     root: PathBuf,
-    raw_root: PathBuf,
+    raw_root: Option<PathBuf>,
 }
 
 impl WorkspaceJail {
     /// Open a jail rooted at `root` (canonicalized at construction time).
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         let input = root.as_ref();
-        let abs_root = if input.is_absolute() {
-            input.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| HarnessError::Workspace(format!("workspace_cwd_invalid: {e}")))?
-                .join(input)
-        };
-        let raw_root = Self::normalize_lexical(&abs_root);
-        let canon = fs::canonicalize(&raw_root)
+        // Resolve the supplied path on the filesystem FIRST so symlinks before `..`
+        // (e.g. `current/..`) follow the OS target instead of lexical collapse.
+        let canon = fs::canonicalize(input)
             .map_err(|e| HarnessError::Workspace(format!("workspace_root_invalid: {e}")))?;
         if !canon.is_dir() {
             return Err(HarnessError::Workspace(
                 "workspace_root_not_directory".into(),
             ));
         }
+        let raw_root = if input.components().any(|c| matches!(c, Component::ParentDir)) {
+            None
+        } else {
+            let abs = if input.is_absolute() {
+                input.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| HarnessError::Workspace(format!("workspace_cwd_invalid: {e}")))?
+                    .join(input)
+            };
+            Some(abs)
+        };
         Ok(Self {
             root: canon,
             raw_root,
         })
-    }
-
-    fn normalize_lexical(path: &Path) -> PathBuf {
-        let mut out = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
     }
 
     /// Canonicalized workspace root path.
@@ -218,7 +210,12 @@ impl WorkspaceJail {
         let rel = if raw_path.is_absolute() {
             raw_path
                 .strip_prefix(&self.root)
-                .or_else(|_| raw_path.strip_prefix(&self.raw_root))
+                .or_else(|_| {
+                    self.raw_root
+                        .as_deref()
+                        .ok_or(())
+                        .and_then(|r| raw_path.strip_prefix(r).map_err(|_| ()))
+                })
                 .map_err(|_| HarnessError::Workspace(format!("path_escapes_workspace: {raw}")))?
         } else {
             raw_path
@@ -420,7 +417,11 @@ impl WorkspaceJail {
             } else {
                 p.to_path_buf()
             };
-            if !canon_or_lex.starts_with(&self.root) && !canon_or_lex.starts_with(&self.raw_root) {
+            let within_alias = self
+                .raw_root
+                .as_deref()
+                .is_some_and(|r| canon_or_lex.starts_with(r));
+            if !canon_or_lex.starts_with(&self.root) && !within_alias {
                 return Err(HarnessError::Workspace(format!(
                     "path_escapes_workspace: {raw}"
                 )));

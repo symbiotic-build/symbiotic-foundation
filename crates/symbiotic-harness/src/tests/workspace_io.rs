@@ -207,6 +207,29 @@ async fn write_and_edit_file_handle_absolute_paths_and_refuse_symlinked_parents(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn workspace_jail_resolves_parent_after_symlink_without_lexical_collapse() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let proj = root.join("proj");
+    let worktrees = root.join("worktrees");
+    let topic = worktrees.join("topic");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&topic).unwrap();
+    fs::write(proj.join("note.txt"), "keep").unwrap();
+    std::os::unix::fs::symlink(&topic, proj.join("current")).unwrap();
+
+    let srv = WorkerMcpServer::new(WorkspaceJail::new(proj.join("current/..")).unwrap());
+    let (_, w) = srv.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"note.txt","content":"inside"}}})).await;
+    assert_eq!(w["result"]["isError"], json!(false), "{w}");
+    assert_eq!(
+        fs::read_to_string(worktrees.join("note.txt")).unwrap(),
+        "inside"
+    );
+    assert_eq!(fs::read_to_string(proj.join("note.txt")).unwrap(), "keep");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn write_file_respects_restrictive_umask_in_isolated_process() {
     use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("SYMBIOTIC_HARNESS_UMASK_CHILD").is_some() {
