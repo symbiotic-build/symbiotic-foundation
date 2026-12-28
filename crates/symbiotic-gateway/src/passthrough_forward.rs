@@ -515,13 +515,15 @@ impl Passthrough {
         {
             rule.action = RetryAction::Fail;
         }
-        route
-            .retries
-            .failures
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                Some(n.saturating_add(1))
-            })
-            .map_err(|_| GatewayError::StateUnavailable)?;
+        let mut cur = route.retries.failures.load(Ordering::Acquire);
+        while let Err(next) = route.retries.failures.compare_exchange_weak(
+            cur,
+            cur.saturating_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            cur = next;
+        }
         if rule.action != RetryAction::Fail {
             let mut health = route
                 .health
