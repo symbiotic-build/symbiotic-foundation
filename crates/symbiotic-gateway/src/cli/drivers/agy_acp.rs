@@ -632,6 +632,11 @@ fn pick_permission_option(params: &Value, allowed: bool) -> String {
 }
 
 /// Parse ACP `turnUsage` or `result.usage` camelCase token metrics while preserving raw presence.
+///
+/// In Antigravity ACP, `turnUsage` and `result.usage` are cumulative across turns, `outputTokens`
+/// already includes `thoughtTokens`, and `inputTokens` excludes `cachedReadTokens` and
+/// `cachedWriteTokens`. Normalized [`CliUsage`] follows `symbiotic-core-service`'s contract where
+/// `input_tokens` includes cached/cache-write tokens and `output_tokens` includes reasoning tokens.
 pub fn parse_acp_usage(val: &Value) -> Option<(UsageReport, CliUsage)> {
     if !val.is_object() {
         return None;
@@ -647,14 +652,24 @@ pub fn parse_acp_usage(val: &Value) -> Option<(UsageReport, CliUsage)> {
     let cache_read = cache_read_opt.unwrap_or(0);
     let cache_write = cache_write_opt.unwrap_or(0);
     let thought = thought_opt.unwrap_or(0);
+    let total_input_opt = match (input_opt, cache_read_opt, cache_write_opt) {
+        (None, None, None) => None,
+        _ => Some(input.saturating_add(cache_read).saturating_add(cache_write)),
+    };
+    let total_output_opt = match (output_opt, thought_opt) {
+        (None, None) => None,
+        (Some(out), Some(th)) => Some(out.max(th)),
+        (Some(out), None) => Some(out),
+        (None, Some(th)) => Some(th),
+    };
     let total = val
         .get("totalTokens")
         .and_then(Value::as_u64)
-        .unwrap_or(input + output + cache_read + cache_write + thought);
-    let total_output_opt = match (output_opt, thought_opt) {
-        (None, None) => None,
-        _ => Some(output + thought),
-    };
+        .unwrap_or_else(|| {
+            total_input_opt
+                .unwrap_or(0)
+                .saturating_add(total_output_opt.unwrap_or(0))
+        });
     Some((
         UsageReport {
             input_tokens: input,
@@ -670,7 +685,7 @@ pub fn parse_acp_usage(val: &Value) -> Option<(UsageReport, CliUsage)> {
         },
         CliUsage {
             raw_provider: val.clone(),
-            input_tokens: input_opt,
+            input_tokens: total_input_opt,
             cached_input_tokens: cache_read_opt,
             cache_write_tokens: cache_write_opt,
             output_tokens: total_output_opt,
@@ -752,9 +767,10 @@ while IFS= read -r line; do
       IFS= read -r resp2
       printf '%s\n' "$resp2" >> "{log}"
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"hello "}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update","_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":12,"cachedReadTokens":3,"outputTokens":5,"thoughtTokens":3,"totalTokens":20}}}}}}}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"worker"}}}}}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update","_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":12,"outputTokens":5,"thoughtTokens":3,"totalTokens":20}}}}}}}}}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":12,"outputTokens":5,"thoughtTokens":3,"totalTokens":20}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update","_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":24,"cachedReadTokens":6,"outputTokens":11,"thoughtTokens":7}}}}}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":24,"cachedReadTokens":6,"outputTokens":11,"thoughtTokens":7}}}}}}'
       ;;
   esac
 done
@@ -795,14 +811,16 @@ done
 
         assert_eq!(outcome.status, "success");
         assert_eq!(outcome.response, "hello worker");
-        assert_eq!(outcome.usage.input_tokens, 12);
-        assert_eq!(outcome.usage.output_tokens, 5);
-        assert_eq!(outcome.usage.thinking_tokens, 3);
-        assert_eq!(outcome.usage.total_tokens, 20);
-        assert_eq!(outcome.cli_usage.input_tokens, Some(12));
-        assert_eq!(outcome.cli_usage.output_tokens, Some(8));
-        assert_eq!(outcome.cli_usage.reasoning_tokens, Some(3));
-        assert_eq!(outcome.cli_usage.raw_provider["outputTokens"], 5);
+        assert_eq!(outcome.usage.input_tokens, 24);
+        assert_eq!(outcome.usage.cache_read_tokens, 6);
+        assert_eq!(outcome.usage.output_tokens, 11);
+        assert_eq!(outcome.usage.thinking_tokens, 7);
+        assert_eq!(outcome.usage.total_tokens, 41);
+        assert_eq!(outcome.cli_usage.input_tokens, Some(30));
+        assert_eq!(outcome.cli_usage.cached_input_tokens, Some(6));
+        assert_eq!(outcome.cli_usage.output_tokens, Some(11));
+        assert_eq!(outcome.cli_usage.reasoning_tokens, Some(7));
+        assert_eq!(outcome.cli_usage.raw_provider["outputTokens"], 11);
 
         let perms = std::fs::read_to_string(&log_perm).unwrap();
         let mut lines = perms.lines();
@@ -810,12 +828,59 @@ done
         assert!(lines.next().unwrap().contains("allow_once"));
 
         let mut saw_text = String::new();
+        let mut streamed_usage = Vec::new();
         while let Ok(frame) = rx.try_recv() {
-            if let crate::cli::OutboundFrame::Frame(ServerFrame::TextDelta { text }) = frame {
-                saw_text.push_str(&text);
+            match frame {
+                crate::cli::OutboundFrame::Frame(ServerFrame::TextDelta { text }) => {
+                    saw_text.push_str(&text);
+                }
+                crate::cli::OutboundFrame::Frame(ServerFrame::Usage(u)) => {
+                    streamed_usage.push((
+                        u.input_tokens,
+                        u.cache_read_tokens,
+                        u.output_tokens,
+                        u.thinking_tokens,
+                        u.total_tokens,
+                    ));
+                }
+                _ => {}
             }
         }
         assert_eq!(saw_text, "hello worker");
+        assert_eq!(streamed_usage, vec![(12, 3, 5, 3, 20), (24, 6, 11, 7, 41)]);
+    }
+
+    #[test]
+    fn parse_acp_usage_does_not_double_count_thought_tokens_and_includes_cached_input() {
+        // ACP `outputTokens` already includes `thoughtTokens`, and `inputTokens` excludes cached
+        // reads/writes. Neither `CliUsage.output_tokens` nor the fallback `total_tokens` may add
+        // `thoughtTokens` on top of `outputTokens`.
+        let (usage, cli) = parse_acp_usage(&json!({
+            "inputTokens": 100,
+            "cachedReadTokens": 40,
+            "cachedWriteTokens": 10,
+            "outputTokens": 50,
+            "thoughtTokens": 30
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.cache_read_tokens, 40);
+        assert_eq!(usage.cache_creation_tokens, 10);
+        assert_eq!(usage.output_tokens, 50);
+        assert_eq!(usage.thinking_tokens, 30);
+        assert_eq!(usage.total_tokens, 200);
+        assert_eq!(cli.input_tokens, Some(150));
+        assert_eq!(cli.cached_input_tokens, Some(40));
+        assert_eq!(cli.cache_write_tokens, Some(10));
+        assert_eq!(cli.output_tokens, Some(50));
+        assert_eq!(cli.reasoning_tokens, Some(30));
+
+        // Partial update with only `thoughtTokens` still populates output/reasoning without panic.
+        let (thought_only, thought_cli) = parse_acp_usage(&json!({ "thoughtTokens": 12 })).unwrap();
+        assert_eq!(thought_only.total_tokens, 12);
+        assert_eq!(thought_cli.output_tokens, Some(12));
+        assert_eq!(thought_cli.reasoning_tokens, Some(12));
+        assert_eq!(thought_cli.input_tokens, None);
     }
 
     #[tokio::test]
