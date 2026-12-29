@@ -172,6 +172,7 @@ pub(crate) async fn run(
     };
     let mut cli_usage = CliUsage::default();
     let mut full_response = String::new();
+    let mut response_truncated = false;
 
     let init_id = alloc_id(&mut next_id);
     send_rpc_request(
@@ -190,6 +191,7 @@ pub(crate) async fn run(
         &mut cli_usage,
         &latest_usage,
         &mut full_response,
+        &mut response_truncated,
         &mut cancel,
     )
     .await?;
@@ -238,6 +240,7 @@ pub(crate) async fn run(
         &mut cli_usage,
         &latest_usage,
         &mut full_response,
+        &mut response_truncated,
         &mut cancel,
     )
     .await?;
@@ -266,6 +269,7 @@ pub(crate) async fn run(
             &mut cli_usage,
             &latest_usage,
             &mut full_response,
+            &mut response_truncated,
             &mut cancel,
         )
         .await?;
@@ -291,6 +295,7 @@ pub(crate) async fn run(
         &mut cli_usage,
         &latest_usage,
         &mut full_response,
+        &mut response_truncated,
         &mut cancel,
     )
     .await?;
@@ -303,7 +308,7 @@ pub(crate) async fn run(
     if full_response.is_empty()
         && let Some(text) = prompt_res.get("response").and_then(Value::as_str)
     {
-        full_response.push_str(text);
+        push_bounded_text(&mut full_response, text, &mut response_truncated);
     }
     usage.duration_ms = started.elapsed().as_millis() as u64;
 
@@ -517,6 +522,7 @@ async fn wait_for_response(
     cli_usage: &mut CliUsage,
     latest_usage: &LatestUsage,
     full_response: &mut String,
+    response_truncated: &mut bool,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Value, String> {
     loop {
@@ -538,7 +544,7 @@ async fn wait_for_response(
             AcpLineEvent::Ignore => {}
             AcpLineEvent::Response(res) => return res,
             AcpLineEvent::UpdateText(text) => {
-                push_bounded_text(full_response, &text)?;
+                push_bounded_text(full_response, &text, response_truncated);
                 send_or_cancel(tx, ServerFrame::TextDelta { text }, cancel).await?;
             }
             AcpLineEvent::UpdateTool { name, status } => {

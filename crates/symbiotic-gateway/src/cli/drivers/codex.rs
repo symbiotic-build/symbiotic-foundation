@@ -204,6 +204,7 @@ pub(crate) async fn run(
     let mut reader = BufReader::new(stdout);
 
     let mut full_response = String::new();
+    let mut response_truncated = false;
     let mut usage = UsageReport {
         cost_basis: "token_only_oauth".into(),
         num_turns: 1,
@@ -229,9 +230,9 @@ pub(crate) async fn run(
         match parse_stream_line(&line) {
             Some(CodexEvent::MessageText(text)) => {
                 if !full_response.is_empty() {
-                    push_bounded_text(&mut full_response, "\n")?;
+                    push_bounded_text(&mut full_response, "\n", &mut response_truncated);
                 }
-                push_bounded_text(&mut full_response, &text)?;
+                push_bounded_text(&mut full_response, &text, &mut response_truncated);
                 let _ = tx.send(ServerFrame::TextDelta { text }).await;
             }
             Some(CodexEvent::ToolEvent { name, status }) => {

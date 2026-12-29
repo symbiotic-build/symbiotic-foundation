@@ -213,39 +213,100 @@ pub(crate) const MAX_CLI_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum aggregate model response text buffered in memory per invocation (G-02).
 pub(crate) const MAX_CLI_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Read a single `\n`-terminated UTF-8 line from `reader`, failing if it exceeds `max_bytes`.
+/// Notice appended once when the gateway caps its in-memory response buffer (`G-02`).
+pub(crate) const CLI_RESPONSE_TRUNCATED_NOTICE: &str =
+    "\n[gateway: response truncated at 8 MiB; live deltas continued]";
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Discard the remainder of an oversized line up to and including `\n` (or EOF),
+/// returning the total discarded payload bytes (excluding `\n`) without allocating.
+async fn drain_oversized_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    already_seen: usize,
+) -> std::result::Result<usize, String> {
+    let mut discarded = already_seen;
+    loop {
+        let avail = reader.fill_buf().await.map_err(|e| e.to_string())?;
+        if avail.is_empty() {
+            return Ok(discarded);
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            discarded = discarded.saturating_add(pos);
+            reader.consume(pos + 1);
+            return Ok(discarded);
+        }
+        let len = avail.len();
+        discarded = discarded.saturating_add(len);
+        reader.consume(len);
+    }
+}
+
+/// Read the next `\n`-terminated UTF-8 line from `reader` within `max_bytes`.
+///
+/// If a single line exceeds `max_bytes`, drain and discard only that line up to `\n` (or EOF),
+/// emit a bounded warning without line contents, and continue reading subsequent lines so gateway
+/// RAM stays strictly bounded without aborting healthy runs (`G-02`).
 pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> std::result::Result<Option<String>, String> {
-    let mut buf = Vec::new();
-    loop {
-        let avail = reader.fill_buf().await.map_err(|e| e.to_string())?;
-        if avail.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
+    'next_line: loop {
+        let mut buf = Vec::new();
+        loop {
+            let avail = reader.fill_buf().await.map_err(|e| e.to_string())?;
+            if avail.is_empty() {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
             }
-            break;
-        }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            if buf.len().saturating_add(pos) > max_bytes {
-                return Err(format!("cli_line_too_large: exceeded {max_bytes} bytes"));
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                if buf.len().saturating_add(pos) > max_bytes {
+                    let discarded = buf.len().saturating_add(pos);
+                    drop(buf);
+                    reader.consume(pos + 1);
+                    tracing::warn!(
+                        max_bytes,
+                        discarded_bytes = discarded,
+                        "cli stdout line exceeded cap; drained and skipped line"
+                    );
+                    continue 'next_line;
+                }
+                buf.extend_from_slice(&avail[..pos]);
+                reader.consume(pos + 1);
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                break;
             }
-            buf.extend_from_slice(&avail[..pos]);
-            reader.consume(pos + 1);
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
+            let len = avail.len();
+            if buf.len().saturating_add(len) > max_bytes {
+                let already = buf.len().saturating_add(len);
+                drop(buf);
+                reader.consume(len);
+                let discarded = drain_oversized_line(reader, already).await?;
+                tracing::warn!(
+                    max_bytes,
+                    discarded_bytes = discarded,
+                    "cli stdout line exceeded cap; drained and skipped line"
+                );
+                continue 'next_line;
             }
-            break;
+            buf.extend_from_slice(avail);
+            reader.consume(len);
         }
-        let len = avail.len();
-        if buf.len().saturating_add(len) > max_bytes {
-            return Err(format!("cli_line_too_large: exceeded {max_bytes} bytes"));
-        }
-        buf.extend_from_slice(avail);
-        reader.consume(len);
+        return String::from_utf8(buf).map(Some).map_err(|e| e.to_string());
     }
-    String::from_utf8(buf).map(Some).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -253,7 +314,7 @@ mod hardening_tests {
     use super::*;
 
     #[tokio::test]
-    async fn read_bounded_line_and_push_bounded_text_enforce_caps() {
+    async fn read_bounded_line_drains_oversized_lines_and_continues() {
         let mut ok_reader = tokio::io::BufReader::new(std::io::Cursor::new(b"hello\r\nworld\n"));
         assert_eq!(
             read_bounded_line(&mut ok_reader, 16)
@@ -271,21 +332,106 @@ mod hardening_tests {
         );
         assert_eq!(read_bounded_line(&mut ok_reader, 16).await.unwrap(), None);
 
-        let mut big_reader = tokio::io::BufReader::new(std::io::Cursor::new(vec![b'x'; 32]));
-        assert!(
-            read_bounded_line(&mut big_reader, 16)
+        // Multi-chunk oversized line with invalid UTF-8 followed by a valid line (small BufReader).
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"aaaaaaaaaaaaaaaaa");
+        stream.extend_from_slice(&[0xff, 0xfe]);
+        stream.extend_from_slice(b"bbbbbbbbbbbbbbbb\nvalid-next\n");
+        let mut multi_reader = tokio::io::BufReader::with_capacity(8, std::io::Cursor::new(stream));
+        assert_eq!(
+            read_bounded_line(&mut multi_reader, 16)
                 .await
-                .unwrap_err()
-                .contains("cli_line_too_large")
+                .unwrap()
+                .as_deref(),
+            Some("valid-next")
+        );
+        assert_eq!(
+            read_bounded_line(&mut multi_reader, 16).await.unwrap(),
+            None
         );
 
-        let mut buf = "a".repeat(MAX_CLI_RESPONSE_BYTES - 1);
-        assert!(push_bounded_text(&mut buf, "b").is_ok());
-        assert!(
-            push_bounded_text(&mut buf, "c")
-                .unwrap_err()
-                .contains("cli_response_too_large")
+        // Single-chunk oversized line followed by a valid line.
+        let mut single_chunk =
+            tokio::io::BufReader::new(std::io::Cursor::new(b"0123456789abcdefX\nok\n"));
+        assert_eq!(
+            read_bounded_line(&mut single_chunk, 16)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ok")
         );
+
+        // Oversized line ending at EOF without '\n' returns Ok(None) cleanly.
+        let mut eof_reader =
+            tokio::io::BufReader::with_capacity(8, std::io::Cursor::new(vec![b'x'; 40]));
+        assert_eq!(read_bounded_line(&mut eof_reader, 16).await.unwrap(), None);
+    }
+
+    #[test]
+    fn push_and_replace_bounded_text_truncate_on_utf8_boundary_with_single_notice() {
+        const NOTICE: &str = "\n[trunc]";
+        const LIMIT: usize = 16;
+
+        // Multibyte UTF-8 boundary: "é" is 2 bytes; 5 + 12 = 17 > 16, content_budget = 16 - 8 = 8.
+        let mut buf = "a".repeat(5);
+        let mut truncated = false;
+        push_bounded_text_with_limit(&mut buf, "éééééé", LIMIT, NOTICE, &mut truncated);
+        assert!(truncated);
+        assert!(buf.len() <= LIMIT);
+        assert_eq!(buf, "a".repeat(5) + "é\n[trunc]");
+
+        // Subsequent deltas (even tiny 1-byte ones) must not append after the notice or duplicate it.
+        push_bounded_text_with_limit(&mut buf, "z", LIMIT, NOTICE, &mut truncated);
+        push_bounded_text_with_limit(&mut buf, "more text", LIMIT, NOTICE, &mut truncated);
+        assert!(buf.len() <= LIMIT);
+        assert_eq!(buf.matches(NOTICE).count(), 1);
+        assert_eq!(buf, "a".repeat(5) + "é\n[trunc]");
+
+        // Model literally echoing the notice before any overflow must not prematurely freeze output.
+        let mut spoof = String::new();
+        let mut spoof_trunc = false;
+        push_bounded_text_with_limit(&mut spoof, NOTICE, 32, NOTICE, &mut spoof_trunc);
+        assert!(!spoof_trunc);
+        push_bounded_text_with_limit(&mut spoof, "tail", 32, NOTICE, &mut spoof_trunc);
+        assert!(!spoof_trunc);
+        assert_eq!(spoof, format!("{NOTICE}tail"));
+
+        // Buffer hitting exact cap then overflowing rolls back cleanly for the single notice.
+        let mut exact = "a".repeat(MAX_CLI_RESPONSE_BYTES - 1);
+        let mut exact_trunc = false;
+        push_bounded_text(&mut exact, "b", &mut exact_trunc);
+        assert!(!exact_trunc);
+        assert_eq!(exact.len(), MAX_CLI_RESPONSE_BYTES);
+        push_bounded_text(&mut exact, "c", &mut exact_trunc);
+        assert!(exact_trunc);
+        assert!(exact.len() <= MAX_CLI_RESPONSE_BYTES);
+        assert!(exact.ends_with(CLI_RESPONSE_TRUNCATED_NOTICE));
+        assert_eq!(exact.matches(CLI_RESPONSE_TRUNCATED_NOTICE).count(), 1);
+
+        // Final Result replacement truncates cleanly on a UTF-8 char boundary and sets flag.
+        let mut replaced = String::new();
+        let mut rep_trunc = false;
+        replace_bounded_text_with_limit(
+            &mut replaced,
+            "1234567é901234567".into(),
+            LIMIT,
+            NOTICE,
+            &mut rep_trunc,
+        );
+        assert!(rep_trunc);
+        assert!(replaced.len() <= LIMIT);
+        assert_eq!(replaced, "1234567\n[trunc]");
+
+        // Replacing with an in-bounds response resets the truncated flag.
+        replace_bounded_text_with_limit(
+            &mut replaced,
+            "short".into(),
+            LIMIT,
+            NOTICE,
+            &mut rep_trunc,
+        );
+        assert!(!rep_trunc);
+        assert_eq!(replaced, "short");
     }
 
     #[cfg(unix)]
@@ -337,15 +483,88 @@ mod hardening_tests {
     }
 }
 
-/// Append `text` onto `dst`, failing if aggregate buffered bytes would exceed `MAX_CLI_RESPONSE_BYTES`.
-pub(crate) fn push_bounded_text(dst: &mut String, text: &str) -> std::result::Result<(), String> {
-    if dst.len().saturating_add(text.len()) > MAX_CLI_RESPONSE_BYTES {
-        return Err(format!(
-            "cli_response_too_large: exceeded {MAX_CLI_RESPONSE_BYTES} bytes"
-        ));
+fn push_bounded_text_with_limit(
+    dst: &mut String,
+    text: &str,
+    max_bytes: usize,
+    notice: &str,
+    truncated: &mut bool,
+) {
+    if text.is_empty() || *truncated {
+        return;
     }
-    dst.push_str(text);
-    Ok(())
+    if dst.len().saturating_add(text.len()) <= max_bytes {
+        dst.push_str(text);
+        return;
+    }
+    let content_budget = max_bytes.saturating_sub(notice.len());
+    if dst.len() > content_budget {
+        let cut = floor_char_boundary(dst, content_budget);
+        dst.truncate(cut);
+    } else {
+        let remain = content_budget - dst.len();
+        let take = floor_char_boundary(text, remain);
+        dst.push_str(&text[..take]);
+    }
+    if notice.len() <= max_bytes {
+        dst.push_str(notice);
+    }
+    *truncated = true;
+    tracing::warn!(
+        max_bytes,
+        "cli response buffer exceeded cap; truncating buffered response while continuing live deltas"
+    );
+}
+
+/// Append `text` onto `dst`, capping buffered bytes at `MAX_CLI_RESPONSE_BYTES` on a UTF-8
+/// boundary with a single truncation notice so callers keep receiving live deltas (`G-02`).
+pub(crate) fn push_bounded_text(dst: &mut String, text: &str, truncated: &mut bool) {
+    push_bounded_text_with_limit(
+        dst,
+        text,
+        MAX_CLI_RESPONSE_BYTES,
+        CLI_RESPONSE_TRUNCATED_NOTICE,
+        truncated,
+    );
+}
+
+fn replace_bounded_text_with_limit(
+    dst: &mut String,
+    mut text: String,
+    max_bytes: usize,
+    notice: &str,
+    truncated: &mut bool,
+) {
+    if text.len() <= max_bytes {
+        *dst = text;
+        *truncated = false;
+        return;
+    }
+    let content_budget = max_bytes.saturating_sub(notice.len());
+    let cut = floor_char_boundary(&text, content_budget);
+    text.truncate(cut);
+    if notice.len() <= max_bytes {
+        text.push_str(notice);
+    }
+    text.shrink_to_fit();
+    *dst = text;
+    *truncated = true;
+    tracing::warn!(
+        max_bytes,
+        "cli final response exceeded cap; truncating buffered response"
+    );
+}
+
+/// Replace `dst` with `text`, truncating in-place at `MAX_CLI_RESPONSE_BYTES` on a UTF-8
+/// boundary with a single truncation notice if oversized (`G-02`).
+pub(crate) fn replace_bounded_text(dst: &mut String, text: String, truncated: &mut bool) {
+    replace_bounded_text_with_limit(
+        dst,
+        text,
+        MAX_CLI_RESPONSE_BYTES,
+        CLI_RESPONSE_TRUNCATED_NOTICE,
+        truncated,
+    );
 }
 
 /// Drain child stderr asynchronously without unbounded allocation so pipe buffers cannot deadlock.
