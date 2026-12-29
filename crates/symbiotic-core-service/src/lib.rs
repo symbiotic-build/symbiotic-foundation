@@ -108,9 +108,16 @@ pub fn migrate(conn: &mut Connection, target: u32) -> Result<()> {
     Ok(())
 }
 
-/// Dispatch one request line into one response line (without a trailing newline).
+/// Dispatch one request line into one response line (without a trailing newline) as the owning user.
 /// Every mutating call commits its records and events in one IMMEDIATE transaction.
 pub fn dispatch(store: &mut Store, line: &str) -> String {
+    dispatch_for_peer(store, line, true)
+}
+
+/// Dispatch one request line into one response line, enforcing least-privilege command access.
+/// Non-owner allowlisted peers (for example isolated Gateway UIDs) may call only `request.record`
+/// and `budget.get`; operator and reconciliation commands require the owning user.
+pub fn dispatch_for_peer(store: &mut Store, line: &str, is_owner: bool) -> String {
     let response = (|| -> Result<Value> {
         let request: Value = serde_json::from_str(line)?;
         fields(&request, &["call", "args"])?;
@@ -119,6 +126,12 @@ pub fn dispatch(store: &mut Store, line: &str) -> String {
             .get("args")
             .filter(|v| v.is_object())
             .ok_or_else(|| invalid("args"))?;
+        if !is_owner && !matches!(call, "request.record" | "budget.get") {
+            return Err(Error::new(
+                "forbidden",
+                format!("call {call} requires the owning user"),
+            ));
+        }
         if call == "reconcile" {
             return reconcile::run(&store.conn, args);
         }

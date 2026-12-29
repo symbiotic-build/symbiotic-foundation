@@ -58,7 +58,7 @@ async fn backup_logged(state: PathBuf) {
         Err(e) => eprintln!("core backup task failed: {e}"),
     }
 }
-async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>) -> Result<()> {
+async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>, is_owner: bool) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
@@ -67,7 +67,7 @@ async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>) -> Result<()> 
             let mut guard = store
                 .lock()
                 .map_err(|_| Error::new("store_error", "writer mutex is poisoned"))?;
-            Ok::<_, Error>(dispatch(&mut guard, &line))
+            Ok::<_, Error>(dispatch_for_peer(&mut guard, &line, is_owner))
         })
         .await
         .map_err(|e| Error::new("store_error", e.to_string()))??;
@@ -76,14 +76,52 @@ async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>) -> Result<()> 
     }
     Ok(())
 }
+/// Check whether a peer UID is authorized to call `core.sock`.
+pub fn peer_uid_allowed(owner_uid: u32, allowed_uids: &[u32], peer_uid: u32) -> bool {
+    peer_uid == owner_uid || allowed_uids.contains(&peer_uid)
+}
+
 /// Serve until the process stops, authenticating each peer before reading requests.
 pub async fn serve(state: &Path) -> Result<()> {
+    serve_with_options(state, None, &[]).await
+}
+
+/// Serve until the process stops on an optional custom socket path with explicit peer UID allowlist.
+pub async fn serve_with_options(
+    state: &Path,
+    socket_path: Option<&Path>,
+    allowed_uids: &[u32],
+) -> Result<()> {
+    // SAFETY: geteuid has no preconditions and does not access memory.
+    let owner_uid = unsafe { libc::geteuid() };
+    serve_with_owner_uid(state, socket_path, allowed_uids, owner_uid).await
+}
+
+async fn serve_with_owner_uid(
+    state: &Path,
+    socket_path: Option<&Path>,
+    allowed_uids: &[u32],
+    owner_uid: u32,
+) -> Result<()> {
     // Owner-only files from creation on: the socket is reachable as soon as it is bound,
     // and the store and its backups hold every record.
     // SAFETY: umask has no preconditions and does not access memory.
     unsafe { libc::umask(0o077) };
+    let cross_user = allowed_uids.iter().any(|&uid| uid != owner_uid);
+    let path = socket_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.join("core.sock"));
+    if cross_user {
+        let abs_state = std::path::absolute(state)?;
+        let abs_sock = std::path::absolute(&path)?;
+        if socket_path.is_none() || abs_sock.starts_with(&abs_state) {
+            return Err(Error::new(
+                "invalid_argument",
+                "cross-user --allow-uid requires --socket outside the private state directory",
+            ));
+        }
+    }
     let store = Store::open(state)?;
-    let path = state.join("core.sock");
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if !metadata.file_type().is_socket() {
             return Err(Error::new("socket_in_use", "core.sock is not a socket"));
@@ -100,6 +138,9 @@ pub async fn serve(state: &Path) -> Result<()> {
         }
     }
     let listener = UnixListener::bind(&path)?;
+    if !allowed_uids.is_empty() {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+    }
     backup_logged(state.to_owned()).await;
     let backup_state = state.to_owned();
     let backup_task = tokio::spawn(async move {
@@ -121,14 +162,17 @@ pub async fn serve(state: &Path) -> Result<()> {
                     continue;
                 }
             };
-            // SAFETY: geteuid has no preconditions and does not access memory.
-            if credentials.uid() != unsafe { libc::geteuid() } {
-                eprintln!("core refused a peer with a different uid");
+            if !peer_uid_allowed(owner_uid, allowed_uids, credentials.uid()) {
+                eprintln!(
+                    "core refused a peer with unauthorized uid {}",
+                    credentials.uid()
+                );
                 continue;
             }
+            let is_owner = credentials.uid() == owner_uid;
             let store = store.clone();
             tokio::spawn(async move {
-                if let Err(e) = connection(stream, store).await {
+                if let Err(e) = connection(stream, store, is_owner).await {
                     eprintln!("core connection failed: {e}");
                 }
             });
@@ -138,16 +182,18 @@ pub async fn serve(state: &Path) -> Result<()> {
     backup_task.abort();
     result
 }
-/// Send one call to a running core service and return its complete wire response.
+/// Send one call to a running core service at `<state>/core.sock` and return its complete wire response.
 pub async fn request(state: &Path, call: &str, args: Value) -> Result<Value> {
-    let mut stream = UnixStream::connect(state.join("core.sock"))
-        .await
-        .map_err(|e| {
-            Error::new(
-                "socket_unreachable",
-                format!("core socket is not reachable: {e}"),
-            )
-        })?;
+    request_at(&state.join("core.sock"), call, args).await
+}
+/// Send one call to a running core service at an explicit socket path and return its complete wire response.
+pub async fn request_at(socket_path: &Path, call: &str, args: Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket_path).await.map_err(|e| {
+        Error::new(
+            "socket_unreachable",
+            format!("core socket is not reachable: {e}"),
+        )
+    })?;
     stream
         .write_all(format!("{}\n", json!({"call":call,"args":args})).as_bytes())
         .await?;
@@ -159,4 +205,105 @@ pub async fn request(state: &Path, call: &str, args: Value) -> Result<Value> {
         ));
     }
     Ok(serde_json::from_str(&line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    fn spawn_server(
+        allowed: Vec<u32>,
+        owner: u32,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        PathBuf,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (state, run) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let sock = run.path().join("core.sock");
+        let (sp, sk) = (state.path().to_path_buf(), sock.clone());
+        let task = tokio::spawn(async move {
+            let _ = serve_with_owner_uid(&sp, Some(&sk), &allowed, owner).await;
+        });
+        (state, run, sock, task)
+    }
+
+    async fn connect_ready(path: &Path) -> UnixStream {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match UnixStream::connect(path).await {
+                    Ok(stream) => return stream,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => panic!("unexpected connect error for {path:?}: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("core socket readiness timed out")
+    }
+
+    #[tokio::test]
+    async fn socket_peer_admission_enforces_allowlist_and_least_privilege() {
+        // SAFETY: geteuid has no preconditions and accesses no caller memory.
+        let caller = unsafe { libc::geteuid() };
+        let (owner, unlisted) = (caller.wrapping_add(1), caller.wrapping_add(2));
+
+        // 1. Allowlisted non-owner peer: accounting succeeds; privileged calls return forbidden.
+        let (_state, _run, sock, srv) = spawn_server(vec![caller], owner);
+        let _ = connect_ready(&sock).await;
+        let budget = tokio::time::timeout(
+            Duration::from_secs(10),
+            request_at(&sock, "budget.get", json!({"account": "acct"})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(budget, json!({"ok": {"budgets": []}}));
+        let dec = json!({"decision_id":"d","revision":1,"answer":{"kind":"option","optionId":"allow_over_limit"},"answered_by":{"id":"op","kind":"human","displayName":"Op"}});
+        for (call, args) in [
+            ("decision.answer", dec),
+            (
+                "reconcile",
+                json!({"day":"2026-12-29","warden_state":"/tmp"}),
+            ),
+            ("events.since", json!({})),
+        ] {
+            let r = tokio::time::timeout(Duration::from_secs(10), request_at(&sock, call, args))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r["error"]["reason"], "forbidden", "{call}");
+        }
+        srv.abort();
+
+        // 2. Unlisted peer with filesystem access connects, then is closed/reset before any reply.
+        let (_s2, _r2, sock2, srv2) = spawn_server(vec![unlisted], owner);
+        let mut stream = connect_ready(&sock2).await;
+        let _ = stream
+            .write_all(b"{\"call\":\"budget.get\",\"args\":{\"account\":\"acct\"}}\n")
+            .await;
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+            .await
+            .expect("unlisted peer close timed out");
+        match read {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!("expected EOF/reset for unlisted peer, got {other:?}"),
+        }
+        srv2.abort();
+    }
 }

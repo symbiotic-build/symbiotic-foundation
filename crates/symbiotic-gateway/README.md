@@ -43,11 +43,15 @@ The JSON configuration refuses unknown fields and has no `version` field:
   `503 credential_unavailable`. TLS certificate and SNI checks still use the
   original upstream hostname.
 - `cli`: optional native CLI/MCP listener configuration (`socket_path`,
-  `group_readable`, positive `max_connections`, `runtime_root`, optional
+  `group_readable`, `peer_uid`, positive `max_connections`, `runtime_root`, optional
   `egress_proxy`, and `accounts`; rejected if `cli.accounts` contains duplicate
   account `id` values across the listener even across different `tenant`s — see
   [`validate`](src/cli/mod.rs#L154-L209) and
   [Native CLI and MCP Bridge Sessions (`cli`)](#native-cli-and-mcp-bridge-sessions-cli)).
+  When `group_readable` is `true`, `cli.peer_uid` is mandatory and must be set to
+  the numeric UID of the connecting process (the forwarder/relay in forwarded
+  setups) before starting or restarting the gateway; connections from any other
+  peer UID are refused via `SO_PEERCRED` before HTTP/2 framing is read.
 
 The `passthrough` object retains its existing JSON shape (`passthrough.routes`
 may be empty only when `passthrough.health_path` is unset, e.g. when `cli` is the
@@ -342,4 +346,4 @@ An optional `cli` section on `GatewayConfig` serves `/agent/streams/harness` (`P
 - **Reverse MCP relay (`cli::mcp_relay`):** Multiplexes loopback HTTP JSON-RPC (`tools/list`, `tools/call`) over the active `/agent/streams/harness` NDJSON stream with per-invocation Bearer auth, `16 MiB` request/frame bounds, `120 s` per-call reply timeout (`504 worker_mcp_timeout`), and provisional `32` TCP connection / `16` admitted call caps (`429 mcp_too_many_pending_calls`).
 - **Headers & admission:** Optional `x-symbiotic-machine` (fallback `local-worker`) and `x-symbiotic-run` are validated as bounded ASCII tokens (`400` on invalid headers). Before launching a child, Gateway checks `AccountAdmission::send_gate` (quota + cooldown TOCTOU recheck) and caller channel liveness; pre-launch errors (except `quota_exhausted`) return without writing a `RequestRecord`.
 - **Quota, cooldowns & receipts:** Native `codex-exec` accounts participate in Core weekly quota gating driven by shared-account `codex.*` meter producers (`passthrough`). A closed native account sharing a ChatGPT Codex login route uses that route's bounded usage read before admission. Every dispatched invocation and `quota_exhausted` refusal commits a durable `RequestRecord` (`route: "cli:<family>"`) to `outbox.sqlite` -> `symbiotic-core-service` (`RequestRecord.usage: null` when provider usage is empty); cooldown persistence failures halt admission for the affected account and mark `health_path` (`admission_error`) while keeping listeners live.
-- **Reconciliation & shutdown:** Native CLI sessions never perform automatic same-attempt replay. For interrupted or timed-out runs, inspect pending rows in `<gateway_state_dir>/outbox.sqlite` and delivered `model.request` events in Core (`symbiotic-core --state <core_state_dir> events.since`) by `job_id` (caller `--run-id` or forwarded `x-symbiotic-run`) or `request_id` (`cli-<uuid>`). Clean shutdown waits up to the drain grace window for active invocations and flushes `outbox.sqlite` before exiting.
+- **Reconciliation & shutdown:** Native CLI sessions never perform automatic same-attempt replay. For interrupted or timed-out runs, inspect pending rows in `<gateway_state_dir>/outbox.sqlite` and delivered `model.request` events in Core by starting at the first page (`symbiotic-core --socket <core_socket_path> events.since '{"after":0}'` for a shared Core socket, or `symbiotic-core --state <core_state_dir> events.since '{"after":0}'` for the default socket) and paging forward with `'{"after":<last_seq>}'` until the receipt is found or `events` is empty, matching by `job_id` (caller `--run-id` or forwarded `x-symbiotic-run`) or `request_id` (`cli-<uuid>`). Clean shutdown waits up to the drain grace window for active invocations and flushes `outbox.sqlite` before exiting.

@@ -252,3 +252,131 @@ fn cli_records_a_heartbeat_and_lists_running_jobs() {
     );
     assert_eq!(ok(state.path(), "events.since", json!({})), history);
 }
+
+fn wait_output_bounded(mut child: Child, limit: Duration) -> Output {
+    let deadline = Instant::now() + limit;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("symbiotic-core CLI child timed out after {limit:?}");
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
+    use std::io::{BufRead, BufReader, ErrorKind};
+
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    let sock_path = run_dir.path().join("core.sock");
+    let env_dummy_sock = run_dir.path().join("ignored-env.sock");
+    // SAFETY: geteuid has no preconditions and accesses no caller memory.
+    let my_uid = unsafe { libc::geteuid() };
+    let other_uid = my_uid.wrapping_add(1);
+
+    // Cross-user --allow-uid without an external --socket must fail closed.
+    let bad = Command::new(BIN)
+        .env_remove("SYMBIOTIC_CORE_SOCKET")
+        .arg("--state")
+        .arg(state.path())
+        .arg("serve")
+        .arg("--allow-uid")
+        .arg(other_uid.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "cross-user --allow-uid inside private state dir must be refused"
+    );
+
+    let ver = Command::new(BIN).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("symbiotic-core "));
+
+    let mut server = Server(
+        Command::new(BIN)
+            .env("SYMBIOTIC_CORE_SOCKET", &env_dummy_sock)
+            .arg("--state")
+            .arg(state.path())
+            .arg("serve")
+            .arg("--socket")
+            .arg(&sock_path)
+            .arg("--allow-uid")
+            .arg(other_uid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut stream = loop {
+        match UnixStream::connect(&sock_path) {
+            Ok(s) => break s,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                assert!(
+                    server.0.try_wait().unwrap().is_none(),
+                    "server exited before binding"
+                );
+                assert!(Instant::now() < deadline, "socket never became ready");
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("unexpected connect error for {sock_path:?}: {e}"),
+        }
+    };
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"{\"call\":\"budget.get\",\"args\":{\"account\":\"acct\"}}\n")
+        .unwrap();
+    let mut line = String::new();
+    assert!(BufReader::new(stream).read_line(&mut line).unwrap() > 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({"ok": {"budgets": []}})
+    );
+    assert_eq!(
+        fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+        0o660
+    );
+    assert_eq!(
+        fs::metadata(state.path().join("core.sqlite"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0,
+        "core.sqlite must remain owner-only even when core.sock is group-readable"
+    );
+    let reply = wait_output_bounded(
+        Command::new(BIN)
+            .env("SYMBIOTIC_CORE_SOCKET", &env_dummy_sock)
+            .arg("--socket")
+            .arg(&sock_path)
+            .arg("budget.get")
+            .arg(json!({"account":"acct"}).to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(10),
+    );
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.stdout).unwrap(),
+        json!({"budgets": []})
+    );
+}

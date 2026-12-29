@@ -15,6 +15,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     symbiotic_gateway::protect_process().map_err(|_| GatewayError::StateUnavailable)?;
     let mut args = std::env::args_os().skip(1);
     let first = args.next().ok_or(GatewayError::InvalidRequest)?;
+    if first == "--version" || first == "-V" {
+        if args.next().is_some() {
+            return Err(GatewayError::InvalidRequest.into());
+        }
+        println!("symbiotic-gateway {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if first == "login" {
         symbiotic_core::logging::init(None)?;
         return import_login(args).map_err(Into::into);

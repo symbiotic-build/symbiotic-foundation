@@ -80,6 +80,10 @@ pub struct CliConfig {
     /// otherwise bind `0600` inside an owner-only `0700` directory (`server::bind_path`).
     #[serde(default)]
     pub group_readable: bool,
+    /// Peer UID authorized to connect on `socket_path` via `SO_PEERCRED`.
+    /// Required when `group_readable` is `true`; defaults to the gateway's own EUID otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_uid: Option<u32>,
     /// Maximum concurrent Unix socket connections accepted by the CLI server.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
@@ -175,6 +179,7 @@ pub(crate) fn validate(
 ) -> Result<(), GatewayError> {
     if !cli.socket_path.is_absolute()
         || !cli.runtime_root.is_absolute()
+        || (cli.group_readable && cli.peer_uid.is_none())
         || cli.max_connections == 0
         || cli.max_connections > Semaphore::MAX_PERMITS
         || config.core_socket_path.is_none()
@@ -890,6 +895,21 @@ pub(crate) async fn serve_until_with_flush_hook(
                 Ok::<_, GatewayError>((stream, permit))
             } => {
                 let (stream, permit) = accepted?;
+                // SAFETY: geteuid has no preconditions and does not access memory.
+                let owner_uid = unsafe { libc::geteuid() };
+                let expected_uid = state.config.peer_uid.unwrap_or(owner_uid);
+                let Ok(peer) = stream.peer_cred() else {
+                    tracing::warn!("cli harness refused connection without peer credentials");
+                    continue;
+                };
+                if peer.uid() != expected_uid {
+                    tracing::warn!(
+                        peer_uid = peer.uid(),
+                        expected_uid,
+                        "cli harness refused peer with unexpected uid"
+                    );
+                    continue;
+                }
                 let conn_state = state.clone();
                 let conn_shutdown = state.shutdown_tx.subscribe();
                 connections.spawn(serve_connection(stream, conn_state, process.clone(), permit, conn_shutdown));
@@ -1904,7 +1924,9 @@ async fn run_invocation_stream(
 /// Query native `agy usage --json` quota buckets.
 pub async fn query_agy_quota(binary: Option<&Path>) -> Result<serde_json::Value, GatewayError> {
     let bin = binary.unwrap_or_else(|| Path::new("agy"));
-    let out = tokio::process::Command::new(bin)
+    let mut cmd = tokio::process::Command::new(bin);
+    drivers::apply_minimal_env(&mut cmd, true);
+    let out = cmd
         .arg("usage")
         .arg("--json")
         .output()
