@@ -169,14 +169,8 @@ pub(crate) async fn run_driver(
     }
 }
 
-/// Configure a clean, credential-scoped environment on a child CLI command.
-pub(crate) fn apply_isolated_env(
-    cmd: &mut Command,
-    ctx: &DriverContext,
-    extra_clear_vars: &[&str],
-) {
-    // Capture only minimal non-secret OS runtime variables before clearing inherited env
-    // so host secrets outside any fixed blocklist can never reach child CLI processes (G-01).
+/// Clear the child environment and retain only minimal non-secret OS runtime variables (G-01).
+pub(crate) fn apply_minimal_env(cmd: &mut Command, keep_home: bool) {
     let mut keep: Vec<(&str, std::ffi::OsString)> = Vec::new();
     for key in [
         "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL",
@@ -185,10 +179,22 @@ pub(crate) fn apply_isolated_env(
             keep.push((key, val));
         }
     }
+    if keep_home && let Some(val) = std::env::var_os("HOME") {
+        keep.push(("HOME", val));
+    }
     cmd.env_clear();
     for (key, val) in keep {
         cmd.env(key, val);
     }
+}
+
+/// Configure a clean, credential-scoped environment on a child CLI command.
+pub(crate) fn apply_isolated_env(
+    cmd: &mut Command,
+    ctx: &DriverContext,
+    extra_clear_vars: &[&str],
+) {
+    apply_minimal_env(cmd, false);
     for (k, v) in &ctx.env {
         cmd.env(k, v);
     }

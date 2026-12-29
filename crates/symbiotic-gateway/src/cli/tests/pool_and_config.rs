@@ -31,6 +31,7 @@ fn cli_config_rejects_duplicates_socket_collisions_and_agy_key_file() {
         max_queue_wait_seconds: 0,
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
+        peer_uid: None,
         max_connections: 16,
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
@@ -46,6 +47,7 @@ fn cli_config_rejects_duplicates_socket_collisions_and_agy_key_file() {
         max_queue_wait_seconds: 0,
         socket_path: dir.path().join("pass.sock"),
         group_readable: false,
+        peer_uid: None,
         max_connections: 16,
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
@@ -63,6 +65,7 @@ fn cli_config_rejects_duplicates_socket_collisions_and_agy_key_file() {
         max_queue_wait_seconds: 0,
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
+        peer_uid: None,
         max_connections: 16,
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
@@ -83,6 +86,7 @@ fn cli_config_rejects_passthrough_health_path_without_routes() {
         max_queue_wait_seconds: 0,
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
+        peer_uid: None,
         max_connections: 16,
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
@@ -120,6 +124,7 @@ async fn cli_pool_classifies_unsupported_requests_and_accounts() {
         max_queue_wait_seconds: 0,
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
+        peer_uid: None,
         max_connections: 16,
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
@@ -177,6 +182,7 @@ async fn codex_cli_account_honors_quota_gate_refusal() {
         max_queue_wait_seconds: 0,
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
+        peer_uid: None,
         max_connections: 8,
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
@@ -234,6 +240,7 @@ async fn cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling() {
         max_queue_wait_seconds: 0,
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
+        peer_uid: None,
         max_connections: 8,
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
@@ -318,6 +325,7 @@ done
             max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -489,6 +497,7 @@ fn cli_config_validates_shared_account_policies_with_passthrough() {
             max_queue_wait_seconds: 0,
             socket_path: dir.path().join("cli.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -577,6 +586,7 @@ done
             max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -707,6 +717,7 @@ done
             max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -820,6 +831,7 @@ esac
             max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -949,6 +961,7 @@ sleep 10
             max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -1205,6 +1218,7 @@ async fn gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_rest
             max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -1334,6 +1348,7 @@ sleep 10
             max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -1436,6 +1451,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
             max_queue_wait_seconds: 0,
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 16,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
@@ -1589,4 +1605,83 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
     let _ = stop_tx.send(());
     srv_task.await.unwrap().unwrap();
     core_task.abort();
+}
+
+#[test]
+fn cli_group_readable_requires_explicit_peer_uid() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = base_gateway_config(
+        dir.path(),
+        CliConfig {
+            max_queue_wait_seconds: 0,
+            socket_path: dir.path().join("harness.sock"),
+            group_readable: true,
+            peer_uid: None,
+            max_connections: 8,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![test_account("codex-1", DriverKind::Codex)],
+        },
+    );
+    assert!(matches!(
+        Gateway::open(cfg),
+        Err(GatewayError::InvalidRequest)
+    ));
+}
+
+#[tokio::test]
+async fn cli_peer_uid_refuses_foreign_uid_before_http2_handshake() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_dir = dir.path().join("sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Pick a UID strictly different from our own EUID so peer_cred refuses our connection.
+    let foreign_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+    let sock_path = sock_dir.join("harness.sock");
+    let cfg = base_gateway_config(
+        dir.path(),
+        CliConfig {
+            max_queue_wait_seconds: 0,
+            socket_path: sock_path.clone(),
+            group_readable: false,
+            peer_uid: Some(foreign_uid),
+            max_connections: 8,
+            runtime_root: dir.path().join("runtime"),
+            egress_proxy: None,
+            accounts: vec![test_account("codex-1", DriverKind::Codex)],
+        },
+    );
+    let gateway = Gateway::open(cfg).unwrap();
+    let listener = crate::cli::bind(&gateway).unwrap().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        crate::cli::serve_until(
+            gateway,
+            listener,
+            async move {
+                let _ = stop_rx.await;
+                Ok(())
+            },
+            false,
+        )
+        .await
+    });
+
+    let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    let _ = stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("refused peer should see immediate EOF/reset");
+    match n {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected EOF or connection reset for foreign uid, got {other:?}"),
+    }
+
+    let _ = stop_tx.send(());
+    srv_task.await.unwrap().unwrap();
 }

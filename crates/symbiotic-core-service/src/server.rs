@@ -76,14 +76,30 @@ async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>) -> Result<()> 
     }
     Ok(())
 }
+/// Check whether a peer UID is authorized to call `core.sock`.
+pub fn peer_uid_allowed(owner_uid: u32, allowed_uids: &[u32], peer_uid: u32) -> bool {
+    peer_uid == owner_uid || allowed_uids.contains(&peer_uid)
+}
+
 /// Serve until the process stops, authenticating each peer before reading requests.
 pub async fn serve(state: &Path) -> Result<()> {
+    serve_with_options(state, None, &[]).await
+}
+
+/// Serve until the process stops on an optional custom socket path with explicit peer UID allowlist.
+pub async fn serve_with_options(
+    state: &Path,
+    socket_path: Option<&Path>,
+    allowed_uids: &[u32],
+) -> Result<()> {
     // Owner-only files from creation on: the socket is reachable as soon as it is bound,
     // and the store and its backups hold every record.
     // SAFETY: umask has no preconditions and does not access memory.
     unsafe { libc::umask(0o077) };
     let store = Store::open(state)?;
-    let path = state.join("core.sock");
+    let path = socket_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.join("core.sock"));
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if !metadata.file_type().is_socket() {
             return Err(Error::new("socket_in_use", "core.sock is not a socket"));
@@ -100,6 +116,9 @@ pub async fn serve(state: &Path) -> Result<()> {
         }
     }
     let listener = UnixListener::bind(&path)?;
+    if !allowed_uids.is_empty() {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+    }
     backup_logged(state.to_owned()).await;
     let backup_state = state.to_owned();
     let backup_task = tokio::spawn(async move {
@@ -111,6 +130,8 @@ pub async fn serve(state: &Path) -> Result<()> {
         }
     });
     let store = Arc::new(Mutex::new(store));
+    // SAFETY: geteuid has no preconditions and does not access memory.
+    let owner_uid = unsafe { libc::geteuid() };
     let result: Result<()> = async {
         loop {
             let (stream, _) = listener.accept().await?;
@@ -121,9 +142,11 @@ pub async fn serve(state: &Path) -> Result<()> {
                     continue;
                 }
             };
-            // SAFETY: geteuid has no preconditions and does not access memory.
-            if credentials.uid() != unsafe { libc::geteuid() } {
-                eprintln!("core refused a peer with a different uid");
+            if !peer_uid_allowed(owner_uid, allowed_uids, credentials.uid()) {
+                eprintln!(
+                    "core refused a peer with unauthorized uid {}",
+                    credentials.uid()
+                );
                 continue;
             }
             let store = store.clone();

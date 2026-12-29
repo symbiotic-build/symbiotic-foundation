@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf};
 use symbiotic_core_service::server;
-const USAGE: &str = "Usage: symbiotic-core [--state DIR] serve\n       symbiotic-core [--state DIR] <job.create|job.transition|job.heartbeat|job.list|request.record|budget.get|decision.answer|events.since> <JSON|->\n       symbiotic-core [--state DIR] reconcile --day YYYY-MM-DD --warden-state DIR\nState defaults to SYMBIOTIC_CORE_STATE.\n";
+const USAGE: &str = "Usage: symbiotic-core [--state DIR] serve [--socket PATH] [--allow-uid UID]...\n       symbiotic-core [--state DIR] <job.create|job.transition|job.heartbeat|job.list|request.record|budget.get|decision.answer|events.since> <JSON|->\n       symbiotic-core [--state DIR] reconcile --day YYYY-MM-DD --warden-state DIR\nState defaults to SYMBIOTIC_CORE_STATE.\n";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
@@ -19,6 +19,10 @@ async fn run() -> Result<u8, Box<dyn std::error::Error>> {
         print!("{USAGE}");
         return Ok(0);
     }
+    if args == ["--version"] || args == ["-V"] {
+        println!("symbiotic-core {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
     let state = if args.first().is_some_and(|s| s == "--state") {
         if args.len() < 2 {
             return Err(USAGE.into());
@@ -32,10 +36,25 @@ async fn run() -> Result<u8, Box<dyn std::error::Error>> {
     let state = state.ok_or(USAGE)?;
     let call = args.first().ok_or(USAGE)?.as_str();
     if call == "serve" {
-        if args.len() != 1 {
+        let mut socket_path: Option<PathBuf> = None;
+        let mut allowed_uids: Vec<u32> = Vec::new();
+        let (pairs, remainder) = args[1..].as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err(USAGE.into());
         }
-        server::serve(&state).await?;
+        for pair in pairs {
+            match pair[0].as_str() {
+                "--socket" if socket_path.is_none() => socket_path = Some(PathBuf::from(&pair[1])),
+                "--allow-uid" => {
+                    let uid = pair[1].parse::<u32>().map_err(|_| USAGE)?;
+                    if !allowed_uids.contains(&uid) {
+                        allowed_uids.push(uid);
+                    }
+                }
+                _ => return Err(USAGE.into()),
+            }
+        }
+        server::serve_with_options(&state, socket_path.as_deref(), &allowed_uids).await?;
         return Ok(0);
     }
     let value = if call == "reconcile" {

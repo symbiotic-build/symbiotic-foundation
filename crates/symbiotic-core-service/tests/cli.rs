@@ -252,3 +252,68 @@ fn cli_records_a_heartbeat_and_lists_running_jobs() {
     );
     assert_eq!(ok(state.path(), "events.since", json!({})), history);
 }
+
+#[test]
+fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    let sock_path = run_dir.path().join("core.sock");
+    let my_uid = unsafe { libc::geteuid() };
+    let other_uid = my_uid.wrapping_add(1);
+    assert!(symbiotic_core_service::server::peer_uid_allowed(
+        my_uid,
+        &[other_uid],
+        my_uid
+    ));
+    assert!(symbiotic_core_service::server::peer_uid_allowed(
+        my_uid,
+        &[other_uid],
+        other_uid
+    ));
+    assert!(!symbiotic_core_service::server::peer_uid_allowed(
+        my_uid,
+        &[other_uid],
+        other_uid.wrapping_add(1)
+    ));
+
+    let ver = Command::new(BIN).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("symbiotic-core "));
+
+    let mut server = Server(
+        Command::new(BIN)
+            .arg("--state")
+            .arg(state.path())
+            .arg("serve")
+            .arg("--socket")
+            .arg(&sock_path)
+            .arg("--allow-uid")
+            .arg(other_uid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while UnixStream::connect(&sock_path).is_err() {
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "server exited before binding"
+        );
+        assert!(Instant::now() < deadline, "socket never became ready");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+        0o660
+    );
+    assert_eq!(
+        fs::metadata(state.path().join("core.sqlite"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0,
+        "core.sqlite must remain owner-only even when core.sock is group-readable"
+    );
+}

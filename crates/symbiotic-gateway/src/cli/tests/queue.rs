@@ -36,6 +36,7 @@ pub(super) fn serve(
             max_queue_wait_seconds,
             socket_path: sockets.join("harness.sock"),
             group_readable: false,
+            peer_uid: None,
             max_connections: 32,
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
