@@ -92,12 +92,21 @@ pub async fn serve_with_options(
     socket_path: Option<&Path>,
     allowed_uids: &[u32],
 ) -> Result<()> {
+    // SAFETY: geteuid has no preconditions and does not access memory.
+    let owner_uid = unsafe { libc::geteuid() };
+    serve_with_owner_uid(state, socket_path, allowed_uids, owner_uid).await
+}
+
+async fn serve_with_owner_uid(
+    state: &Path,
+    socket_path: Option<&Path>,
+    allowed_uids: &[u32],
+    owner_uid: u32,
+) -> Result<()> {
     // Owner-only files from creation on: the socket is reachable as soon as it is bound,
     // and the store and its backups hold every record.
     // SAFETY: umask has no preconditions and does not access memory.
     unsafe { libc::umask(0o077) };
-    // SAFETY: geteuid has no preconditions and does not access memory.
-    let owner_uid = unsafe { libc::geteuid() };
     let cross_user = allowed_uids.iter().any(|&uid| uid != owner_uid);
     let path = socket_path
         .map(Path::to_path_buf)
@@ -128,20 +137,10 @@ pub async fn serve_with_options(
             Err(e) => return Err(e.into()),
         }
     }
-    // Bind atomically with group-rw permissions when allowlisted peers are configured so
-    // the socket never exists briefly with mode 0700, while keeping store/backup umask 0077.
-    let listener = if !allowed_uids.is_empty() {
-        // SAFETY: umask has no preconditions and does not access memory.
-        unsafe { libc::umask(0o117) };
-        let bound = UnixListener::bind(&path);
-        // SAFETY: umask has no preconditions and does not access memory.
-        unsafe { libc::umask(0o077) };
-        let listener = bound?;
+    let listener = UnixListener::bind(&path)?;
+    if !allowed_uids.is_empty() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
-        listener
-    } else {
-        UnixListener::bind(&path)?
-    };
+    }
     backup_logged(state.to_owned()).await;
     let backup_state = state.to_owned();
     let backup_task = tokio::spawn(async move {
@@ -206,4 +205,97 @@ pub async fn request_at(socket_path: &Path, call: &str, args: Value) -> Result<V
         ));
     }
     Ok(serde_json::from_str(&line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn spawn_server(
+        allowed: Vec<u32>,
+        owner: u32,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        PathBuf,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (state, run) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let sock = run.path().join("core.sock");
+        let (sp, sk) = (state.path().to_path_buf(), sock.clone());
+        let task = tokio::spawn(async move {
+            let _ = serve_with_owner_uid(&sp, Some(&sk), &allowed, owner).await;
+        });
+        (state, run, sock, task)
+    }
+
+    async fn call_ready(path: &Path, call: &str, args: Value) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match request_at(path, call, args.clone()).await {
+                    Err(e)
+                        if e.reason == "socket_unreachable"
+                            && (e.message.contains("No such file or directory")
+                                || e.message.contains("Connection refused")) =>
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    res => return res,
+                }
+            }
+        })
+        .await
+        .expect("core socket readiness timed out")
+    }
+
+    #[tokio::test]
+    async fn socket_peer_admission_enforces_allowlist_and_least_privilege() {
+        // SAFETY: geteuid has no preconditions and accesses no caller memory.
+        let caller = unsafe { libc::geteuid() };
+        let (owner, unlisted) = (caller.wrapping_add(1), caller.wrapping_add(2));
+
+        // 1. Allowlisted non-owner peer: accounting succeeds; privileged calls return forbidden.
+        let (state, _run, sock, srv) = spawn_server(vec![caller], owner);
+        let budget = call_ready(&sock, "budget.get", json!({"account": "acct"}))
+            .await
+            .unwrap();
+        assert_eq!(budget, json!({"ok": {"budgets": []}}));
+        assert_eq!(
+            fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        assert_eq!(
+            fs::metadata(state.path().join("core.sqlite"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        let dec = json!({"decision_id":"d","revision":1,"answer":{"kind":"option","optionId":"allow_over_limit"},"answered_by":{"id":"op","kind":"human","displayName":"Op"}});
+        for (call, args) in [
+            ("decision.answer", dec),
+            (
+                "reconcile",
+                json!({"day":"2026-12-29","warden_state":"/tmp"}),
+            ),
+            ("events.since", json!({})),
+        ] {
+            let r = call_ready(&sock, call, args).await.unwrap();
+            assert_eq!(r["error"]["reason"], "forbidden", "{call}");
+        }
+        srv.abort();
+
+        // 2. Unlisted peer with filesystem access to the socket is dropped before dispatch.
+        let (_s2, _r2, sock2, srv2) = spawn_server(vec![unlisted], owner);
+        let err = call_ready(&sock2, "budget.get", json!({"account": "acct"}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.reason.as_str(), "socket_unreachable" | "io_error"),
+            "{err}"
+        );
+        srv2.abort();
+    }
 }

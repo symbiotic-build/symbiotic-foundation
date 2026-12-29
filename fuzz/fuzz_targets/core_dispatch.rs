@@ -1,17 +1,24 @@
 #![no_main]
+
 use libfuzzer_sys::fuzz_target;
-use std::sync::OnceLock;
+use std::cell::RefCell;
 use symbiotic_core_service::{Store, dispatch_for_peer};
 
-static TEMP_DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+thread_local! {
+    static CORE_STORE: RefCell<(tempfile::TempDir, Store)> = {
+        let dir = tempfile::tempdir().expect("create core_dispatch fuzz root");
+        let store = Store::open(dir.path()).expect("open core_dispatch fuzz store");
+        RefCell::new((dir, store))
+    };
+}
 
 fuzz_target!(|data: &[u8]| {
     let Ok(line) = std::str::from_utf8(data) else {
         return;
     };
-    let dir = TEMP_DIR.get_or_init(|| tempfile::tempdir().expect("tempdir"));
-    if let Ok(mut store) = Store::open(dir.path()) {
-        let _ = dispatch_for_peer(&mut store, line, false);
-        let _ = dispatch_for_peer(&mut store, line, true);
-    }
+    CORE_STORE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let _ = dispatch_for_peer(&mut guard.1, line, false);
+        let _ = dispatch_for_peer(&mut guard.1, line, true);
+    });
 });

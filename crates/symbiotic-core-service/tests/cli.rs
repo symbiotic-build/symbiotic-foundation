@@ -255,15 +255,19 @@ fn cli_records_a_heartbeat_and_lists_running_jobs() {
 
 #[test]
 fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
+    use std::io::{BufRead, BufReader, ErrorKind};
+
     let state = tempfile::tempdir().unwrap();
     let run_dir = tempfile::tempdir().unwrap();
     let sock_path = run_dir.path().join("core.sock");
+    let env_dummy_sock = run_dir.path().join("ignored-env.sock");
     // SAFETY: geteuid has no preconditions and accesses no caller memory.
     let my_uid = unsafe { libc::geteuid() };
     let other_uid = my_uid.wrapping_add(1);
 
     // Cross-user --allow-uid without an external --socket must fail closed.
     let bad = Command::new(BIN)
+        .env_remove("SYMBIOTIC_CORE_SOCKET")
         .arg("--state")
         .arg(state.path())
         .arg("serve")
@@ -276,40 +280,13 @@ fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
         "cross-user --allow-uid inside private state dir must be refused"
     );
 
-    // Non-owner allowlisted peers are restricted to accounting calls only.
-    let unit_state = tempfile::tempdir().unwrap();
-    let mut store = symbiotic_core_service::Store::open(unit_state.path()).unwrap();
-    let budget_resp: Value = serde_json::from_str(&symbiotic_core_service::dispatch_for_peer(
-        &mut store,
-        &json!({"call":"budget.get","args":{"account":"acct"}}).to_string(),
-        false,
-    ))
-    .unwrap();
-    assert!(
-        budget_resp.get("ok").is_some(),
-        "budget.get allowed for peer"
-    );
-    for privileged in [
-        json!({"call":"decision.answer","args":{"decision_id":"d","revision":1,"answer":{"kind":"option","optionId":"allow_over_limit"},"answered_by":{"id":"op","kind":"human","displayName":"Op"}}}),
-        json!({"call":"reconcile","args":{"day":"2026-12-29","warden_state":"/tmp"}}),
-        json!({"call":"events.since","args":{}}),
-    ] {
-        let denied: Value = serde_json::from_str(&symbiotic_core_service::dispatch_for_peer(
-            &mut store,
-            &privileged.to_string(),
-            false,
-        ))
-        .unwrap();
-        assert_eq!(denied["error"]["reason"], "forbidden");
-    }
-    drop(store);
-
     let ver = Command::new(BIN).arg("--version").output().unwrap();
     assert!(ver.status.success());
     assert!(String::from_utf8_lossy(&ver.stdout).starts_with("symbiotic-core "));
 
     let mut server = Server(
         Command::new(BIN)
+            .env("SYMBIOTIC_CORE_SOCKET", &env_dummy_sock)
             .arg("--state")
             .arg(state.path())
             .arg("serve")
@@ -323,26 +300,35 @@ fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let reply = Command::new(BIN)
-            .arg("--socket")
-            .arg(&sock_path)
-            .arg("budget.get")
-            .arg(json!({"account":"acct"}).to_string())
-            .output()
-            .unwrap();
-        if reply.status.success() {
-            let parsed: Value = serde_json::from_slice(&reply.stdout).unwrap();
-            assert_eq!(parsed, json!({"budgets": []}));
-            break;
+    let mut stream = loop {
+        match UnixStream::connect(&sock_path) {
+            Ok(s) => break s,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                assert!(
+                    server.0.try_wait().unwrap().is_none(),
+                    "server exited before binding"
+                );
+                assert!(Instant::now() < deadline, "socket never became ready");
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("unexpected connect error for {sock_path:?}: {e}"),
         }
-        assert!(
-            server.0.try_wait().unwrap().is_none(),
-            "server exited before binding"
-        );
-        assert!(Instant::now() < deadline, "socket never became ready");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    };
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"{\"call\":\"budget.get\",\"args\":{\"account\":\"acct\"}}\n")
+        .unwrap();
+    let mut line = String::new();
+    assert!(BufReader::new(stream).read_line(&mut line).unwrap() > 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({"ok": {"budgets": []}})
+    );
     assert_eq!(
         fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
         0o660
@@ -355,5 +341,22 @@ fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
             & 0o077,
         0,
         "core.sqlite must remain owner-only even when core.sock is group-readable"
+    );
+    let reply = Command::new(BIN)
+        .env("SYMBIOTIC_CORE_SOCKET", &env_dummy_sock)
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("budget.get")
+        .arg(json!({"account":"acct"}).to_string())
+        .output()
+        .unwrap();
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.stdout).unwrap(),
+        json!({"budgets": []})
     );
 }

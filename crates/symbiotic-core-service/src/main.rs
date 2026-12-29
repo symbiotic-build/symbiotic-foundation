@@ -47,9 +47,11 @@ async fn run() -> Result<u8, Box<dyn std::error::Error>> {
     if state.is_none() {
         state = std::env::var_os("SYMBIOTIC_CORE_STATE").map(PathBuf::from);
     }
-    if socket_path.is_none() {
-        socket_path = std::env::var_os("SYMBIOTIC_CORE_SOCKET").map(PathBuf::from);
-    }
+    let env_socket = || {
+        std::env::var_os("SYMBIOTIC_CORE_SOCKET")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
     let call = args.first().ok_or(USAGE)?.as_str();
     if call == "serve" {
         let state = state.ok_or(USAGE)?;
@@ -70,10 +72,11 @@ async fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 _ => return Err(USAGE.into()),
             }
         }
+        let socket_path = socket_path.or_else(env_socket);
         server::serve_with_options(&state, socket_path.as_deref(), &allowed_uids).await?;
         return Ok(0);
     }
-    let client_socket = match (socket_path, state) {
+    let client_socket = match (socket_path.or_else(env_socket), state) {
         (Some(sock), _) => sock,
         (None, Some(dir)) => dir.join("core.sock"),
         (None, None) => return Err(USAGE.into()),
