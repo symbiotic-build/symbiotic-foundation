@@ -43,11 +43,15 @@ The JSON configuration refuses unknown fields and has no `version` field:
   `503 credential_unavailable`. TLS certificate and SNI checks still use the
   original upstream hostname.
 - `cli`: optional native CLI/MCP listener configuration (`socket_path`,
-  `group_readable`, positive `max_connections`, `runtime_root`, optional
+  `group_readable`, `peer_uid`, positive `max_connections`, `runtime_root`, optional
   `egress_proxy`, and `accounts`; rejected if `cli.accounts` contains duplicate
   account `id` values across the listener even across different `tenant`s — see
   [`validate`](src/cli/mod.rs#L154-L209) and
   [Native CLI and MCP Bridge Sessions (`cli`)](#native-cli-and-mcp-bridge-sessions-cli)).
+  When `group_readable` is `true`, `cli.peer_uid` is mandatory and must be set to
+  the numeric UID of the connecting process (the forwarder/relay in forwarded
+  setups) before starting or restarting the gateway; connections from any other
+  peer UID are refused via `SO_PEERCRED` before HTTP/2 framing is read.
 
 The `passthrough` object retains its existing JSON shape (`passthrough.routes`
 may be empty only when `passthrough.health_path` is unset, e.g. when `cli` is the

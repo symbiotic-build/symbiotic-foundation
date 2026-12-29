@@ -58,7 +58,7 @@ async fn backup_logged(state: PathBuf) {
         Err(e) => eprintln!("core backup task failed: {e}"),
     }
 }
-async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>) -> Result<()> {
+async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>, is_owner: bool) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
@@ -67,7 +67,7 @@ async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>) -> Result<()> 
             let mut guard = store
                 .lock()
                 .map_err(|_| Error::new("store_error", "writer mutex is poisoned"))?;
-            Ok::<_, Error>(dispatch(&mut guard, &line))
+            Ok::<_, Error>(dispatch_for_peer(&mut guard, &line, is_owner))
         })
         .await
         .map_err(|e| Error::new("store_error", e.to_string()))??;
@@ -96,10 +96,23 @@ pub async fn serve_with_options(
     // and the store and its backups hold every record.
     // SAFETY: umask has no preconditions and does not access memory.
     unsafe { libc::umask(0o077) };
-    let store = Store::open(state)?;
+    // SAFETY: geteuid has no preconditions and does not access memory.
+    let owner_uid = unsafe { libc::geteuid() };
+    let cross_user = allowed_uids.iter().any(|&uid| uid != owner_uid);
     let path = socket_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state.join("core.sock"));
+    if cross_user {
+        let abs_state = std::path::absolute(state)?;
+        let abs_sock = std::path::absolute(&path)?;
+        if socket_path.is_none() || abs_sock.starts_with(&abs_state) {
+            return Err(Error::new(
+                "invalid_argument",
+                "cross-user --allow-uid requires --socket outside the private state directory",
+            ));
+        }
+    }
+    let store = Store::open(state)?;
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if !metadata.file_type().is_socket() {
             return Err(Error::new("socket_in_use", "core.sock is not a socket"));
@@ -115,10 +128,20 @@ pub async fn serve_with_options(
             Err(e) => return Err(e.into()),
         }
     }
-    let listener = UnixListener::bind(&path)?;
-    if !allowed_uids.is_empty() {
+    // Bind atomically with group-rw permissions when allowlisted peers are configured so
+    // the socket never exists briefly with mode 0700, while keeping store/backup umask 0077.
+    let listener = if !allowed_uids.is_empty() {
+        // SAFETY: umask has no preconditions and does not access memory.
+        unsafe { libc::umask(0o117) };
+        let bound = UnixListener::bind(&path);
+        // SAFETY: umask has no preconditions and does not access memory.
+        unsafe { libc::umask(0o077) };
+        let listener = bound?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
-    }
+        listener
+    } else {
+        UnixListener::bind(&path)?
+    };
     backup_logged(state.to_owned()).await;
     let backup_state = state.to_owned();
     let backup_task = tokio::spawn(async move {
@@ -130,8 +153,6 @@ pub async fn serve_with_options(
         }
     });
     let store = Arc::new(Mutex::new(store));
-    // SAFETY: geteuid has no preconditions and does not access memory.
-    let owner_uid = unsafe { libc::geteuid() };
     let result: Result<()> = async {
         loop {
             let (stream, _) = listener.accept().await?;
@@ -149,9 +170,10 @@ pub async fn serve_with_options(
                 );
                 continue;
             }
+            let is_owner = credentials.uid() == owner_uid;
             let store = store.clone();
             tokio::spawn(async move {
-                if let Err(e) = connection(stream, store).await {
+                if let Err(e) = connection(stream, store, is_owner).await {
                     eprintln!("core connection failed: {e}");
                 }
             });
@@ -161,16 +183,18 @@ pub async fn serve_with_options(
     backup_task.abort();
     result
 }
-/// Send one call to a running core service and return its complete wire response.
+/// Send one call to a running core service at `<state>/core.sock` and return its complete wire response.
 pub async fn request(state: &Path, call: &str, args: Value) -> Result<Value> {
-    let mut stream = UnixStream::connect(state.join("core.sock"))
-        .await
-        .map_err(|e| {
-            Error::new(
-                "socket_unreachable",
-                format!("core socket is not reachable: {e}"),
-            )
-        })?;
+    request_at(&state.join("core.sock"), call, args).await
+}
+/// Send one call to a running core service at an explicit socket path and return its complete wire response.
+pub async fn request_at(socket_path: &Path, call: &str, args: Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket_path).await.map_err(|e| {
+        Error::new(
+            "socket_unreachable",
+            format!("core socket is not reachable: {e}"),
+        )
+    })?;
     stream
         .write_all(format!("{}\n", json!({"call":call,"args":args})).as_bytes())
         .await?;

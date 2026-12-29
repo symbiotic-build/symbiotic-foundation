@@ -255,8 +255,11 @@ The Warden job id uses the first 10 bytes of the directory's file name, replacin
 
 ```sh
 symbiotic-core --help
+symbiotic-core --version
 symbiotic-core --state /state serve
+symbiotic-core --state /state serve --socket /run/symbiotic-core/core.sock --allow-uid 990 --allow-uid 991
 symbiotic-core --state /state job.create '{"id":"job","kind":"review","product":"warden"}'
+symbiotic-core --socket /run/symbiotic-core/core.sock events.since '{"after":0}'
 symbiotic-core --state /state request.record -
 symbiotic-core --state /state budget.get '{"account":"codex-gmail"}'
 symbiotic-core --state /state decision.answer '<JSON args>'
@@ -267,15 +270,15 @@ symbiotic-core --state /state events.since '{"after":0}'
 symbiotic-core --state /state reconcile --day 2026-11-02 --warden-state /warden-state
 ```
 
-`--state DIR` precedes the subcommand. Otherwise `SYMBIOTIC_CORE_STATE` supplies the directory. Missing state or invalid usage exits 2. Call subcommands take one JSON argument or `-` to read stdin. Success prints the `ok` value on one stdout line and exits 0. A service error prints its error object on stderr and exits 1. An unreachable socket exits 2. Reconcile prints pretty JSON; it exits 0 for `passed`, 1 for failed checks and 2 for an error.
+`--state DIR` and optional `--socket PATH` precede the subcommand (otherwise `SYMBIOTIC_CORE_STATE` and `SYMBIOTIC_CORE_SOCKET` supply defaults; client subcommands default to `<state>/core.sock` when `--socket` is omitted). When `serve` is given any `--allow-uid` other than the owning user, `--socket` must point outside the `0700` state directory inside a `0750`/`2750` group-traversable directory so isolated service users can connect to the `0660` socket while `core.sqlite` and backups remain `0600`/`0700` owner-only. Missing state or invalid usage exits 2. Call subcommands take one JSON argument or `-` to read stdin. Success prints the `ok` value on one stdout line and exits 0. A service error prints its error object on stderr and exits 1. An unreachable socket exits 2. Reconcile prints pretty JSON; it exits 0 for `passed`, 1 for failed checks and 2 for an error.
 
 The server removes a stale socket only after a connection is refused. It authenticates the peer uid before reading a line. All calls use one writer connection behind a mutex on `spawn_blocking`. A separate connection runs backups. Backup failures go to stderr and retry at the next hour; they do not stop serving. Retention removes only regular files with the exact dated backup name pattern.
 
 ## Threat model
 
-The socket admits only peers with the server's effective uid. The server checks the owner before reading any line. Callers are the same user's gateway and Warden. The state folder, socket, store and backups give group and others no access. No untrusted input reaches the protocol under this owning-user trust model.
+By default, the socket admits only peers with the server's effective uid (`0600` socket inside a `0700` state directory). When cross-user isolation is enabled via `--socket PATH --allow-uid UID`, the socket is bound `0660` outside the `0700` state directory while `core.sqlite` and backups remain owner-only (`0600`/`0700`). The server authenticates each peer via `SO_PEERCRED` before reading any line: non-owner allowlisted peers are restricted to `request.record` and `budget.get`, while operator and reconciliation commands (`decision.answer`, `reconcile`, `job.*`, `events.since`) remain strictly reserved for the owning user (`forbidden` otherwise).
 
-Coverage-guided fuzzing (House Rules test-discipline, "code that parses untrusted input or exposes a network protocol") is not set up because no untrusted input reaches this protocol. The seeded malformed-input test checks that `dispatch` never panics. If the socket is ever exposed beyond the owning user, for example HTTP in step 4, a fuzz target becomes required.
+Coverage-guided fuzzing for the Core JSON request parser is provided by `fuzz/fuzz_targets/core_dispatch.rs` (`dispatch_for_peer` for both owner and non-owner callers), alongside the seeded malformed-input tests checking that `dispatch` never panics.
 
 ## Guarantees and their tests
 

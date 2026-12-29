@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 serde_json = "1"
 symbiotic-agent = { path = "../crates/symbiotic-agent" }
+symbiotic-core-service = { path = "../crates/symbiotic-core-service" }
 symbiotic-gateway = { path = "../crates/symbiotic-gateway" }
 symbiotic-harness = { path = "../crates/symbiotic-harness" }
 symbiotic-model = { path = "../crates/symbiotic-model", default-features = false }
@@ -38,6 +39,13 @@ bench = false
 [[bin]]
 name = "harness_protocol"
 path = "fuzz_targets/harness_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_dispatch"
+path = "fuzz_targets/core_dispatch.rs"
 test = false
 doc = false
 bench = false

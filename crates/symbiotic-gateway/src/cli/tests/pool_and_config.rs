@@ -1639,6 +1639,7 @@ async fn cli_peer_uid_refuses_foreign_uid_before_http2_handshake() {
     fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
     // Pick a UID strictly different from our own EUID so peer_cred refuses our connection.
+    // SAFETY: geteuid has no preconditions and accesses no caller memory.
     let foreign_uid = unsafe { libc::geteuid() }.wrapping_add(1);
     let sock_path = sock_dir.join("harness.sock");
     let cfg = base_gateway_config(
