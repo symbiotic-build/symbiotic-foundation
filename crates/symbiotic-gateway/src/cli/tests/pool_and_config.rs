@@ -25,6 +25,24 @@ fn driver_kind_deserializes_canonical_documented_names() {
 }
 
 #[test]
+fn cli_exit_limit_defaults_to_32_and_rejects_invalid_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli: CliConfig = serde_json::from_value(serde_json::json!({
+        "socket_path": dir.path().join("cli.sock"),
+        "runtime_root": dir.path().join("runtime"),
+        "accounts": [test_account("a1", DriverKind::AgyAcp)]
+    }))
+    .unwrap();
+    let mut cfg = base_gateway_config(dir.path(), cli);
+    assert_eq!(cfg.cli.as_ref().unwrap().max_exit_connections, 32);
+    cfg.validate_routes().unwrap();
+    for count in [0, Semaphore::MAX_PERMITS + 1] {
+        cfg.cli.as_mut().unwrap().max_exit_connections = count;
+        assert_eq!(cfg.validate_routes(), Err(GatewayError::InvalidRequest));
+    }
+}
+
+#[test]
 fn cli_config_rejects_duplicates_socket_collisions_and_agy_key_file() {
     let dir = tempfile::tempdir().unwrap();
     let cli = CliConfig {
@@ -32,6 +50,7 @@ fn cli_config_rejects_duplicates_socket_collisions_and_agy_key_file() {
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
         max_connections: 16,
+        max_exit_connections: default_max_exit_connections(),
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
         accounts: vec![
@@ -47,6 +66,7 @@ fn cli_config_rejects_duplicates_socket_collisions_and_agy_key_file() {
         socket_path: dir.path().join("pass.sock"),
         group_readable: false,
         max_connections: 16,
+        max_exit_connections: default_max_exit_connections(),
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
         accounts: vec![test_account("a1", DriverKind::AgyAcp)],
@@ -64,6 +84,7 @@ fn cli_config_rejects_duplicates_socket_collisions_and_agy_key_file() {
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
         max_connections: 16,
+        max_exit_connections: default_max_exit_connections(),
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
         accounts: vec![agy_with_key],
@@ -84,6 +105,7 @@ fn cli_config_rejects_passthrough_health_path_without_routes() {
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
         max_connections: 16,
+        max_exit_connections: default_max_exit_connections(),
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
         accounts: vec![test_account("a1", DriverKind::AgyAcp)],
@@ -121,6 +143,7 @@ async fn cli_pool_classifies_unsupported_requests_and_accounts() {
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
         max_connections: 16,
+        max_exit_connections: default_max_exit_connections(),
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
         accounts: vec![a1.clone(), a2.clone()],
@@ -178,6 +201,7 @@ async fn codex_cli_account_honors_quota_gate_refusal() {
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
         max_connections: 8,
+        max_exit_connections: default_max_exit_connections(),
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
         accounts: vec![codex.clone()],
@@ -235,6 +259,7 @@ async fn cli_pool_skips_cooldown_failed_account_and_selects_healthy_sibling() {
         socket_path: dir.path().join("cli.sock"),
         group_readable: false,
         max_connections: 8,
+        max_exit_connections: default_max_exit_connections(),
         runtime_root: dir.path().join("runtime"),
         egress_proxy: None,
         accounts: vec![a1.clone(), a2.clone()],
@@ -319,6 +344,7 @@ done
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![acc],
@@ -490,6 +516,7 @@ fn cli_config_validates_shared_account_policies_with_passthrough() {
             socket_path: dir.path().join("cli.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![acc],
@@ -578,6 +605,7 @@ done
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![acc],
@@ -708,6 +736,7 @@ done
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![acc],
@@ -821,6 +850,7 @@ esac
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![acc],
@@ -950,6 +980,7 @@ sleep 10
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![acc],
@@ -1206,6 +1237,7 @@ async fn gateway_cli_closed_codex_gate_throttles_core_lookups_after_offline_rest
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![codex],
@@ -1335,6 +1367,7 @@ sleep 10
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![acc],
@@ -1437,6 +1470,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens
             socket_path: sock_dir.join("harness.sock"),
             group_readable: false,
             max_connections: 16,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![codex],

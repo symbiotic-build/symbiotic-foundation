@@ -37,6 +37,7 @@ pub(super) fn serve(
             socket_path: sockets.join("harness.sock"),
             group_readable: false,
             max_connections: 32,
+            max_exit_connections: default_max_exit_connections(),
             runtime_root: dir.path().join("runtime"),
             egress_proxy: None,
             accounts: vec![account],

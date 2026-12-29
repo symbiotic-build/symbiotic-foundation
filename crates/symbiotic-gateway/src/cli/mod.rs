@@ -83,6 +83,9 @@ pub struct CliConfig {
     /// Maximum concurrent Unix socket connections accepted by the CLI server.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Maximum concurrent Unix exit connections across sessions.
+    #[serde(default = "default_max_exit_connections")]
+    pub max_exit_connections: usize,
     /// Root directory for ephemeral `0700` per-run CLI working directories and temp files.
     pub runtime_root: PathBuf,
     /// Optional outbound proxy (`http://`, `https://`, or `unix:///abs/path` Unix socket) inherited by CLI accounts unless overridden.
@@ -152,6 +155,10 @@ fn default_max_connections() -> usize {
     64
 }
 
+pub(crate) fn default_max_exit_connections() -> usize {
+    32
+}
+
 fn default_tenant() -> String {
     "default".into()
 }
@@ -177,6 +184,8 @@ pub(crate) fn validate(
         || !cli.runtime_root.is_absolute()
         || cli.max_connections == 0
         || cli.max_connections > Semaphore::MAX_PERMITS
+        || cli.max_exit_connections == 0
+        || cli.max_exit_connections > Semaphore::MAX_PERMITS
         || config.core_socket_path.is_none()
         || config.core_socket_path.as_deref() == Some(cli.socket_path.as_path())
         || cli.socket_path == config.passthrough.socket_path
@@ -696,6 +705,7 @@ pub(crate) fn requires_quota_gate(acc: &CliAccountConfig) -> bool {
 
 pub(crate) struct CliState {
     config: CliConfig,
+    exit_places: Arc<Semaphore>,
     pool: CliPool,
     api_keys: Arc<HashMap<String, Zeroizing<String>>>,
     records: Arc<Records>,
@@ -712,6 +722,7 @@ impl CliState {
         cli: &CliConfig,
         runtime: &Runtime,
         records: Arc<Records>,
+        exit_places: Arc<Semaphore>,
     ) -> Result<Arc<Self>, GatewayError> {
         symbiotic_ai_runtime::model::private_fs::ensure_private_dir(&cli.runtime_root)
             .map_err(|_| GatewayError::StateUnavailable)?;
@@ -732,6 +743,7 @@ impl CliState {
 
         Ok(Arc::new(Self {
             config: cli.clone(),
+            exit_places,
             pool,
             api_keys: Arc::new(api_keys),
             records,
@@ -1456,8 +1468,12 @@ async fn run_invocation_stream(
             Ok(Some(unix_path)) => {
                 let route_label = egress_bridge::format_cli_route_label(&invoke.family)
                     .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
-                let bridge = egress_bridge::EgressBridge::start(unix_path, route_label)
-                    .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
+                let bridge = egress_bridge::EgressBridge::start(
+                    unix_path,
+                    route_label,
+                    state.exit_places.clone(),
+                )
+                .map_err(|e| ("egress_bridge_failed".to_string(), e))?;
                 let url = bridge.proxy_url().to_string();
                 (Some(url), Some(bridge))
             }

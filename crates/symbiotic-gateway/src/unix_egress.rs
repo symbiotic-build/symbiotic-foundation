@@ -1,7 +1,11 @@
 //! Unix proxy validation and the CLI/login loopback bridge.
 
 use crate::cli::egress_bridge::EgressBridge;
-use std::path::{Component, Path};
+use std::{
+    path::{Component, Path},
+    sync::Arc,
+};
+use tokio::sync::Semaphore;
 
 pub(crate) fn valid(raw: &str) -> bool {
     let Some(path) = raw.strip_prefix("unix://") else {
@@ -18,12 +22,15 @@ pub(crate) fn valid(raw: &str) -> bool {
             .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
 }
 
-pub(crate) fn bridge(raw: Option<&str>) -> Result<Option<EgressBridge>, String> {
+pub(crate) fn bridge(
+    raw: Option<&str>,
+    exit_places: Arc<Semaphore>,
+) -> Result<Option<EgressBridge>, String> {
     raw.map(|raw| {
         if !valid(raw) {
             return Err("egress_proxy must be unix:///absolute/clean/path".into());
         }
-        EgressBridge::start(raw[7..].into(), "passthrough".into())
+        EgressBridge::start(raw[7..].into(), "passthrough".into(), exit_places)
     })
     .transpose()
 }
