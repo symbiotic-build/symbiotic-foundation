@@ -3,8 +3,8 @@
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_ARGV_ELEMENT_BYTES, MAX_CLI_LINE_BYTES,
     accumulate_cli_usage, accumulate_usage, apply_isolated_env, drain_stderr, prepare_empty_cwd,
-    push_bounded_text, read_bounded_line, record_latest_usage, replace_bounded_text,
-    try_extract_structured_output, wait_cancelled, write_private_file,
+    push_bounded_text, read_bounded_line, record_latest_usage, try_extract_structured_output,
+    wait_cancelled, write_private_file,
 };
 use crate::records::CliUsage;
 use serde_json::{Value, json};
@@ -319,7 +319,8 @@ pub(crate) async fn run(
             }) => {
                 final_status = status;
                 if !response.is_empty() {
-                    replace_bounded_text(&mut full_response, response, &mut response_truncated);
+                    full_response = response;
+                    response_truncated = false;
                 }
                 if so.is_some() {
                     structured_output = so;

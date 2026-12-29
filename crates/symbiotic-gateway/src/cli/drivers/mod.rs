@@ -228,6 +228,18 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
+/// Compute the exact extra bytes to pass to `reserve_exact` so a growing buffer doubles
+/// amortized while never reserving more than `max_bytes` total capacity (`G-02`).
+fn capped_reserve_delta(len: usize, cap: usize, additional: usize, max_bytes: usize) -> usize {
+    let required = len.saturating_add(additional).min(max_bytes);
+    if required <= cap {
+        return 0;
+    }
+    let doubled = cap.saturating_mul(2).max(64);
+    let target = doubled.max(required).min(max_bytes);
+    target.saturating_sub(len)
+}
+
 /// Discard the remainder of an oversized line up to and including `\n` (or EOF),
 /// returning the total discarded payload bytes (excluding `\n`) without allocating.
 async fn drain_oversized_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -282,6 +294,10 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
                     );
                     continue 'next_line;
                 }
+                let extra = capped_reserve_delta(buf.len(), buf.capacity(), pos, max_bytes);
+                if extra > 0 {
+                    buf.reserve_exact(extra);
+                }
                 buf.extend_from_slice(&avail[..pos]);
                 reader.consume(pos + 1);
                 if buf.last() == Some(&b'\r') {
@@ -301,6 +317,10 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
                     "cli stdout line exceeded cap; drained and skipped line"
                 );
                 continue 'next_line;
+            }
+            let extra = capped_reserve_delta(buf.len(), buf.capacity(), len, max_bytes);
+            if extra > 0 {
+                buf.reserve_exact(extra);
             }
             buf.extend_from_slice(avail);
             reader.consume(len);
@@ -365,10 +385,21 @@ mod hardening_tests {
         let mut eof_reader =
             tokio::io::BufReader::with_capacity(8, std::io::Cursor::new(vec![b'x'; 40]));
         assert_eq!(read_bounded_line(&mut eof_reader, 16).await.unwrap(), None);
+
+        // In-bounds multi-chunk line at exact cap must never reserve capacity past max_bytes.
+        let exact_line = format!("{}\n", "z".repeat(MAX_CLI_LINE_BYTES));
+        let mut exact_reader =
+            tokio::io::BufReader::with_capacity(3 * 1024 * 1024, std::io::Cursor::new(exact_line));
+        let got = read_bounded_line(&mut exact_reader, MAX_CLI_LINE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.len(), MAX_CLI_LINE_BYTES);
+        assert!(got.capacity() <= MAX_CLI_LINE_BYTES);
     }
 
     #[test]
-    fn push_and_replace_bounded_text_truncate_on_utf8_boundary_with_single_notice() {
+    fn push_bounded_text_truncates_on_utf8_boundary_within_capacity() {
         const NOTICE: &str = "\n[trunc]";
         const LIMIT: usize = 16;
 
@@ -378,12 +409,14 @@ mod hardening_tests {
         push_bounded_text_with_limit(&mut buf, "éééééé", LIMIT, NOTICE, &mut truncated);
         assert!(truncated);
         assert!(buf.len() <= LIMIT);
+        assert!(buf.capacity() <= LIMIT);
         assert_eq!(buf, "a".repeat(5) + "é\n[trunc]");
 
         // Subsequent deltas (even tiny 1-byte ones) must not append after the notice or duplicate it.
         push_bounded_text_with_limit(&mut buf, "z", LIMIT, NOTICE, &mut truncated);
         push_bounded_text_with_limit(&mut buf, "more text", LIMIT, NOTICE, &mut truncated);
         assert!(buf.len() <= LIMIT);
+        assert!(buf.capacity() <= LIMIT);
         assert_eq!(buf.matches(NOTICE).count(), 1);
         assert_eq!(buf, "a".repeat(5) + "é\n[trunc]");
 
@@ -396,6 +429,21 @@ mod hardening_tests {
         assert!(!spoof_trunc);
         assert_eq!(spoof, format!("{NOTICE}tail"));
 
+        // Three 3 MiB deltas must cap both len and capacity at MAX_CLI_RESPONSE_BYTES (never 12 MiB).
+        let chunk_3m = "a".repeat(3 * 1024 * 1024);
+        let mut three_m = String::new();
+        let mut three_m_trunc = false;
+        push_bounded_text(&mut three_m, &chunk_3m, &mut three_m_trunc);
+        assert!(!three_m_trunc);
+        push_bounded_text(&mut three_m, &chunk_3m, &mut three_m_trunc);
+        assert!(!three_m_trunc);
+        push_bounded_text(&mut three_m, &chunk_3m, &mut three_m_trunc);
+        assert!(three_m_trunc);
+        assert!(three_m.len() <= MAX_CLI_RESPONSE_BYTES);
+        assert!(three_m.capacity() <= MAX_CLI_RESPONSE_BYTES);
+        assert!(three_m.ends_with(CLI_RESPONSE_TRUNCATED_NOTICE));
+        assert_eq!(three_m.matches(CLI_RESPONSE_TRUNCATED_NOTICE).count(), 1);
+
         // Buffer hitting exact cap then overflowing rolls back cleanly for the single notice.
         let mut exact = "a".repeat(MAX_CLI_RESPONSE_BYTES - 1);
         let mut exact_trunc = false;
@@ -405,33 +453,9 @@ mod hardening_tests {
         push_bounded_text(&mut exact, "c", &mut exact_trunc);
         assert!(exact_trunc);
         assert!(exact.len() <= MAX_CLI_RESPONSE_BYTES);
+        assert!(exact.capacity() <= MAX_CLI_RESPONSE_BYTES);
         assert!(exact.ends_with(CLI_RESPONSE_TRUNCATED_NOTICE));
         assert_eq!(exact.matches(CLI_RESPONSE_TRUNCATED_NOTICE).count(), 1);
-
-        // Final Result replacement truncates cleanly on a UTF-8 char boundary and sets flag.
-        let mut replaced = String::new();
-        let mut rep_trunc = false;
-        replace_bounded_text_with_limit(
-            &mut replaced,
-            "1234567é901234567".into(),
-            LIMIT,
-            NOTICE,
-            &mut rep_trunc,
-        );
-        assert!(rep_trunc);
-        assert!(replaced.len() <= LIMIT);
-        assert_eq!(replaced, "1234567\n[trunc]");
-
-        // Replacing with an in-bounds response resets the truncated flag.
-        replace_bounded_text_with_limit(
-            &mut replaced,
-            "short".into(),
-            LIMIT,
-            NOTICE,
-            &mut rep_trunc,
-        );
-        assert!(!rep_trunc);
-        assert_eq!(replaced, "short");
     }
 
     #[cfg(unix)]
@@ -494,19 +518,38 @@ fn push_bounded_text_with_limit(
         return;
     }
     if dst.len().saturating_add(text.len()) <= max_bytes {
+        let extra = capped_reserve_delta(dst.len(), dst.capacity(), text.len(), max_bytes);
+        if extra > 0 {
+            dst.reserve_exact(extra);
+        }
         dst.push_str(text);
         return;
     }
     let content_budget = max_bytes.saturating_sub(notice.len());
+    let append_notice = notice.len() <= max_bytes;
+    let notice_len = if append_notice { notice.len() } else { 0 };
     if dst.len() > content_budget {
         let cut = floor_char_boundary(dst, content_budget);
         dst.truncate(cut);
+        let extra = capped_reserve_delta(dst.len(), dst.capacity(), notice_len, max_bytes);
+        if extra > 0 {
+            dst.reserve_exact(extra);
+        }
     } else {
         let remain = content_budget - dst.len();
         let take = floor_char_boundary(text, remain);
+        let extra = capped_reserve_delta(
+            dst.len(),
+            dst.capacity(),
+            take.saturating_add(notice_len),
+            max_bytes,
+        );
+        if extra > 0 {
+            dst.reserve_exact(extra);
+        }
         dst.push_str(&text[..take]);
     }
-    if notice.len() <= max_bytes {
+    if append_notice {
         dst.push_str(notice);
     }
     *truncated = true;
@@ -520,45 +563,6 @@ fn push_bounded_text_with_limit(
 /// boundary with a single truncation notice so callers keep receiving live deltas (`G-02`).
 pub(crate) fn push_bounded_text(dst: &mut String, text: &str, truncated: &mut bool) {
     push_bounded_text_with_limit(
-        dst,
-        text,
-        MAX_CLI_RESPONSE_BYTES,
-        CLI_RESPONSE_TRUNCATED_NOTICE,
-        truncated,
-    );
-}
-
-fn replace_bounded_text_with_limit(
-    dst: &mut String,
-    mut text: String,
-    max_bytes: usize,
-    notice: &str,
-    truncated: &mut bool,
-) {
-    if text.len() <= max_bytes {
-        *dst = text;
-        *truncated = false;
-        return;
-    }
-    let content_budget = max_bytes.saturating_sub(notice.len());
-    let cut = floor_char_boundary(&text, content_budget);
-    text.truncate(cut);
-    if notice.len() <= max_bytes {
-        text.push_str(notice);
-    }
-    text.shrink_to_fit();
-    *dst = text;
-    *truncated = true;
-    tracing::warn!(
-        max_bytes,
-        "cli final response exceeded cap; truncating buffered response"
-    );
-}
-
-/// Replace `dst` with `text`, truncating in-place at `MAX_CLI_RESPONSE_BYTES` on a UTF-8
-/// boundary with a single truncation notice if oversized (`G-02`).
-pub(crate) fn replace_bounded_text(dst: &mut String, text: String, truncated: &mut bool) {
-    replace_bounded_text_with_limit(
         dst,
         text,
         MAX_CLI_RESPONSE_BYTES,
