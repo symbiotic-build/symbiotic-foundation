@@ -210,7 +210,7 @@ pub async fn request_at(socket_path: &Path, call: &str, args: Value) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
 
     fn spawn_server(
         allowed: Vec<u32>,
@@ -230,18 +230,20 @@ mod tests {
         (state, run, sock, task)
     }
 
-    async fn call_ready(path: &Path, call: &str, args: Value) -> Result<Value> {
+    async fn connect_ready(path: &Path) -> UnixStream {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                match request_at(path, call, args.clone()).await {
+                match UnixStream::connect(path).await {
+                    Ok(stream) => return stream,
                     Err(e)
-                        if e.reason == "socket_unreachable"
-                            && (e.message.contains("No such file or directory")
-                                || e.message.contains("Connection refused")) =>
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
                     {
                         tokio::task::yield_now().await;
                     }
-                    res => return res,
+                    Err(e) => panic!("unexpected connect error for {path:?}: {e}"),
                 }
             }
         })
@@ -256,23 +258,16 @@ mod tests {
         let (owner, unlisted) = (caller.wrapping_add(1), caller.wrapping_add(2));
 
         // 1. Allowlisted non-owner peer: accounting succeeds; privileged calls return forbidden.
-        let (state, _run, sock, srv) = spawn_server(vec![caller], owner);
-        let budget = call_ready(&sock, "budget.get", json!({"account": "acct"}))
-            .await
-            .unwrap();
+        let (_state, _run, sock, srv) = spawn_server(vec![caller], owner);
+        let _ = connect_ready(&sock).await;
+        let budget = tokio::time::timeout(
+            Duration::from_secs(10),
+            request_at(&sock, "budget.get", json!({"account": "acct"})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(budget, json!({"ok": {"budgets": []}}));
-        assert_eq!(
-            fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
-            0o660
-        );
-        assert_eq!(
-            fs::metadata(state.path().join("core.sqlite"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o077,
-            0
-        );
         let dec = json!({"decision_id":"d","revision":1,"answer":{"kind":"option","optionId":"allow_over_limit"},"answered_by":{"id":"op","kind":"human","displayName":"Op"}});
         for (call, args) in [
             ("decision.answer", dec),
@@ -282,20 +277,33 @@ mod tests {
             ),
             ("events.since", json!({})),
         ] {
-            let r = call_ready(&sock, call, args).await.unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(10), request_at(&sock, call, args))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(r["error"]["reason"], "forbidden", "{call}");
         }
         srv.abort();
 
-        // 2. Unlisted peer with filesystem access to the socket is dropped before dispatch.
+        // 2. Unlisted peer with filesystem access connects, then is closed/reset before any reply.
         let (_s2, _r2, sock2, srv2) = spawn_server(vec![unlisted], owner);
-        let err = call_ready(&sock2, "budget.get", json!({"account": "acct"}))
+        let mut stream = connect_ready(&sock2).await;
+        let _ = stream
+            .write_all(b"{\"call\":\"budget.get\",\"args\":{\"account\":\"acct\"}}\n")
+            .await;
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
             .await
-            .unwrap_err();
-        assert!(
-            matches!(err.reason.as_str(), "socket_unreachable" | "io_error"),
-            "{err}"
-        );
+            .expect("unlisted peer close timed out");
+        match read {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!("expected EOF/reset for unlisted peer, got {other:?}"),
+        }
         srv2.abort();
     }
 }

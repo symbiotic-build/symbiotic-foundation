@@ -253,6 +253,21 @@ fn cli_records_a_heartbeat_and_lists_running_jobs() {
     assert_eq!(ok(state.path(), "events.since", json!({})), history);
 }
 
+fn wait_output_bounded(mut child: Child, limit: Duration) -> Output {
+    let deadline = Instant::now() + limit;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("symbiotic-core CLI child timed out after {limit:?}");
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
     use std::io::{BufRead, BufReader, ErrorKind};
@@ -342,14 +357,19 @@ fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
         0,
         "core.sqlite must remain owner-only even when core.sock is group-readable"
     );
-    let reply = Command::new(BIN)
-        .env("SYMBIOTIC_CORE_SOCKET", &env_dummy_sock)
-        .arg("--socket")
-        .arg(&sock_path)
-        .arg("budget.get")
-        .arg(json!({"account":"acct"}).to_string())
-        .output()
-        .unwrap();
+    let reply = wait_output_bounded(
+        Command::new(BIN)
+            .env("SYMBIOTIC_CORE_SOCKET", &env_dummy_sock)
+            .arg("--socket")
+            .arg(&sock_path)
+            .arg("budget.get")
+            .arg(json!({"account":"acct"}).to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(10),
+    );
     assert!(
         reply.status.success(),
         "{}",
