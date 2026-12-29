@@ -2,9 +2,9 @@
 
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_ARGV_ELEMENT_BYTES, MAX_CLI_LINE_BYTES,
-    MAX_CLI_RESPONSE_BYTES, accumulate_cli_usage, accumulate_usage, apply_isolated_env,
-    drain_stderr, prepare_empty_cwd, push_bounded_text, read_bounded_line, record_latest_usage,
-    try_extract_structured_output, wait_cancelled, write_private_file,
+    accumulate_cli_usage, accumulate_usage, apply_isolated_env, drain_stderr, prepare_empty_cwd,
+    push_bounded_text, read_bounded_line, record_latest_usage, try_extract_structured_output,
+    wait_cancelled, write_private_file,
 };
 use crate::records::CliUsage;
 use serde_json::{Value, json};
@@ -275,6 +275,7 @@ pub(crate) async fn run(
     let mut reader = BufReader::new(stdout);
 
     let mut full_response = String::new();
+    let mut response_truncated = false;
     let mut final_status = "success".to_string();
     let mut structured_output = None;
     let mut usage = UsageReport::default();
@@ -297,7 +298,7 @@ pub(crate) async fn run(
         };
         match parse_stream_line(&line) {
             Some(ClaudeEvent::TextDelta(text)) => {
-                push_bounded_text(&mut full_response, &text)?;
+                push_bounded_text(&mut full_response, &text, &mut response_truncated);
                 let _ = tx.send(ServerFrame::TextDelta { text }).await;
             }
             Some(ClaudeEvent::ToolEvent { name, status }) => {
@@ -318,12 +319,8 @@ pub(crate) async fn run(
             }) => {
                 final_status = status;
                 if !response.is_empty() {
-                    if response.len() > MAX_CLI_RESPONSE_BYTES {
-                        return Err(format!(
-                            "cli_response_too_large: exceeded {MAX_CLI_RESPONSE_BYTES} bytes"
-                        ));
-                    }
                     full_response = response;
+                    response_truncated = false;
                 }
                 if so.is_some() {
                     structured_output = so;
