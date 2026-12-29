@@ -11,7 +11,9 @@ async fn main() {
 #[cfg(unix)]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     use symbiotic_gateway::GatewayError;
-    use symbiotic_gateway::{Gateway, GatewayConfig, cli, passthrough, secrets::SecretSource};
+    use symbiotic_gateway::{
+        Gateway, GatewayConfig, admin, cli, passthrough, secrets::SecretSource,
+    };
     symbiotic_gateway::protect_process().map_err(|_| GatewayError::StateUnavailable)?;
     let mut args = std::env::args_os().skip(1);
     let first = args.next().ok_or(GatewayError::InvalidRequest)?;
@@ -58,12 +60,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let cli_listener = cli::bind(&process)?;
-    match (pass_listener, cli_listener) {
-        (Some(p), Some(c)) => Ok(symbiotic_gateway::serve_both(process, p, c).await?),
-        (Some(p), None) => Ok(passthrough::serve(process, p).await?),
-        (None, Some(c)) => Ok(cli::serve(process, c).await?),
-        (None, None) => Err(GatewayError::InvalidRequest.into()),
-    }
+    let admin_listener = admin::bind(&process)?;
+    symbiotic_gateway::serve_all(process, pass_listener, cli_listener, admin_listener)
+        .await
+        .map_err(Into::into)
 }
 
 #[cfg(not(unix))]
@@ -77,23 +77,54 @@ fn import_login(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(), symbiotic_gateway::GatewayError> {
     use symbiotic_gateway::GatewayError::InvalidRequest;
-    use symbiotic_gateway::{login::import_native, secrets::LoginFamily};
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("import")) {
+    use symbiotic_gateway::{
+        login::{import_native, inspect_store_identity},
+        secrets::LoginFamily,
+    };
+    let sub = args.next();
+    let parse_family = |raw: Option<&str>| match raw {
+        Some("chatgpt_codex") => Ok(LoginFamily::ChatgptCodex),
+        Some("xai_grok") => Ok(LoginFamily::XaiGrok),
+        Some("kimi_code") => Ok(LoginFamily::KimiCode),
+        Some("anthropic_claude") => Ok(LoginFamily::AnthropicClaude),
+        _ => Err(InvalidRequest),
+    };
+    if sub.as_deref() == Some(std::ffi::OsStr::new("identity")) {
+        let (mut family, mut store) = (None, None);
+        while let Some(flag) = args.next() {
+            match flag.to_str() {
+                Some("--family") if family.is_none() => {
+                    family = Some(parse_family(
+                        args.next().as_deref().and_then(|v| v.to_str()),
+                    )?);
+                }
+                Some("--store") if store.is_none() => {
+                    store = Some(std::path::PathBuf::from(args.next().ok_or(InvalidRequest)?));
+                }
+                _ => return Err(InvalidRequest),
+            }
+        }
+        let info = inspect_store_identity(
+            &store.ok_or(InvalidRequest)?,
+            family.ok_or(InvalidRequest)?,
+            1024 * 1024,
+        )?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info).map_err(|_| InvalidRequest)?
+        );
+        return Ok(());
+    }
+    if sub.as_deref() != Some(std::ffi::OsStr::new("import")) {
         return Err(InvalidRequest);
     }
     let (mut family, mut native, mut store, mut replace) = (None, None, None, false);
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--family") if family.is_none() => {
-                family = Some(
-                    match args.next().as_deref().and_then(|value| value.to_str()) {
-                        Some("chatgpt_codex") => LoginFamily::ChatgptCodex,
-                        Some("xai_grok") => LoginFamily::XaiGrok,
-                        Some("kimi_code") => LoginFamily::KimiCode,
-                        Some("anthropic_claude") => LoginFamily::AnthropicClaude,
-                        _ => return Err(InvalidRequest),
-                    },
-                );
+                family = Some(parse_family(
+                    args.next().as_deref().and_then(|v| v.to_str()),
+                )?);
             }
             Some("--native") if native.is_none() => {
                 native = Some(std::path::PathBuf::from(args.next().ok_or(InvalidRequest)?))

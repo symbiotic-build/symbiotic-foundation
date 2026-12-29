@@ -1355,7 +1355,7 @@ When `health_path` is configured, the process atomically publishes version-1 JSO
 at startup, on state changes and at least every 10 s. Runtime cooldown-write
 notifications also trigger publication when account cooldowns change.
 Each replacement is synced and has mode 0640; the provisioned directory supplies its group. The file contains
-only `version`, `state`, `updated_at` and per-route `name`, `login`, `expires_at`
+only `version`, `state`, `updated_at` and per-route `name`, `account`, `login`, `expires_at`
 and `cooldown_until`, plus `retried_events`, `waiting`, `rate_limits`,
 `rate_limits_seen_at` and `new_session_hold_until`, plus optional `balance`. Login states are `ok`,
 `expiring` within 300 s for Grok and Claude or two days for Codex and Kimi,
