@@ -19,6 +19,8 @@ fn seeded_malformed_lines_never_panic_and_return_exactly_one_json_result() {
         json!({"call":"job.heartbeat","args":{"id":"job"}}),
         json!({"call":"job.list","args":{"state":"running","limit":10}}),
         json!({"call":"request.record","args":recorded}),
+        json!({"call":"request.list","args":{"since_ms":1793600000000_i64,"limit":10}}),
+        json!({"call":"request.buckets","args":{"since_ms":1793600000000_i64,"bucket_secs":3600}}),
         json!({"call":"budget.get","args":{"account":"account"}}),
         json!({"call":"decision.answer","args":{"decision_id":"budget-account-weekly-exhausted-1","revision":1,"answer":{"kind":"option","optionId":"keep_refusing"},"answered_by":{"id":"operator","kind":"human","displayName":"Operator"}}}),
         json!({"call":"events.since","args":{"after":0,"limit":10}}),
