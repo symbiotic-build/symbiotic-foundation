@@ -226,6 +226,19 @@ impl RequestLog {
             trace.push_error(bytes);
         }
     }
+    fn has_trace_error(&self) -> bool {
+        self.trace.as_ref().is_some_and(|t| t.has_error())
+    }
+    fn prepare_trace_attempt(&mut self, route: &Route, began_ms: i64, effective_body: &[u8]) {
+        if let Some(trace) = &mut self.trace {
+            trace.prepare_attempt(
+                route.config.stream,
+                route.config.method,
+                began_ms,
+                effective_body,
+            );
+        }
+    }
     fn finish_record(&mut self) {
         if !std::mem::replace(&mut self.record_pending, false) {
             return;
@@ -298,10 +311,8 @@ impl RequestLog {
             self.refused = None;
             self.usage = None;
             self.meter = Default::default();
+            self.outcome = "cancelled".into();
             self.record_attempt = self.attempts.saturating_add(1);
-            if let Some(trace) = &mut self.trace {
-                trace.reset_for_attempt(route.config.stream, route.config.method);
-            }
         }
         self.account = route.config.record_account();
         self.record_route = route.config.name.clone();
@@ -898,6 +909,7 @@ impl Passthrough {
             let mut was_new = false;
             let mut quota_refused = false;
             wait.model = request_model.clone();
+            wait.prepare_trace_attempt(route, self.now().timestamp_millis(), &body);
             let queue_waited_ms = wait.total.as_millis() as u64;
             let next_attempt = wait.attempts.saturating_add(1);
             let sent = grant
@@ -1047,6 +1059,12 @@ impl Passthrough {
                         }
                     } else {
                         let body = error_body(&mut response, route.config.max_response_bytes).await;
+                        let secrets = route.secrets().await;
+                        if let Ok(bytes) = &body
+                            && let Ok(scrubbed) = scrub_failure(bytes, &secrets)
+                        {
+                            wait.capture_error(&scrubbed);
+                        }
                         let value = body
                             .as_ref()
                             .ok()
@@ -1089,6 +1107,7 @@ impl Passthrough {
                                     None,
                                 );
                                 *injected = login_request.headers().clone();
+                                wait.outcome = "upstream_status".into();
                                 wait.finish_record();
                                 continue;
                             }
@@ -1115,10 +1134,6 @@ impl Passthrough {
                         }
                         match body {
                             Ok(bytes) => {
-                                let secrets = route.secrets().await;
-                                if let Ok(scrubbed) = scrub_failure(&bytes, &secrets) {
-                                    wait.capture_error(&scrubbed);
-                                }
                                 let message = failure_message(&value, &secrets)?;
                                 let (mut code, mut class) =
                                     ResponsesAdapter::http_failure(status, &bytes);
@@ -1172,6 +1187,13 @@ impl Passthrough {
                     }
                 }
             };
+            wait.outcome = failure.code.clone();
+            if let Some(ref event_bytes) = failure.event
+                && !wait.has_trace_error()
+                && let Ok(scrubbed) = scrub_failure(event_bytes, &route.secrets().await)
+            {
+                wait.capture_error(&scrubbed);
+            }
             wait.finish_record();
             if proxy_connect_failure && failure.class == ErrorClass::Final {
                 log.warn(
@@ -1398,6 +1420,16 @@ impl Passthrough {
         } else {
             None
         };
+        // Dedicated read-only scrubber for trace capture: tees every received provider chunk
+        // immediately on arrival before JSON buffering or ItemJoin holding can discard/defer bytes.
+        let mut trace_scrubber = if wait.trace.is_some() {
+            Some(
+                CredentialScrubber::new(&route.secrets().await)
+                    .map_err(|_| GatewayError::InvalidProviderJson)?,
+            )
+        } else {
+            None
+        };
         let mut adapter = ResponsesAdapter::default();
         let mut chat_adapter = ChatCompletionsAdapter::default();
         let mut anthropic_observer =
@@ -1415,6 +1447,12 @@ impl Passthrough {
                 }
             };
             let Some(bytes) = next else {
+                if let Some(ts) = &mut trace_scrubber {
+                    let tail = ts.finish();
+                    if !tail.is_empty() {
+                        wait.capture_response(&tail);
+                    }
+                }
                 if kind == "application/json" {
                     if anthropic && route.config.method == PassthroughMethod::Post {
                         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&json) {
@@ -1441,6 +1479,10 @@ impl Passthrough {
                                 record, code, kind, ..
                             } => {
                                 wait.json_usage(&record.value, true);
+                                let secrets = route.secrets().await;
+                                if let Ok(scrubbed) = scrub_failure(&json, &secrets) {
+                                    wait.capture_error(&scrubbed);
+                                }
                                 return Ok(AnswerOutcome::Failure(Failure {
                                     status: 502,
                                     code,
@@ -1450,7 +1492,7 @@ impl Passthrough {
                                     message: failure_message(
                                         &serde_json::from_slice(&json)
                                             .map_err(|_| GatewayError::InvalidProviderJson)?,
-                                        &route.secrets().await,
+                                        &secrets,
                                     )?,
                                     new_session: false,
                                 }));
@@ -1478,13 +1520,6 @@ impl Passthrough {
                         clean.extend(scrubber.finish());
                         json = clean;
                     }
-                    if wait.trace.is_some() {
-                        if scrubber.is_some() {
-                            wait.capture_response(&json);
-                        } else if let Ok(scrubbed) = scrub_failure(&json, &route.secrets().await) {
-                            wait.capture_response(&scrubbed);
-                        }
-                    }
                     if !*started {
                         self.answer_head(route, response, write, &kind, wait)
                             .await?;
@@ -1504,7 +1539,6 @@ impl Passthrough {
                     if let Some(scrubber) = &mut scrubber {
                         let tail = scrubber.finish();
                         if !tail.is_empty() {
-                            wait.capture_response(&tail);
                             if !*started {
                                 self.answer_head(route, response, write, &kind, wait)
                                     .await?;
@@ -1528,6 +1562,12 @@ impl Passthrough {
             if received > route.config.max_response_bytes {
                 return Ok(AnswerOutcome::Terminated("response_too_large"));
             }
+            if let Some(ts) = &mut trace_scrubber {
+                let clean = ts.feed(&bytes);
+                if !clean.is_empty() {
+                    wait.capture_response(&clean);
+                }
+            }
             if kind == "application/json" {
                 json.extend_from_slice(&bytes);
                 continue;
@@ -1546,7 +1586,6 @@ impl Passthrough {
                     bytes.to_vec()
                 };
                 if !clean.is_empty() {
-                    wait.capture_response(&clean);
                     if !*started {
                         self.answer_head(route, response, write, &kind, wait)
                             .await?;
@@ -1675,13 +1714,6 @@ impl Passthrough {
                     }
                 }
                 if !clean.is_empty() {
-                    if wait.trace.is_some() {
-                        if scrubber.is_some() {
-                            wait.capture_response(&clean);
-                        } else if let Ok(scrubbed) = scrub_failure(&clean, &route.secrets().await) {
-                            wait.capture_response(&scrubbed);
-                        }
-                    }
                     if !*started {
                         self.answer_head(route, response, write, &kind, wait)
                             .await?;
@@ -1690,6 +1722,12 @@ impl Passthrough {
                     chunk(write, &clean).await?;
                 }
                 if completed {
+                    if let Some(ts) = &mut trace_scrubber {
+                        let tail = ts.finish();
+                        if !tail.is_empty() {
+                            wait.capture_response(&tail);
+                        }
+                    }
                     return Ok(AnswerOutcome::Complete);
                 }
             }

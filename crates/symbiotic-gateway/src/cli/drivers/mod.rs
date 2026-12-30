@@ -577,12 +577,48 @@ pub(crate) fn push_bounded_text(dst: &mut String, text: &str, truncated: &mut bo
     );
 }
 
-/// Drain child stderr asynchronously without unbounded allocation so pipe buffers cannot deadlock.
-pub(crate) fn drain_stderr(stderr: Option<ChildStderr>) -> JoinHandle<()> {
+/// Drain child stderr asynchronously without unbounded allocation so pipe buffers cannot deadlock,
+/// teeing bounded credential-scrubbed bytes into `tx`'s trace collector when active.
+pub(crate) fn drain_stderr_traced(
+    stderr: Option<ChildStderr>,
+    tx: &crate::cli::FrameSender,
+    api_key: Option<&str>,
+) -> JoinHandle<()> {
+    let tx = tx.clone();
+    let secrets: Vec<String> = api_key
+        .filter(|k| !k.is_empty())
+        .map(|k| vec![k.to_owned()])
+        .unwrap_or_default();
     tokio::spawn(async move {
         if let Some(mut err) = stderr {
+            let capture = tx.has_trace();
+            let mut scrubber = if capture && !secrets.is_empty() {
+                symbiotic_ai_runtime::model::CredentialScrubber::new(&secrets).ok()
+            } else {
+                None
+            };
             let mut scratch = [0u8; 4096];
-            while matches!(err.read(&mut scratch).await, Ok(n) if n > 0) {}
+            while let Ok(n) = err.read(&mut scratch).await {
+                if n == 0 {
+                    break;
+                }
+                if capture {
+                    if let Some(ref mut s) = scrubber {
+                        let clean = s.feed(&scratch[..n]);
+                        if !clean.is_empty() {
+                            tx.observe_raw_stderr(&clean);
+                        }
+                    } else {
+                        tx.observe_raw_stderr(&scratch[..n]);
+                    }
+                }
+            }
+            if capture && let Some(ref mut s) = scrubber {
+                let tail = s.finish();
+                if !tail.is_empty() {
+                    tx.observe_raw_stderr(&tail);
+                }
+            }
         }
     })
 }

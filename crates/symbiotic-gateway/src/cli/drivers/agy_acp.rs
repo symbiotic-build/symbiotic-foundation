@@ -2,7 +2,7 @@
 
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_CLI_LINE_BYTES, accumulate_cli_usage,
-    accumulate_usage, apply_isolated_env, drain_stderr, prepare_agy_cwd, push_bounded_text,
+    accumulate_usage, apply_isolated_env, drain_stderr_traced, prepare_agy_cwd, push_bounded_text,
     read_bounded_line, record_latest_usage, wait_cancelled,
 };
 use crate::records::CliUsage;
@@ -161,7 +161,7 @@ pub(crate) async fn run(
         .stdout
         .take()
         .ok_or_else(|| "missing child stdout".to_string())?;
-    let stderr_task = drain_stderr(child.stderr.take());
+    let stderr_task = drain_stderr_traced(child.stderr.take(), &tx, None);
 
     let mut reader = BufReader::new(stdout);
     let mut next_id: u64 = 1;
@@ -540,6 +540,7 @@ async fn wait_for_response(
                 "agy acp stdout closed before response id={expected_id}"
             ));
         };
+        tx.observe_raw_stdout_line(&raw_line, None);
         match decode_acp_line(&raw_line, expected_id) {
             AcpLineEvent::Ignore => {}
             AcpLineEvent::Response(res) => return res,

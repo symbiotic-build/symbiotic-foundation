@@ -1197,6 +1197,55 @@ impl FrameSender {
         }
     }
 
+    pub(crate) fn has_trace(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    pub(crate) fn observe_raw_stdout_line(&self, line: &str, api_key: Option<&str>) {
+        let Some(ref collector) = self.trace else {
+            return;
+        };
+        let mut raw = Vec::with_capacity(line.len() + 1);
+        raw.extend_from_slice(line.as_bytes());
+        raw.push(b'\n');
+        let clean = match api_key.filter(|k| !k.is_empty()) {
+            Some(key) => {
+                if let Ok(mut scrubber) =
+                    symbiotic_ai_runtime::model::CredentialScrubber::new(&[key.to_owned()])
+                {
+                    let mut out = scrubber.feed(&raw);
+                    out.extend(scrubber.finish());
+                    out
+                } else {
+                    raw
+                }
+            }
+            None => raw,
+        };
+        collector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe_raw_stdout(&clean);
+    }
+
+    pub(crate) fn observe_raw_stderr(&self, bytes: &[u8]) {
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_raw_stderr(bytes);
+        }
+    }
+
+    pub(crate) fn observe_mcp_response(&self, id: &str, status: u16, body: &serde_json::Value) {
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_mcp_response(id, status, body);
+        }
+    }
+
     pub(crate) async fn send(&self, frame: ServerFrame) -> Result<(), ()> {
         if let Some(ref collector) = self.trace {
             collector
@@ -1423,6 +1472,83 @@ async fn run_invocation_stream(
     let run_id = run_header.clone().unwrap_or_else(|| request_id.clone());
     let job_id = run_header.clone().unwrap_or_else(|| machine.clone());
 
+    let (mut trace_guard, trace_collector) = match state.trace_archive {
+        Some(ref archive) => {
+            let (guard, collector) = crate::trace_archive::CliTraceGuard::start(
+                Arc::clone(archive),
+                request_id.clone(),
+                job_id.clone(),
+                format!("cli:{}", invoke.family),
+                String::new(),
+                invoke
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| invoke.family.clone()),
+                None,
+                &invoke,
+                (state.records.clock)().timestamp_millis(),
+            );
+            (Some(guard), Some(collector))
+        }
+        None => (None, None),
+    };
+    let tx = match trace_collector {
+        Some(ref collector) => tx.with_trace(Arc::clone(collector)),
+        None => tx,
+    };
+
+    let outcome = run_validated_invocation(
+        reader,
+        invoke,
+        request_id,
+        run_id,
+        job_id,
+        Arc::clone(&state),
+        passthrough,
+        tx,
+        shutdown_rx,
+        &mut trace_guard,
+    )
+    .await;
+    if let Err((ref code, ref msg)) = outcome
+        && let Some(guard) = trace_guard.take()
+    {
+        let status = match code.as_str() {
+            "quota_exhausted" => 402,
+            "protocol_error" | "invalid_input" => 400,
+            "untested_binary" => 403,
+            "cancelled" => 499,
+            "account_unavailable" | "gateway_stopping" => 503,
+            "invocation_timed_out" => 504,
+            "driver_failed" => 502,
+            _ => 500,
+        };
+        guard.finish(
+            status,
+            code.clone(),
+            crate::trace_archive::CliTerminalDetail {
+                error_message: Some(msg.clone()),
+                ..Default::default()
+            },
+            (state.records.clock)().timestamp_millis(),
+        );
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_validated_invocation(
+    mut reader: NdjsonReader,
+    invoke: InvokeRequest,
+    request_id: String,
+    run_id: String,
+    job_id: String,
+    state: Arc<CliState>,
+    passthrough: Option<&crate::passthrough::Passthrough>,
+    tx: FrameSender,
+    mut shutdown_rx: watch::Receiver<bool>,
+    trace_guard: &mut Option<crate::trace_archive::CliTraceGuard>,
+) -> Result<(), (String, String)> {
     let lease = match acquire_in_turn(&state, &invoke, passthrough, &tx, &mut shutdown_rx).await {
         Ok(lease) => lease,
         Err((code, msg, scope)) => {
@@ -1482,27 +1608,16 @@ async fn run_invocation_stream(
         .clone()
         .or_else(|| lease.account.default_model.clone())
         .unwrap_or_else(|| invoke.family.clone());
-    let (mut trace_guard, trace_collector) = match state.trace_archive {
-        Some(ref archive) => {
-            let (guard, collector) = crate::trace_archive::CliTraceGuard::start(
-                Arc::clone(archive),
-                request_id.clone(),
-                job_id.clone(),
-                format!("cli:{}", invoke.family),
-                lease.account.record_account(),
-                model_name_initial,
-                lease.account.driver,
-                &invoke,
-                (state.records.clock)().timestamp_millis(),
-            );
-            (Some(guard), Some(collector))
+    if let Some(guard) = trace_guard.as_mut() {
+        guard.set_selected(
+            lease.account.record_account(),
+            model_name_initial,
+            lease.account.driver,
+        );
+        if let Some(key) = api_key.as_deref() {
+            guard.add_secret(key);
         }
-        None => (None, None),
-    };
-    let tx = match trace_collector {
-        Some(ref collector) => tx.with_trace(Arc::clone(collector)),
-        None => tx,
-    };
+    }
 
     let worker_tools = match invoke.mode {
         Mode::McpBridge => true,
@@ -1523,6 +1638,9 @@ async fn run_invocation_stream(
         (None, None)
     };
     let mcp_endpoint: Option<McpEndpoint> = relay.as_ref().map(|r| r.endpoint().clone());
+    if let (Some(guard), Some(ep)) = (trace_guard.as_mut(), mcp_endpoint.as_ref()) {
+        guard.add_secret(&ep.bearer_token);
+    }
 
     let raw_egress_proxy = lease
         .account
@@ -1574,7 +1692,6 @@ async fn run_invocation_stream(
     let protocol_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let cancel_reader_tx = cancel_tx.clone();
     let reader_protocol_err = Arc::clone(&protocol_err);
-    let reader_trace_collector = trace_collector.clone();
     let reader_task = tokio::spawn(async move {
         loop {
             let line = match reader.next_line().await {
@@ -1602,12 +1719,6 @@ async fn run_invocation_stream(
             };
             match frame {
                 ClientFrame::McpResponse { id, status, body } => {
-                    if let Some(ref collector) = reader_trace_collector {
-                        collector
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .observe_mcp_response(&id, status, &body);
-                    }
                     if let Some(ref handle) = relay_handle {
                         handle.deliver_response(&id, status, body);
                     }
@@ -1849,16 +1960,6 @@ async fn run_invocation_stream(
             } else {
                 502
             };
-            if let Some(guard) = trace_guard.take() {
-                guard.finish(
-                    status_code,
-                    outcome.status.clone(),
-                    Some(&outcome.response),
-                    outcome.structured_output.as_ref(),
-                    post_dispatch_protocol_err.clone(),
-                    now.timestamp_millis(),
-                );
-            }
             let record = RequestRecord {
                 request_id: request_id.clone(),
                 job_id,
@@ -1892,25 +1993,68 @@ async fn run_invocation_stream(
                         )
                     }
                 };
-                return Err((
-                    "receipt_persist_failed".to_string(),
-                    format!(
-                        "provider completed request_id={request_id} but durable outbox persistence failed{cooldown_detail}; outcome uncertain — inspect workspace and provider logs before retrying"
-                    ),
-                ));
+                let err_msg = format!(
+                    "provider completed request_id={request_id} but durable outbox persistence failed{cooldown_detail}; outcome uncertain — inspect workspace and provider logs before retrying"
+                );
+                if let Some(guard) = trace_guard.take() {
+                    guard.finish(
+                        500,
+                        "receipt_persist_failed".into(),
+                        crate::trace_archive::CliTerminalDetail {
+                            final_response: Some(&outcome.response),
+                            structured_output: outcome.structured_output.as_ref(),
+                            usage: Some(&outcome.usage),
+                            native_exit: outcome.native_exit,
+                            error_message: Some(err_msg.clone()),
+                        },
+                        now.timestamp_millis(),
+                    );
+                }
+                return Err(("receipt_persist_failed".to_string(), err_msg));
             }
             if let Err(err) = lease.finish(succeeded, None, now).await {
-                return Err((
-                    "cooldown_persist_failed".to_string(),
-                    format!(
-                        "provider finished with status={} (request_id={request_id}), but durable cooldown persistence failed for account {account_id} ({err}); admission halted for account {account_id} until gateway recovery",
-                        outcome.status
-                    ),
-                ));
+                let err_msg = format!(
+                    "provider finished with status={} (request_id={request_id}), but durable cooldown persistence failed for account {account_id} ({err}); admission halted for account {account_id} until gateway recovery",
+                    outcome.status
+                );
+                if let Some(guard) = trace_guard.take() {
+                    guard.finish(
+                        500,
+                        "cooldown_persist_failed".into(),
+                        crate::trace_archive::CliTerminalDetail {
+                            final_response: Some(&outcome.response),
+                            structured_output: outcome.structured_output.as_ref(),
+                            usage: Some(&outcome.usage),
+                            native_exit: outcome.native_exit,
+                            error_message: Some(err_msg.clone()),
+                        },
+                        now.timestamp_millis(),
+                    );
+                }
+                return Err(("cooldown_persist_failed".to_string(), err_msg));
             }
             if let Some(proto_msg) = post_dispatch_protocol_err {
+                if let Some(guard) = trace_guard.take() {
+                    guard.finish(
+                        400,
+                        "protocol_error".into(),
+                        crate::trace_archive::CliTerminalDetail {
+                            final_response: Some(&outcome.response),
+                            structured_output: outcome.structured_output.as_ref(),
+                            usage: Some(&outcome.usage),
+                            native_exit: outcome.native_exit,
+                            error_message: Some(proto_msg.clone()),
+                        },
+                        now.timestamp_millis(),
+                    );
+                }
                 return Err(("protocol_error".to_string(), proto_msg));
             }
+            let final_status = outcome.status.clone();
+            let final_response = outcome.response.clone();
+            let final_structured = outcome.structured_output.clone();
+            let final_usage = outcome.usage.clone();
+            let final_native_exit = outcome.native_exit;
             if let Some(exit) = outcome.native_exit {
                 let _ = tx
                     .send(ServerFrame::Exit {
@@ -1927,6 +2071,20 @@ async fn run_invocation_stream(
                         usage: outcome.usage,
                     })
                     .await;
+            }
+            if let Some(guard) = trace_guard.take() {
+                guard.finish(
+                    status_code,
+                    final_status,
+                    crate::trace_archive::CliTerminalDetail {
+                        final_response: Some(&final_response),
+                        structured_output: final_structured.as_ref(),
+                        usage: Some(&final_usage),
+                        native_exit: final_native_exit,
+                        error_message: None,
+                    },
+                    now.timestamp_millis(),
+                );
             }
             Ok(())
         }
@@ -1947,9 +2105,10 @@ async fn run_invocation_stream(
                 guard.finish(
                     failure.status,
                     failure.code.to_string(),
-                    None,
-                    None,
-                    Some(failure.message.clone()),
+                    crate::trace_archive::CliTerminalDetail {
+                        error_message: Some(failure.message.clone()),
+                        ..Default::default()
+                    },
                     now.timestamp_millis(),
                 );
             }

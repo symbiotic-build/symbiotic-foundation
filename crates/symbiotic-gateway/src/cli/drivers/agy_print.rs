@@ -3,7 +3,7 @@
 
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_CLI_LINE_BYTES, accumulate_cli_usage,
-    accumulate_usage, agy_acp::StoredSession, agy_native, drain_stderr, push_bounded_text,
+    accumulate_usage, agy_acp::StoredSession, agy_native, drain_stderr_traced, push_bounded_text,
     read_bounded_line, record_latest_usage, try_extract_structured_output, wait_cancelled,
 };
 use crate::records::CliUsage;
@@ -161,7 +161,11 @@ pub(crate) async fn run(
         .stdout
         .take()
         .ok_or_else(|| "missing child stdout".to_string())?;
-    let stderr_task = drain_stderr(child.stderr.take());
+    let stderr_task = drain_stderr_traced(
+        child.stderr.take(),
+        &tx,
+        ctx.api_key.as_deref().map(String::as_str),
+    );
     let mut reader = BufReader::new(stdout);
 
     let mut full_response = String::new();
@@ -190,6 +194,7 @@ pub(crate) async fn run(
         let Some(line) = next else {
             break;
         };
+        tx.observe_raw_stdout_line(&line, ctx.api_key.as_deref().map(String::as_str));
         match parse_stream_line(&line) {
             Some(AgyPrintEvent::Session(id)) => stored.id = Some(id),
             Some(AgyPrintEvent::TextDelta(text)) => {

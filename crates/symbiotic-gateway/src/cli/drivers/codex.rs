@@ -2,9 +2,9 @@
 
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_CLI_LINE_BYTES, accumulate_cli_usage,
-    accumulate_usage, apply_isolated_env, drain_stderr, prepare_empty_cwd, push_bounded_text,
-    read_bounded_line, record_latest_usage, try_extract_structured_output, wait_cancelled,
-    write_private_file,
+    accumulate_usage, apply_isolated_env, drain_stderr_traced, prepare_empty_cwd,
+    push_bounded_text, read_bounded_line, record_latest_usage, try_extract_structured_output,
+    wait_cancelled, write_private_file,
 };
 use crate::records::CliUsage;
 use serde_json::Value;
@@ -200,7 +200,11 @@ pub(crate) async fn run(
         .stdout
         .take()
         .ok_or_else(|| "missing child stdout".to_string())?;
-    let stderr_task = drain_stderr(child.stderr.take());
+    let stderr_task = drain_stderr_traced(
+        child.stderr.take(),
+        &tx,
+        ctx.api_key.as_deref().map(String::as_str),
+    );
     let mut reader = BufReader::new(stdout);
 
     let mut full_response = String::new();
@@ -227,6 +231,7 @@ pub(crate) async fn run(
         let Some(line) = next else {
             break;
         };
+        tx.observe_raw_stdout_line(&line, ctx.api_key.as_deref().map(String::as_str));
         match parse_stream_line(&line) {
             Some(CodexEvent::MessageText(text)) => {
                 if !full_response.is_empty() {

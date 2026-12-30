@@ -316,25 +316,35 @@ impl RelayState {
                     refuse_long_answer(&mut body, limit);
                 }
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                self.tx_to_worker
+                    .observe_mcp_response(&relay_id, status.as_u16(), &body);
                 if status == StatusCode::ACCEPTED {
                     empty_accepted_response()
                 } else {
                     json_response(status, &body)
                 }
             }
-            Ok(Err(_)) => json_response(
-                StatusCode::BAD_GATEWAY,
-                &serde_json::json!({"error": "worker_cancelled"}),
-            ),
+            Ok(Err(_)) => {
+                let body = serde_json::json!({"error": "worker_cancelled"});
+                self.tx_to_worker.observe_mcp_response(
+                    &relay_id,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    &body,
+                );
+                json_response(StatusCode::BAD_GATEWAY, &body)
+            }
             Err(_) => {
                 self.pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&relay_id);
-                json_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    &serde_json::json!({"error": "worker_mcp_timeout"}),
-                )
+                let body = serde_json::json!({"error": "worker_mcp_timeout"});
+                self.tx_to_worker.observe_mcp_response(
+                    &relay_id,
+                    StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                    &body,
+                );
+                json_response(StatusCode::GATEWAY_TIMEOUT, &body)
             }
         }
     }
