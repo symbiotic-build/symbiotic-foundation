@@ -250,19 +250,6 @@ impl Login {
                     return;
                 };
                 let mut state = login.state.lock().await;
-                // Renewal publishes LoginRequired while an exchange is in flight.
-                // Inspect only its settled result under the mutex before renewing or stopping,
-                // so a settled terminal RenewalFailed is never overwritten by check_fence().
-                if state.failure == Some(LoginHealth::LoginRequired)
-                    || (state.failure == Some(LoginHealth::RenewalFailed) && !state.retry_renewal)
-                {
-                    tracing::warn!(
-                        family = ?login.family,
-                        health = ?state.failure,
-                        "proactive login renewal stopped"
-                    );
-                    return;
-                }
                 match login.renew(&mut state, false).await {
                     Ok(true) => {
                         tracing::info!(
@@ -1733,10 +1720,14 @@ mod tests {
             login.after_unauthorized(&mut request).await,
             Err(UNAVAILABLE)
         );
-        // Yield so the proactive worker observes the published terminal state and exits.
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        // Wait deterministically for the proactive worker to observe the terminal state and exit.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while login.health_state.receiver_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("proactive renewal worker must exit after terminal renewal_failed");
         assert_eq!(login.health().await.unwrap().0, LoginHealth::RenewalFailed);
         assert!(login.request().await.is_err());
         assert_eq!(login.health().await.unwrap().0, LoginHealth::RenewalFailed);
