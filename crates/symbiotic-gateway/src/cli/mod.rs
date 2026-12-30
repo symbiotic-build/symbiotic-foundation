@@ -704,6 +704,7 @@ pub(crate) struct CliState {
     pool: CliPool,
     api_keys: Arc<HashMap<String, Zeroizing<String>>>,
     records: Arc<Records>,
+    trace_archive: Option<Arc<crate::trace_archive::TraceArchive>>,
     io_timeout: Duration,
     shutdown_tx: watch::Sender<bool>,
     invocations: Mutex<Option<JoinSet<bool>>>,
@@ -717,6 +718,7 @@ impl CliState {
         cli: &CliConfig,
         runtime: &Runtime,
         records: Arc<Records>,
+        trace_archive: Option<Arc<crate::trace_archive::TraceArchive>>,
     ) -> Result<Arc<Self>, GatewayError> {
         symbiotic_ai_runtime::model::private_fs::ensure_private_dir(&cli.runtime_root)
             .map_err(|_| GatewayError::StateUnavailable)?;
@@ -740,6 +742,7 @@ impl CliState {
             pool,
             api_keys: Arc::new(api_keys),
             records,
+            trace_archive,
             io_timeout: Duration::from_secs(gateway_cfg.io_timeout_seconds),
             shutdown_tx,
             invocations: Mutex::new(Some(JoinSet::new())),
@@ -869,6 +872,9 @@ pub(crate) async fn serve_until_with_flush_hook(
                     let _ = tx.send(());
                 }
                 state.records.outbox.flush().await?;
+                if let Some(ref archive) = state.trace_archive {
+                    archive.flush().await;
+                }
                 if timed_out || state.persist_failed.load(Ordering::Acquire) {
                     return Err(GatewayError::StateUnavailable);
                 }
@@ -1175,35 +1181,91 @@ pub(crate) enum OutboundFrame {
 }
 
 #[derive(Clone)]
-pub(crate) struct FrameSender(mpsc::Sender<OutboundFrame>);
+pub(crate) struct FrameSender {
+    tx: mpsc::Sender<OutboundFrame>,
+    trace: Option<Arc<Mutex<crate::trace_archive::CliTraceCollector>>>,
+}
 
 impl FrameSender {
+    pub(crate) fn with_trace(
+        &self,
+        collector: Arc<Mutex<crate::trace_archive::CliTraceCollector>>,
+    ) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            trace: Some(collector),
+        }
+    }
+
+    pub(crate) fn has_trace(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    pub(crate) fn observe_raw_stdout_bytes(&self, bytes: &[u8]) {
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_raw_stdout(bytes);
+        }
+    }
+
+    pub(crate) fn observe_raw_stderr(&self, bytes: &[u8]) {
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_raw_stderr(bytes);
+        }
+    }
+
+    pub(crate) fn observe_mcp_response(&self, id: &str, status: u16, body: &serde_json::Value) {
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_mcp_response(id, status, body);
+        }
+    }
+
     pub(crate) async fn send(&self, frame: ServerFrame) -> Result<(), ()> {
-        self.0
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_server_frame(&frame);
+        }
+        self.tx
             .send(OutboundFrame::Frame(frame))
             .await
             .map_err(|_| ())
     }
 
     pub(crate) async fn send_encoded(&self, bytes: Bytes) -> Result<(), ()> {
-        self.0
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_encoded_frame(&bytes);
+        }
+        self.tx
             .send(OutboundFrame::Encoded(bytes))
             .await
             .map_err(|_| ())
     }
 
     pub(crate) async fn closed(&self) {
-        self.0.closed().await
+        self.tx.closed().await
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.tx.is_closed()
     }
 }
 
 pub(crate) fn frame_channel(cap: usize) -> (FrameSender, mpsc::Receiver<OutboundFrame>) {
     let (tx, rx) = mpsc::channel(cap);
-    (FrameSender(tx), rx)
+    (FrameSender { tx, trace: None }, rx)
 }
 
 fn encode_server_frames(
@@ -1392,6 +1454,83 @@ async fn run_invocation_stream(
     let run_id = run_header.clone().unwrap_or_else(|| request_id.clone());
     let job_id = run_header.clone().unwrap_or_else(|| machine.clone());
 
+    let (mut trace_guard, trace_collector) = match state.trace_archive {
+        Some(ref archive) => {
+            let (guard, collector) = crate::trace_archive::CliTraceGuard::start(
+                Arc::clone(archive),
+                request_id.clone(),
+                job_id.clone(),
+                format!("cli:{}", invoke.family),
+                String::new(),
+                invoke
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| invoke.family.clone()),
+                None,
+                &invoke,
+                (state.records.clock)().timestamp_millis(),
+            );
+            (Some(guard), Some(collector))
+        }
+        None => (None, None),
+    };
+    let tx = match trace_collector {
+        Some(ref collector) => tx.with_trace(Arc::clone(collector)),
+        None => tx,
+    };
+
+    let outcome = run_validated_invocation(
+        reader,
+        invoke,
+        request_id,
+        run_id,
+        job_id,
+        Arc::clone(&state),
+        passthrough,
+        tx,
+        shutdown_rx,
+        &mut trace_guard,
+    )
+    .await;
+    if let Err((ref code, ref msg)) = outcome
+        && let Some(guard) = trace_guard.take()
+    {
+        let status = match code.as_str() {
+            "quota_exhausted" => 402,
+            "protocol_error" | "invalid_input" => 400,
+            "untested_binary" | tested_binary::UNTESTED => 403,
+            "cancelled" => 499,
+            "account_unavailable" | "gateway_stopping" => 503,
+            "invocation_timed_out" => 504,
+            "driver_failed" => 502,
+            _ => 500,
+        };
+        guard.finish(
+            status,
+            code.clone(),
+            crate::trace_archive::CliTerminalDetail {
+                error_message: Some(msg.clone()),
+                ..Default::default()
+            },
+            (state.records.clock)().timestamp_millis(),
+        );
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_validated_invocation(
+    mut reader: NdjsonReader,
+    invoke: InvokeRequest,
+    request_id: String,
+    run_id: String,
+    job_id: String,
+    state: Arc<CliState>,
+    passthrough: Option<&crate::passthrough::Passthrough>,
+    tx: FrameSender,
+    mut shutdown_rx: watch::Receiver<bool>,
+    trace_guard: &mut Option<crate::trace_archive::CliTraceGuard>,
+) -> Result<(), (String, String)> {
     let lease = match acquire_in_turn(&state, &invoke, passthrough, &tx, &mut shutdown_rx).await {
         Ok(lease) => lease,
         Err((code, msg, scope)) => {
@@ -1446,6 +1585,22 @@ async fn run_invocation_stream(
 
     let api_key = state.api_keys.get(&lease.account.id).cloned();
 
+    let model_name_initial = invoke
+        .model
+        .clone()
+        .or_else(|| lease.account.default_model.clone())
+        .unwrap_or_else(|| invoke.family.clone());
+    if let Some(guard) = trace_guard.as_mut() {
+        guard.set_selected(
+            lease.account.record_account(),
+            model_name_initial,
+            lease.account.driver,
+        );
+        if let Some(key) = api_key.as_deref() {
+            guard.add_secret(key);
+        }
+    }
+
     let worker_tools = match invoke.mode {
         Mode::McpBridge => true,
         Mode::Native => !invoke.mcp_tools.is_empty(),
@@ -1465,6 +1620,9 @@ async fn run_invocation_stream(
         (None, None)
     };
     let mcp_endpoint: Option<McpEndpoint> = relay.as_ref().map(|r| r.endpoint().clone());
+    if let (Some(guard), Some(ep)) = (trace_guard.as_mut(), mcp_endpoint.as_ref()) {
+        guard.add_secret(&ep.bearer_token);
+    }
 
     let raw_egress_proxy = lease
         .account
@@ -1817,25 +1975,72 @@ async fn run_invocation_stream(
                         )
                     }
                 };
-                return Err((
-                    "receipt_persist_failed".to_string(),
-                    format!(
-                        "provider completed request_id={request_id} but durable outbox persistence failed{cooldown_detail}; outcome uncertain — inspect workspace and provider logs before retrying"
-                    ),
-                ));
+                let err_msg = format!(
+                    "provider completed request_id={request_id} but durable outbox persistence failed{cooldown_detail}; outcome uncertain — inspect workspace and provider logs before retrying"
+                );
+                if let Some(guard) = trace_guard.take() {
+                    guard.finish(
+                        500,
+                        "receipt_persist_failed".into(),
+                        crate::trace_archive::CliTerminalDetail {
+                            final_response: Some(&outcome.response),
+                            structured_output: outcome.structured_output.as_ref(),
+                            usage: Some(&outcome.usage),
+                            native_exit: outcome.native_exit,
+                            error_message: Some(err_msg.clone()),
+                        },
+                        now.timestamp_millis(),
+                    );
+                }
+                return Err(("receipt_persist_failed".to_string(), err_msg));
             }
             if let Err(err) = lease.finish(succeeded, None, now).await {
-                return Err((
-                    "cooldown_persist_failed".to_string(),
-                    format!(
-                        "provider finished with status={} (request_id={request_id}), but durable cooldown persistence failed for account {account_id} ({err}); admission halted for account {account_id} until gateway recovery",
-                        outcome.status
-                    ),
-                ));
+                let err_msg = format!(
+                    "provider finished with status={} (request_id={request_id}), but durable cooldown persistence failed for account {account_id} ({err}); admission halted for account {account_id} until gateway recovery",
+                    outcome.status
+                );
+                if let Some(guard) = trace_guard.take() {
+                    guard.finish(
+                        500,
+                        "cooldown_persist_failed".into(),
+                        crate::trace_archive::CliTerminalDetail {
+                            final_response: Some(&outcome.response),
+                            structured_output: outcome.structured_output.as_ref(),
+                            usage: Some(&outcome.usage),
+                            native_exit: outcome.native_exit,
+                            error_message: Some(err_msg.clone()),
+                        },
+                        now.timestamp_millis(),
+                    );
+                }
+                return Err(("cooldown_persist_failed".to_string(), err_msg));
             }
             if let Some(proto_msg) = post_dispatch_protocol_err {
+                if let Some(guard) = trace_guard.take() {
+                    guard.finish(
+                        400,
+                        "protocol_error".into(),
+                        crate::trace_archive::CliTerminalDetail {
+                            final_response: Some(&outcome.response),
+                            structured_output: outcome.structured_output.as_ref(),
+                            usage: Some(&outcome.usage),
+                            native_exit: outcome.native_exit,
+                            error_message: Some(proto_msg.clone()),
+                        },
+                        now.timestamp_millis(),
+                    );
+                }
                 return Err(("protocol_error".to_string(), proto_msg));
             }
+            let captured_terminal = trace_guard.is_some().then(|| {
+                (
+                    outcome.status.clone(),
+                    outcome.response.clone(),
+                    outcome.structured_output.clone(),
+                    outcome.usage.clone(),
+                    outcome.native_exit,
+                )
+            });
             if let Some(exit) = outcome.native_exit {
                 let _ = tx
                     .send(ServerFrame::Exit {
@@ -1852,6 +2057,22 @@ async fn run_invocation_stream(
                         usage: outcome.usage,
                     })
                     .await;
+            }
+            if let (Some(guard), Some((st, resp, structured, usage, native_exit))) =
+                (trace_guard.take(), captured_terminal)
+            {
+                guard.finish(
+                    status_code,
+                    st,
+                    crate::trace_archive::CliTerminalDetail {
+                        final_response: Some(&resp),
+                        structured_output: structured.as_ref(),
+                        usage: Some(&usage),
+                        native_exit,
+                        error_message: None,
+                    },
+                    now.timestamp_millis(),
+                );
             }
             Ok(())
         }
@@ -1893,30 +2114,45 @@ async fn run_invocation_stream(
                 Err(_) => false,
             };
             let cooldown_err = lease.finish(false, None, now).await.err();
-            match (persisted, cooldown_err) {
-                (true, None) => Err((failure.code.to_string(), failure.message)),
-                (true, Some(err)) => Err((
+            let (final_code, final_msg, final_status) = match (persisted, cooldown_err) {
+                (true, None) => (failure.code.to_string(), failure.message, failure.status),
+                (true, Some(err)) => (
                     "cooldown_persist_failed".to_string(),
                     format!(
                         "{}; durable cooldown persistence failed for account {account_id} (request_id={request_id}, {err}); admission halted for account {account_id} until gateway recovery",
                         failure.message
                     ),
-                )),
-                (false, None) => Err((
+                    500,
+                ),
+                (false, None) => (
                     "receipt_persist_failed".to_string(),
                     format!(
                         "{}; durable outbox persistence failed for request_id={request_id}; outcome uncertain — inspect workspace and provider logs before retrying",
                         failure.message
                     ),
-                )),
-                (false, Some(err)) => Err((
+                    500,
+                ),
+                (false, Some(err)) => (
                     "receipt_persist_failed".to_string(),
                     format!(
                         "{}; durable outbox persistence failed for request_id={request_id} and durable cooldown persistence failed for account {account_id} ({err}); outcome uncertain — inspect workspace and provider logs before retrying",
                         failure.message
                     ),
-                )),
+                    500,
+                ),
+            };
+            if let Some(guard) = trace_guard.take() {
+                guard.finish(
+                    final_status,
+                    final_code.clone(),
+                    crate::trace_archive::CliTerminalDetail {
+                        error_message: Some(final_msg.clone()),
+                        ..Default::default()
+                    },
+                    now.timestamp_millis(),
+                );
             }
+            Err((final_code, final_msg))
         }
     }
 }

@@ -246,37 +246,31 @@ fn capped_reserve_delta(len: usize, cap: usize, additional: usize, max_bytes: us
     target.saturating_sub(len)
 }
 
-/// Discard the remainder of an oversized line up to and including `\n` (or EOF),
-/// returning the total discarded payload bytes (excluding `\n`) without allocating.
-async fn drain_oversized_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    already_seen: usize,
-) -> std::result::Result<usize, String> {
-    let mut discarded = already_seen;
-    loop {
-        let avail = reader.fill_buf().await.map_err(|e| e.to_string())?;
-        if avail.is_empty() {
-            return Ok(discarded);
-        }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            discarded = discarded.saturating_add(pos);
-            reader.consume(pos + 1);
-            return Ok(discarded);
-        }
-        let len = avail.len();
-        discarded = discarded.saturating_add(len);
-        reader.consume(len);
-    }
-}
-
 /// Read the next `\n`-terminated UTF-8 line from `reader` within `max_bytes`.
 ///
 /// If a single line exceeds `max_bytes`, drain and discard only that line up to `\n` (or EOF),
 /// emit a bounded warning without line contents, and continue reading subsequent lines so gateway
 /// RAM stays strictly bounded without aborting healthy runs (`G-02`).
+#[cfg(test)]
 pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
+) -> std::result::Result<Option<String>, String> {
+    read_bounded_line_inner(reader, max_bytes, None).await
+}
+
+pub(crate) async fn read_bounded_line_traced<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    tx: &crate::cli::FrameSender,
+) -> std::result::Result<Option<String>, String> {
+    read_bounded_line_inner(reader, max_bytes, Some(tx)).await
+}
+
+async fn read_bounded_line_inner<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    tx: Option<&crate::cli::FrameSender>,
 ) -> std::result::Result<Option<String>, String> {
     'next_line: loop {
         let mut buf = Vec::new();
@@ -289,6 +283,9 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
                 break;
             }
             if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                if let Some(sender) = tx {
+                    sender.observe_raw_stdout_bytes(&avail[..pos + 1]);
+                }
                 if buf.len().saturating_add(pos) > max_bytes {
                     let discarded = buf.len().saturating_add(pos);
                     drop(buf);
@@ -312,11 +309,34 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
                 break;
             }
             let len = avail.len();
+            if let Some(sender) = tx {
+                sender.observe_raw_stdout_bytes(avail);
+            }
             if buf.len().saturating_add(len) > max_bytes {
                 let already = buf.len().saturating_add(len);
                 drop(buf);
                 reader.consume(len);
-                let discarded = drain_oversized_line(reader, already).await?;
+                let mut discarded = already;
+                loop {
+                    let more = reader.fill_buf().await.map_err(|e| e.to_string())?;
+                    if more.is_empty() {
+                        break;
+                    }
+                    if let Some(nl) = more.iter().position(|&b| b == b'\n') {
+                        if let Some(sender) = tx {
+                            sender.observe_raw_stdout_bytes(&more[..nl + 1]);
+                        }
+                        discarded = discarded.saturating_add(nl);
+                        reader.consume(nl + 1);
+                        break;
+                    }
+                    if let Some(sender) = tx {
+                        sender.observe_raw_stdout_bytes(more);
+                    }
+                    let n = more.len();
+                    discarded = discarded.saturating_add(n);
+                    reader.consume(n);
+                }
                 tracing::warn!(
                     max_bytes,
                     discarded_bytes = discarded,
@@ -577,12 +597,48 @@ pub(crate) fn push_bounded_text(dst: &mut String, text: &str, truncated: &mut bo
     );
 }
 
-/// Drain child stderr asynchronously without unbounded allocation so pipe buffers cannot deadlock.
-pub(crate) fn drain_stderr(stderr: Option<ChildStderr>) -> JoinHandle<()> {
+/// Drain child stderr asynchronously without unbounded allocation so pipe buffers cannot deadlock,
+/// teeing bounded credential-scrubbed bytes into `tx`'s trace collector when active.
+pub(crate) fn drain_stderr_traced(
+    stderr: Option<ChildStderr>,
+    tx: &crate::cli::FrameSender,
+    api_key: Option<&str>,
+) -> JoinHandle<()> {
+    let tx = tx.clone();
+    let secrets: Vec<String> = api_key
+        .filter(|k| !k.is_empty())
+        .map(|k| vec![k.to_owned()])
+        .unwrap_or_default();
     tokio::spawn(async move {
         if let Some(mut err) = stderr {
+            let capture = tx.has_trace();
+            let mut scrubber = if capture && !secrets.is_empty() {
+                symbiotic_ai_runtime::model::CredentialScrubber::new(&secrets).ok()
+            } else {
+                None
+            };
             let mut scratch = [0u8; 4096];
-            while matches!(err.read(&mut scratch).await, Ok(n) if n > 0) {}
+            while let Ok(n) = err.read(&mut scratch).await {
+                if n == 0 {
+                    break;
+                }
+                if capture {
+                    if let Some(ref mut s) = scrubber {
+                        let clean = s.feed(&scratch[..n]);
+                        if !clean.is_empty() {
+                            tx.observe_raw_stderr(&clean);
+                        }
+                    } else {
+                        tx.observe_raw_stderr(&scratch[..n]);
+                    }
+                }
+            }
+            if capture && let Some(ref mut s) = scrubber {
+                let tail = s.finish();
+                if !tail.is_empty() {
+                    tx.observe_raw_stderr(&tail);
+                }
+            }
         }
     })
 }

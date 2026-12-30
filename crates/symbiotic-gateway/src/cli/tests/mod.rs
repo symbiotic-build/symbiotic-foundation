@@ -4,6 +4,7 @@ mod native_mode;
 mod pool_and_config;
 mod queue;
 mod quota_and_receipts;
+mod trace_archive;
 mod transport_and_edges;
 
 use super::make_program::make_program;

@@ -2,8 +2,8 @@
 
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_CLI_LINE_BYTES, accumulate_cli_usage,
-    accumulate_usage, apply_isolated_env, drain_stderr, prepare_agy_cwd, push_bounded_text,
-    read_bounded_line, record_latest_usage, wait_cancelled,
+    accumulate_usage, apply_isolated_env, drain_stderr_traced, prepare_agy_cwd, push_bounded_text,
+    read_bounded_line_traced, record_latest_usage, wait_cancelled,
 };
 use crate::records::CliUsage;
 use serde_json::{Value, json};
@@ -161,7 +161,7 @@ pub(crate) async fn run(
         .stdout
         .take()
         .ok_or_else(|| "missing child stdout".to_string())?;
-    let stderr_task = drain_stderr(child.stderr.take());
+    let stderr_task = drain_stderr_traced(child.stderr.take(), &tx, None);
 
     let mut reader = BufReader::new(stdout);
     let mut next_id: u64 = 1;
@@ -533,7 +533,7 @@ async fn wait_for_response(
             _ = wait_cancelled(cancel) => {
                 return Err("cancelled".into());
             }
-            res = read_bounded_line(reader, MAX_CLI_LINE_BYTES) => res?,
+            res = read_bounded_line_traced(reader, MAX_CLI_LINE_BYTES, tx) => res?,
         };
         let Some(raw_line) = next else {
             return Err(format!(

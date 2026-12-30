@@ -233,10 +233,13 @@ impl RelayState {
         // Admit against MAX_PENDING_MCP_CALLS before buffering/decoding up to 16 MiB so excess
         // requests and notifications fail fast with 429 instead of consuming unbounded body RAM.
         let Ok(_admission_permit) = self.admission.try_acquire() else {
-            return json_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                &serde_json::json!({"error": "mcp_too_many_pending_calls"}),
+            let body = serde_json::json!({"error": "mcp_too_many_pending_calls"});
+            self.tx_to_worker.observe_mcp_response(
+                "mcp-refused",
+                StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                &body,
             );
+            return json_response(StatusCode::TOO_MANY_REQUESTS, &body);
         };
         let Ok(collected) = Limited::new(request.into_body(), MAX_MCP_BODY_BYTES)
             .collect()
@@ -273,17 +276,17 @@ impl RelayState {
         let encoded = match symbiotic_harness::encode_ndjson_line(&frame) {
             Ok(bytes) => bytes,
             Err(_) => {
-                return json_response(
-                    StatusCode::OK,
-                    &serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "error": {
-                            "code": -32000,
-                            "message": "tool_request_too_large: MCP request frame exceeds 16 MiB transport limit"
-                        }
-                    }),
-                );
+                let body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32000,
+                        "message": "tool_request_too_large: MCP request frame exceeds 16 MiB transport limit"
+                    }
+                });
+                self.tx_to_worker
+                    .observe_mcp_response(&relay_id, StatusCode::OK.as_u16(), &body);
+                return json_response(StatusCode::OK, &body);
             }
         };
 
@@ -291,10 +294,13 @@ impl RelayState {
         {
             let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= MAX_PENDING_MCP_CALLS {
-                return json_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    &serde_json::json!({"error": "mcp_too_many_pending_calls"}),
+                let body = serde_json::json!({"error": "mcp_too_many_pending_calls"});
+                self.tx_to_worker.observe_mcp_response(
+                    &relay_id,
+                    StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    &body,
                 );
+                return json_response(StatusCode::TOO_MANY_REQUESTS, &body);
             }
             guard.insert(relay_id.clone(), tx);
         }
@@ -316,25 +322,35 @@ impl RelayState {
                     refuse_long_answer(&mut body, limit);
                 }
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                self.tx_to_worker
+                    .observe_mcp_response(&relay_id, status.as_u16(), &body);
                 if status == StatusCode::ACCEPTED {
                     empty_accepted_response()
                 } else {
                     json_response(status, &body)
                 }
             }
-            Ok(Err(_)) => json_response(
-                StatusCode::BAD_GATEWAY,
-                &serde_json::json!({"error": "worker_cancelled"}),
-            ),
+            Ok(Err(_)) => {
+                let body = serde_json::json!({"error": "worker_cancelled"});
+                self.tx_to_worker.observe_mcp_response(
+                    &relay_id,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    &body,
+                );
+                json_response(StatusCode::BAD_GATEWAY, &body)
+            }
             Err(_) => {
                 self.pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&relay_id);
-                json_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    &serde_json::json!({"error": "worker_mcp_timeout"}),
-                )
+                let body = serde_json::json!({"error": "worker_mcp_timeout"});
+                self.tx_to_worker.observe_mcp_response(
+                    &relay_id,
+                    StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                    &body,
+                );
+                json_response(StatusCode::GATEWAY_TIMEOUT, &body)
             }
         }
     }
