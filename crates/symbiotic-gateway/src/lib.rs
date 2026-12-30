@@ -17,6 +17,8 @@ pub use passthrough::{PassthroughConfig, PassthroughMethod, PassthroughRoute};
 pub mod secrets;
 mod server;
 pub mod stream;
+pub mod trace_archive;
+pub use trace_archive::{CapturedTrace, TraceArchive, TraceArchiveConfig, TraceTransport};
 mod unix_connect;
 mod unix_egress;
 
@@ -48,6 +50,9 @@ pub struct GatewayConfig {
     /// Optional native CLI session server and reverse MCP bridge (`/agent/streams/harness`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<cli::CliConfig>,
+    /// Optional canonical gateway-side model call trace archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_archive: Option<trace_archive::TraceArchiveConfig>,
 }
 impl GatewayConfig {
     /// Validate route policies without opening state or credentials.
@@ -55,6 +60,9 @@ impl GatewayConfig {
         let passthrough_policies = passthrough::validate(self)?;
         if let Some(ref cli) = self.cli {
             cli::validate(self, cli, &passthrough_policies)?;
+        }
+        if let Some(ref archive) = self.trace_archive {
+            archive.validate()?;
         }
         Ok(())
     }
@@ -64,6 +72,7 @@ struct Inner {
     config: GatewayConfig,
     passthrough: passthrough::Passthrough,
     cli: Option<Arc<cli::CliState>>,
+    trace_archive: Option<Arc<trace_archive::TraceArchive>>,
     _process_lock: ProcessLock,
 }
 
@@ -108,17 +117,32 @@ impl Gateway {
             ) => GatewayError::UnsupportedQueueSchema,
             _ => GatewayError::StateUnavailable,
         })?;
-        let passthrough = passthrough::Passthrough::open(&config, &runtime, clock)?;
+        let trace_archive = config
+            .trace_archive
+            .clone()
+            .map(trace_archive::TraceArchive::open)
+            .transpose()?;
+        let passthrough =
+            passthrough::Passthrough::open(&config, &runtime, clock, trace_archive.clone())?;
         let cli = config
             .cli
             .as_ref()
-            .map(|c| cli::CliState::open(&config, c, &runtime, passthrough.records_handle()))
+            .map(|c| {
+                cli::CliState::open(
+                    &config,
+                    c,
+                    &runtime,
+                    passthrough.records_handle(),
+                    trace_archive.clone(),
+                )
+            })
             .transpose()?;
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
                 passthrough,
                 cli,
+                trace_archive,
                 _process_lock: process_lock,
             }),
         })
@@ -135,6 +159,11 @@ impl Gateway {
     /// Deployment settings without credential values.
     pub fn config(&self) -> &GatewayConfig {
         &self.inner.config
+    }
+
+    /// Optional canonical gateway trace archive handle, when enabled in configuration.
+    pub fn trace_archive(&self) -> Option<Arc<trace_archive::TraceArchive>> {
+        self.inner.trace_archive.clone()
     }
 
     pub(crate) fn cli_state(&self) -> Option<Arc<cli::CliState>> {

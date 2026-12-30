@@ -7,6 +7,7 @@ mod logging_and_chat;
 mod model_policy;
 mod quota_and_forwarder;
 mod retries_and_errors;
+mod trace_archive_e2e;
 
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};

@@ -121,6 +121,7 @@ pub(super) struct RequestLog {
     pub(super) record_route: String,
     pub(super) model: String,
     pub(super) records: Option<Arc<crate::records::Records>>,
+    pub(super) trace: Option<crate::trace_archive::HttpTraceCollector>,
     usage: Option<crate::records::Usage>,
     meter: crate::records::Meter,
     admission: Option<crate::records::Admission>,
@@ -145,6 +146,7 @@ impl RequestLog {
             account: String::new(),
             model: String::new(),
             records: None,
+            trace: None,
             usage: None,
             meter: Default::default(),
             admission: None,
@@ -214,36 +216,63 @@ impl RequestLog {
     }
 }
 impl RequestLog {
+    fn capture_response(&mut self, bytes: &[u8]) {
+        if let Some(trace) = &mut self.trace {
+            trace.push_response(bytes);
+        }
+    }
+    fn capture_error(&mut self, bytes: &[u8]) {
+        if let Some(trace) = &mut self.trace {
+            trace.push_error(bytes);
+        }
+    }
     fn finish_record(&mut self) {
         if !std::mem::replace(&mut self.record_pending, false) {
             return;
         }
+        let time = self
+            .records
+            .as_ref()
+            .map_or_else(Utc::now, |records| (records.clock)());
+        let request_id = if self.record_attempt == 1 {
+            self.request_id.clone()
+        } else {
+            format!("{}.{}", self.request_id, self.record_attempt)
+        };
+        let job_id = self
+            .request_id
+            .rsplit_once('-')
+            .map_or(self.request_id.as_str(), |(job, _)| job)
+            .to_owned();
+        let status = self
+            .record_status
+            .or_else(|| (self.attempts == 0).then_some(self.status).flatten())
+            .unwrap_or(502);
+        if let Some(trace) = &mut self.trace {
+            trace.emit_attempt(
+                request_id.clone(),
+                job_id.clone(),
+                self.record_route.clone(),
+                self.account.clone(),
+                self.model.clone(),
+                status,
+                self.outcome.clone(),
+                time.timestamp_millis(),
+            );
+        }
         if let Some(records) = &self.records {
-            let time = (records.clock)();
             let mut meter = std::mem::take(&mut self.meter);
             meter.admission = self.admission.take();
             if let Some(reading) = records.balance(&self.account) {
                 meter.readings.push(reading);
             }
-            let request_id = if self.record_attempt == 1 {
-                self.request_id.clone()
-            } else {
-                format!("{}.{}", self.request_id, self.record_attempt)
-            };
             let record = crate::records::RequestRecord {
                 request_id: request_id.clone(),
-                job_id: self
-                    .request_id
-                    .rsplit_once('-')
-                    .map_or(self.request_id.as_str(), |(job, _)| job)
-                    .to_owned(),
+                job_id,
                 account: self.account.clone(),
                 route: self.record_route.clone(),
                 model: self.model.clone(),
-                status: self
-                    .record_status
-                    .or_else(|| (self.attempts == 0).then_some(self.status).flatten())
-                    .unwrap_or(502),
+                status,
                 time,
                 refused: self.refused,
                 usage: self.usage.take(),
@@ -270,6 +299,9 @@ impl RequestLog {
             self.usage = None;
             self.meter = Default::default();
             self.record_attempt = self.attempts.saturating_add(1);
+            if let Some(trace) = &mut self.trace {
+                trace.reset_for_attempt(route.config.stream, route.config.method);
+            }
         }
         self.account = route.config.record_account();
         self.record_route = route.config.name.clone();
@@ -430,6 +462,7 @@ impl Passthrough {
         until: Option<DateTime<Utc>>,
     ) -> Result<()> {
         wait.outcome = code.into();
+        wait.capture_error(code.as_bytes());
         if wait.record_pending && wait.attempts < wait.record_attempt {
             wait.record_status = Some(status);
         }
@@ -636,6 +669,16 @@ impl Passthrough {
             return fixed(write, 400, "retry_policy_unknown", &[]).await;
         }
         tracing::info!(route = initial.config.name, "request admitted");
+        if let Some(ref archive) = self.trace_archive {
+            wait.trace = Some(crate::trace_archive::HttpTraceCollector::new(
+                Arc::clone(archive),
+                initial.config.stream,
+                initial.config.method,
+                request.path.clone(),
+                self.now().timestamp_millis(),
+                &original,
+            ));
+        }
         let request_model = wait.model.clone();
         let mut route = initial;
         let mut fallback = initial.config.fallback_routes.iter();
@@ -987,11 +1030,11 @@ impl Passthrough {
                             .await?
                         {
                             AnswerOutcome::Complete => {
+                                wait.outcome = "complete".into();
                                 wait.finish_record();
                                 finish(write).await?;
                                 route.retries.failures.store(0, Ordering::Release);
                                 route.retries.concurrency.outcome(false, &route.config)?;
-                                wait.outcome = "complete".into();
                                 return Ok(());
                             }
                             AnswerOutcome::Terminated(code) => {
@@ -1072,7 +1115,11 @@ impl Passthrough {
                         }
                         match body {
                             Ok(bytes) => {
-                                let message = failure_message(&value, &route.secrets().await)?;
+                                let secrets = route.secrets().await;
+                                if let Ok(scrubbed) = scrub_failure(&bytes, &secrets) {
+                                    wait.capture_error(&scrubbed);
+                                }
+                                let message = failure_message(&value, &secrets)?;
                                 let (mut code, mut class) =
                                     ResponsesAdapter::http_failure(status, &bytes);
                                 if let Some(extended) = route.error_code(&value, false) {
@@ -1089,6 +1136,7 @@ impl Passthrough {
                                         .into();
                                     class = ErrorClass::Final;
                                 }
+                                wait.outcome = code.clone();
                                 Failure {
                                     status,
                                     class,
@@ -1430,6 +1478,13 @@ impl Passthrough {
                         clean.extend(scrubber.finish());
                         json = clean;
                     }
+                    if wait.trace.is_some() {
+                        if scrubber.is_some() {
+                            wait.capture_response(&json);
+                        } else if let Ok(scrubbed) = scrub_failure(&json, &route.secrets().await) {
+                            wait.capture_response(&scrubbed);
+                        }
+                    }
                     if !*started {
                         self.answer_head(route, response, write, &kind, wait)
                             .await?;
@@ -1449,6 +1504,7 @@ impl Passthrough {
                     if let Some(scrubber) = &mut scrubber {
                         let tail = scrubber.finish();
                         if !tail.is_empty() {
+                            wait.capture_response(&tail);
                             if !*started {
                                 self.answer_head(route, response, write, &kind, wait)
                                     .await?;
@@ -1490,6 +1546,7 @@ impl Passthrough {
                     bytes.to_vec()
                 };
                 if !clean.is_empty() {
+                    wait.capture_response(&clean);
                     if !*started {
                         self.answer_head(route, response, write, &kind, wait)
                             .await?;
@@ -1571,6 +1628,15 @@ impl Passthrough {
                         new_session: false,
                     };
                     if terminal {
+                        if wait.trace.is_some()
+                            && let Ok(scrubbed) = scrub_failure(
+                                next_failure.event.as_deref().unwrap_or(&[]),
+                                &route.secrets().await,
+                            )
+                        {
+                            wait.capture_error(&scrubbed);
+                        }
+                        wait.outcome = next_failure.code.clone();
                         return Ok(AnswerOutcome::Failure(next_failure));
                     }
                     failure = Some(next_failure);
@@ -1609,6 +1675,13 @@ impl Passthrough {
                     }
                 }
                 if !clean.is_empty() {
+                    if wait.trace.is_some() {
+                        if scrubber.is_some() {
+                            wait.capture_response(&clean);
+                        } else if let Ok(scrubbed) = scrub_failure(&clean, &route.secrets().await) {
+                            wait.capture_response(&scrubbed);
+                        }
+                    }
                     if !*started {
                         self.answer_head(route, response, write, &kind, wait)
                             .await?;

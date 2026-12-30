@@ -704,6 +704,7 @@ pub(crate) struct CliState {
     pool: CliPool,
     api_keys: Arc<HashMap<String, Zeroizing<String>>>,
     records: Arc<Records>,
+    trace_archive: Option<Arc<crate::trace_archive::TraceArchive>>,
     io_timeout: Duration,
     shutdown_tx: watch::Sender<bool>,
     invocations: Mutex<Option<JoinSet<bool>>>,
@@ -717,6 +718,7 @@ impl CliState {
         cli: &CliConfig,
         runtime: &Runtime,
         records: Arc<Records>,
+        trace_archive: Option<Arc<crate::trace_archive::TraceArchive>>,
     ) -> Result<Arc<Self>, GatewayError> {
         symbiotic_ai_runtime::model::private_fs::ensure_private_dir(&cli.runtime_root)
             .map_err(|_| GatewayError::StateUnavailable)?;
@@ -740,6 +742,7 @@ impl CliState {
             pool,
             api_keys: Arc::new(api_keys),
             records,
+            trace_archive,
             io_timeout: Duration::from_secs(gateway_cfg.io_timeout_seconds),
             shutdown_tx,
             invocations: Mutex::new(Some(JoinSet::new())),
@@ -869,6 +872,9 @@ pub(crate) async fn serve_until_with_flush_hook(
                     let _ = tx.send(());
                 }
                 state.records.outbox.flush().await?;
+                if let Some(ref archive) = state.trace_archive {
+                    archive.flush().await;
+                }
                 if timed_out || state.persist_failed.load(Ordering::Acquire) {
                     return Err(GatewayError::StateUnavailable);
                 }
@@ -1175,35 +1181,60 @@ pub(crate) enum OutboundFrame {
 }
 
 #[derive(Clone)]
-pub(crate) struct FrameSender(mpsc::Sender<OutboundFrame>);
+pub(crate) struct FrameSender {
+    tx: mpsc::Sender<OutboundFrame>,
+    trace: Option<Arc<Mutex<crate::trace_archive::CliTraceCollector>>>,
+}
 
 impl FrameSender {
+    pub(crate) fn with_trace(
+        &self,
+        collector: Arc<Mutex<crate::trace_archive::CliTraceCollector>>,
+    ) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            trace: Some(collector),
+        }
+    }
+
     pub(crate) async fn send(&self, frame: ServerFrame) -> Result<(), ()> {
-        self.0
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_server_frame(&frame);
+        }
+        self.tx
             .send(OutboundFrame::Frame(frame))
             .await
             .map_err(|_| ())
     }
 
     pub(crate) async fn send_encoded(&self, bytes: Bytes) -> Result<(), ()> {
-        self.0
+        if let Some(ref collector) = self.trace {
+            collector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_encoded_frame(&bytes);
+        }
+        self.tx
             .send(OutboundFrame::Encoded(bytes))
             .await
             .map_err(|_| ())
     }
 
     pub(crate) async fn closed(&self) {
-        self.0.closed().await
+        self.tx.closed().await
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.tx.is_closed()
     }
 }
 
 pub(crate) fn frame_channel(cap: usize) -> (FrameSender, mpsc::Receiver<OutboundFrame>) {
     let (tx, rx) = mpsc::channel(cap);
-    (FrameSender(tx), rx)
+    (FrameSender { tx, trace: None }, rx)
 }
 
 fn encode_server_frames(
@@ -1446,6 +1477,33 @@ async fn run_invocation_stream(
 
     let api_key = state.api_keys.get(&lease.account.id).cloned();
 
+    let model_name_initial = invoke
+        .model
+        .clone()
+        .or_else(|| lease.account.default_model.clone())
+        .unwrap_or_else(|| invoke.family.clone());
+    let (mut trace_guard, trace_collector) = match state.trace_archive {
+        Some(ref archive) => {
+            let (guard, collector) = crate::trace_archive::CliTraceGuard::start(
+                Arc::clone(archive),
+                request_id.clone(),
+                job_id.clone(),
+                format!("cli:{}", invoke.family),
+                lease.account.record_account(),
+                model_name_initial,
+                lease.account.driver,
+                &invoke,
+                (state.records.clock)().timestamp_millis(),
+            );
+            (Some(guard), Some(collector))
+        }
+        None => (None, None),
+    };
+    let tx = match trace_collector {
+        Some(ref collector) => tx.with_trace(Arc::clone(collector)),
+        None => tx,
+    };
+
     let worker_tools = match invoke.mode {
         Mode::McpBridge => true,
         Mode::Native => !invoke.mcp_tools.is_empty(),
@@ -1516,6 +1574,7 @@ async fn run_invocation_stream(
     let protocol_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let cancel_reader_tx = cancel_tx.clone();
     let reader_protocol_err = Arc::clone(&protocol_err);
+    let reader_trace_collector = trace_collector.clone();
     let reader_task = tokio::spawn(async move {
         loop {
             let line = match reader.next_line().await {
@@ -1543,6 +1602,12 @@ async fn run_invocation_stream(
             };
             match frame {
                 ClientFrame::McpResponse { id, status, body } => {
+                    if let Some(ref collector) = reader_trace_collector {
+                        collector
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .observe_mcp_response(&id, status, &body);
+                    }
                     if let Some(ref handle) = relay_handle {
                         handle.deliver_response(&id, status, body);
                     }
@@ -1784,6 +1849,16 @@ async fn run_invocation_stream(
             } else {
                 502
             };
+            if let Some(guard) = trace_guard.take() {
+                guard.finish(
+                    status_code,
+                    outcome.status.clone(),
+                    Some(&outcome.response),
+                    outcome.structured_output.as_ref(),
+                    post_dispatch_protocol_err.clone(),
+                    now.timestamp_millis(),
+                );
+            }
             let record = RequestRecord {
                 request_id: request_id.clone(),
                 job_id,
@@ -1868,6 +1943,16 @@ async fn run_invocation_stream(
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             let partial_usage = captured.and_then(|cu| Usage::from_cli(&cu));
+            if let Some(guard) = trace_guard.take() {
+                guard.finish(
+                    failure.status,
+                    failure.code.to_string(),
+                    None,
+                    None,
+                    Some(failure.message.clone()),
+                    now.timestamp_millis(),
+                );
+            }
             let record = RequestRecord {
                 request_id: request_id.clone(),
                 job_id,

@@ -699,6 +699,7 @@ fn route_client(route: &PassthroughRoute, proxy: Option<&str>) -> Result<RouteCl
 pub(crate) struct Passthrough {
     routes: Vec<Route>,
     records: Arc<crate::records::Records>,
+    trace_archive: Option<Arc<crate::trace_archive::TraceArchive>>,
     changed: Arc<Notify>,
     retry_policies: HashMap<String, RetryPolicy>,
     pub(crate) retry_hook: Option<RetryHook>,
@@ -711,6 +712,7 @@ impl Passthrough {
         config: &GatewayConfig,
         runtime: &Runtime,
         clock: symbiotic_queue::jobs::JobClock,
+        trace_archive: Option<Arc<crate::trace_archive::TraceArchive>>,
     ) -> Result<Self> {
         let pass = &config.passthrough;
         let changed = Arc::new(Notify::new());
@@ -801,6 +803,7 @@ impl Passthrough {
         }
         Ok(Self {
             records: crate::records::Records::open(config, clock.clone())?,
+            trace_archive,
             routes,
             changed,
             retry_policies: pass.retry_policies.clone(),
@@ -983,6 +986,9 @@ pub(crate) async fn serve_until(
                 handlers.abort_all();
                 while handlers.join_next().await.is_some() {}
                 pass.records.outbox.flush().await?;
+                if let Some(ref archive) = pass.trace_archive {
+                    archive.flush().await;
+                }
                 stopping_health?;
                 return shutdown_result;
             }
