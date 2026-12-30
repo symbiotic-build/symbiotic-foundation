@@ -501,16 +501,6 @@ struct NormalizedUsage {
     reasoning_tokens: Option<u64>,
 }
 
-#[derive(serde::Deserialize)]
-struct StoredMeter {
-    admission: Option<StoredAdmission>,
-}
-
-#[derive(serde::Deserialize)]
-struct StoredAdmission {
-    time: String,
-}
-
 fn parse_stored_usage(raw: Option<&str>) -> Result<Option<NormalizedUsage>> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -520,13 +510,11 @@ fn parse_stored_usage(raw: Option<&str>) -> Result<Option<NormalizedUsage>> {
     Ok(Some(parsed.normalized))
 }
 
-fn parse_stored_began_ms(raw: &str) -> Result<Option<i64>> {
-    let parsed: StoredMeter =
-        serde_json::from_str(raw).map_err(|e| Error::new("store_error", e.to_string()))?;
-    let Some(admission) = parsed.admission else {
+fn parse_stored_began_ms(raw: Option<&str>) -> Result<Option<i64>> {
+    let Some(time) = raw else {
         return Ok(None);
     };
-    let dt = DateTime::parse_from_rfc3339(&admission.time)
+    let dt = DateTime::parse_from_rfc3339(time)
         .map_err(|e| Error::new("store_error", format!("invalid stored admission time: {e}")))?;
     Ok(Some(dt.timestamp_millis()))
 }
@@ -623,7 +611,8 @@ pub(crate) fn request_list(conn: &Connection, args: &Value) -> Result<Value> {
     let mut requests = Vec::new();
     if limit > 0 {
         let select_sql = format!(
-            "SELECT request_id, job_id, account, route, model, status, refused, usage, meter, time \
+            "SELECT request_id, job_id, account, route, model, status, refused, usage, \
+             json_extract(meter, '$.admission.time'), time \
              FROM requests{where_sql} ORDER BY time DESC, request_id DESC LIMIT ?"
         );
         query_params.push(rusqlite::types::Value::Integer(limit));
@@ -638,12 +627,12 @@ pub(crate) fn request_list(conn: &Connection, args: &Value) -> Result<Value> {
             let status: i64 = row.get(5)?;
             let refused: Option<String> = row.get(6)?;
             let usage_raw: Option<String> = row.get(7)?;
-            let meter_raw: String = row.get(8)?;
+            let admission_time: Option<String> = row.get(8)?;
             let time: String = row.get(9)?;
             let dt = DateTime::parse_from_rfc3339(&time)
                 .map_err(|e| Error::new("store_error", format!("invalid stored time: {e}")))?;
             let norm = parse_stored_usage(usage_raw.as_deref())?;
-            let began_ms = parse_stored_began_ms(&meter_raw)?;
+            let began_ms = parse_stored_began_ms(admission_time.as_deref())?;
             requests.push(json!({
                 "request_id": request_id,
                 "job_id": job_id,
