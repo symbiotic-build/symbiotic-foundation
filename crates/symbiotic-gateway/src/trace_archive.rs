@@ -578,43 +578,29 @@ fn writer_loop(
                 }
                 let pack_name = pack_name_for(&hour_prefix, *seg);
                 let pack_path = packs_dir.join(&pack_name);
-                let mut file = match OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(file_mode)
-                    .open(&pack_path)
-                {
-                    Ok(f) => f,
-                    Err(err) => {
-                        record_drop(
-                            "trace_archive_pack_open_failed",
-                            &trace.request_id,
-                            &err.to_string(),
-                        );
-                        continue;
-                    }
+                let append = || -> std::io::Result<u64> {
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .mode(file_mode)
+                        .open(&pack_path)?;
+                    set_file_permissions(&pack_path, config.group_readable);
+                    let pos = f.seek(SeekFrom::End(0))?;
+                    f.write_all(&line)?;
+                    let _ = f.flush();
+                    Ok(pos)
                 };
-                set_file_permissions(&pack_path, config.group_readable);
-                let offset = match file.seek(SeekFrom::End(0)) {
+                let offset = match append() {
                     Ok(pos) => pos,
                     Err(err) => {
                         record_drop(
-                            "trace_archive_pack_seek_failed",
+                            "trace_archive_pack_io_failed",
                             &trace.request_id,
                             &err.to_string(),
                         );
                         continue;
                     }
                 };
-                if let Err(err) = file.write_all(&line) {
-                    record_drop(
-                        "trace_archive_pack_write_failed",
-                        &trace.request_id,
-                        &err.to_string(),
-                    );
-                    continue;
-                }
-                let _ = file.flush();
                 *seg_len = offset.saturating_add(line_len);
                 total_local_bytes = total_local_bytes.saturating_add(line_len);
                 let payload_len = line.len().saturating_sub(1) as i64;
@@ -786,19 +772,9 @@ impl HttpTraceCollector {
             self.attempt_request_differs =
                 self.attempt_request_bytes != self.original_request_bytes;
         }
-        let prov_len = if self.attempt_request_differs {
-            let prov_cap = request_cap.saturating_sub(self.attempt_request_bytes.len());
-            if self.original_request_bytes.len() > prov_cap {
-                self.attempt_request_truncated = true;
-            }
-            self.original_request_bytes.len().min(prov_cap)
-        } else {
-            0
-        };
         self.attempt_budget_remaining = self
             .max_entry_bytes
-            .saturating_sub(self.attempt_request_bytes.len())
-            .saturating_sub(prov_len);
+            .saturating_sub(self.attempt_request_bytes.len());
     }
     pub(crate) fn push_response(&mut self, bytes: &[u8]) {
         push_bounded_bytes(
@@ -835,48 +811,43 @@ impl HttpTraceCollector {
         let mut truncated = self.original_request_truncated
             || self.attempt_request_truncated
             || self.attempt_truncated;
+        let mut remaining = self.max_entry_bytes;
         let request_cap = (self.max_entry_bytes / 2).max(MIN_MAX_ENTRY_BYTES / 2);
-        let mut req_extra = request_cap.saturating_sub(self.attempt_request_bytes.len());
-        let request_body = decode_payload_within_budget(
+        let mut req_budget = request_cap.min(remaining);
+        let req_before = req_budget;
+        let request_body = encode_payload_within_budget(
             &self.attempt_request_bytes,
             self.attempt_request_truncated,
             "request_body_b64",
-            &mut req_extra,
+            &mut req_budget,
             &mut events,
             &mut truncated,
         );
         let original_request_body = self.attempt_request_differs.then(|| {
-            let clipped = self.original_request_bytes.len() > req_extra;
-            if clipped {
-                truncated = true;
-            }
-            let slice =
-                &self.original_request_bytes[..self.original_request_bytes.len().min(req_extra)];
-            let mut prov_extra = req_extra.saturating_sub(slice.len());
-            decode_payload_within_budget(
-                slice,
-                self.original_request_truncated || clipped,
+            encode_payload_within_budget(
+                &self.original_request_bytes,
+                self.original_request_truncated,
                 "original_request_body_b64",
-                &mut prov_extra,
+                &mut req_budget,
                 &mut events,
                 &mut truncated,
             )
         });
-        let mut resp_extra = self.attempt_budget_remaining;
-        let response_body = decode_payload_within_budget(
+        remaining = remaining.saturating_sub(req_before - req_budget);
+        let response_body = encode_payload_within_budget(
             &self.response_bytes,
             self.attempt_truncated,
             "response_body_b64",
-            &mut resp_extra,
+            &mut remaining,
             &mut events,
             &mut truncated,
         );
         let error_body = (!self.error_bytes.is_empty()).then(|| {
-            decode_payload_within_budget(
+            encode_payload_within_budget(
                 &self.error_bytes,
                 self.attempt_truncated,
                 "error_body_b64",
-                &mut resp_extra,
+                &mut remaining,
                 &mut events,
                 &mut truncated,
             )
@@ -905,34 +876,44 @@ impl HttpTraceCollector {
     }
 }
 
-fn decode_payload_within_budget(
+fn encode_payload_within_budget(
     bytes: &[u8],
     clipped: bool,
     b64_type: &'static str,
-    extra_budget: &mut usize,
+    budget: &mut usize,
     events: &mut Vec<Value>,
     truncated: &mut bool,
 ) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(err) if clipped && err.error_len().is_none() => {
-            std::str::from_utf8(&bytes[..err.valid_up_to()])
-                .unwrap_or_default()
-                .to_owned()
+    let was_clipped = clipped || bytes.len() > *budget;
+    if bytes.len() > *budget {
+        *truncated = true;
+    }
+    let slice = &bytes[..bytes.len().min(*budget)];
+    if slice.is_empty() {
+        return String::new();
+    }
+    match std::str::from_utf8(slice) {
+        Ok(text) => {
+            *budget = budget.saturating_sub(text.len());
+            text.to_owned()
+        }
+        Err(err) if was_clipped && err.error_len().is_none() => {
+            let text = std::str::from_utf8(&slice[..err.valid_up_to()]).unwrap_or_default();
+            *budget = budget.saturating_sub(text.len());
+            text.to_owned()
         }
         Err(_) => {
-            let max_raw = (bytes.len().saturating_add(*extra_budget) / 4) * 3;
-            let keep = bytes.len().min(max_raw);
+            let max_raw = (*budget / 4) * 3;
+            let keep = slice.len().min(max_raw);
             if keep < bytes.len() {
                 *truncated = true;
             }
             if keep > 0 {
-                let encoded = BASE64_STANDARD.encode(&bytes[..keep]);
-                *extra_budget =
-                    extra_budget.saturating_sub(encoded.len().saturating_sub(bytes.len()));
+                let encoded = BASE64_STANDARD.encode(&slice[..keep]);
+                *budget = budget.saturating_sub(encoded.len());
                 events.push(json!({"type": b64_type, "data": encoded}));
             }
             String::new()
@@ -1183,7 +1164,8 @@ impl CliTraceGuard {
         // Build canonical response_body without double-charging bytes already paid at observation.
         let mut response_body = String::new();
         if is_native {
-            response_body = decode_payload_within_budget(
+            col.budget_remaining = col.budget_remaining.saturating_add(raw_stdout.len());
+            response_body = encode_payload_within_budget(
                 &raw_stdout,
                 col.raw_stdout_clipped,
                 "native_stdout_b64",
@@ -1220,7 +1202,8 @@ impl CliTraceGuard {
                 response_body = streamed_text;
             }
             if !raw_stdout.is_empty() {
-                let text = decode_payload_within_budget(
+                col.budget_remaining = col.budget_remaining.saturating_add(raw_stdout.len());
+                let text = encode_payload_within_budget(
                     &raw_stdout,
                     col.raw_stdout_clipped,
                     "raw_stdout_b64",
@@ -1270,7 +1253,8 @@ impl CliTraceGuard {
             }));
         }
         // Assemble error_body strictly within remaining budget, reserving separator before diagnostic.
-        let stderr_text = decode_payload_within_budget(
+        col.budget_remaining = col.budget_remaining.saturating_add(raw_stderr.len());
+        let stderr_text = encode_payload_within_budget(
             &raw_stderr,
             col.raw_stderr_clipped,
             "native_stderr_b64",
@@ -1395,14 +1379,15 @@ fn scrub_value_secrets(value: &mut Value, secrets: &[String]) {
 mod tests {
     use super::*;
     use symbiotic_harness::protocol::Mode;
-    fn test_config(dir: &Path, group_readable: bool) -> TraceArchiveConfig {
-        TraceArchiveConfig {
+    fn open_small(dir: &Path, entry: usize, local: u64) -> Arc<TraceArchive> {
+        TraceArchive::open(TraceArchiveConfig {
             dir: dir.to_path_buf(),
-            group_readable,
-            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
-            max_pack_bytes: DEFAULT_MAX_PACK_BYTES,
-            max_local_bytes: DEFAULT_MAX_LOCAL_BYTES,
-        }
+            group_readable: false,
+            max_entry_bytes: entry,
+            max_pack_bytes: MIN_MAX_PACK_BYTES,
+            max_local_bytes: local,
+        })
+        .unwrap()
     }
     fn emit_http(archive: &Arc<TraceArchive>, id: &str, req: &[u8], resp: &[u8]) {
         let mut h = HttpTraceCollector::new(
@@ -1432,7 +1417,14 @@ mod tests {
         for group_readable in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let archive_dir = dir.path().join("traces");
-            let archive = TraceArchive::open(test_config(&archive_dir, group_readable)).unwrap();
+            let archive = TraceArchive::open(TraceArchiveConfig {
+                dir: archive_dir.clone(),
+                group_readable,
+                max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+                max_pack_bytes: DEFAULT_MAX_PACK_BYTES,
+                max_local_bytes: DEFAULT_MAX_LOCAL_BYTES,
+            })
+            .unwrap();
             let (dm, fm) = if group_readable {
                 (0o750, 0o640)
             } else {
@@ -1469,14 +1461,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let archive_dir = dir.path().join("rot");
-        let archive = TraceArchive::open(TraceArchiveConfig {
-            dir: archive_dir.clone(),
-            group_readable: false,
-            max_entry_bytes: 128 * 1024,
-            max_pack_bytes: MIN_MAX_PACK_BYTES,
-            max_local_bytes: 140 * 1024,
-        })
-        .unwrap();
+        let archive = open_small(&archive_dir, 128 * 1024, 140 * 1024);
         let big = vec![b'z'; 90 * 1024];
         emit_http(&archive, "too-big", &big, &big);
         archive.flush_blocking();
@@ -1526,14 +1511,7 @@ mod tests {
     fn native_cli_preserves_split_utf8_non_utf8_and_bounds_terminal_errors() {
         let dir = tempfile::tempdir().unwrap();
         let archive_dir = dir.path().join("traces");
-        let archive = TraceArchive::open(TraceArchiveConfig {
-            dir: archive_dir.clone(),
-            group_readable: false,
-            max_entry_bytes: MIN_MAX_ENTRY_BYTES,
-            max_pack_bytes: MIN_MAX_PACK_BYTES,
-            max_local_bytes: DEFAULT_MAX_LOCAL_BYTES,
-        })
-        .unwrap();
+        let archive = open_small(&archive_dir, MIN_MAX_ENTRY_BYTES, DEFAULT_MAX_LOCAL_BYTES);
         let invoke: InvokeRequest = serde_json::from_value(
             json!({"family": "agy", "model": "gemini", "mode": Mode::Native, "prompt": "hi"}),
         )
@@ -1597,5 +1575,23 @@ mod tests {
             BASE64_STANDARD.decode(b64).unwrap(),
             vec![0xFF, 0xFE, 0x00, b'x']
         );
+    }
+    #[test]
+    fn binary_http_request_charges_base64_against_shared_entry_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_dir = dir.path().join("http-b64");
+        let archive = open_small(&archive_dir, 60 * 1024, DEFAULT_MAX_LOCAL_BYTES);
+        emit_http(
+            &archive,
+            "http-b64-fit",
+            &vec![0xFF; 22 * 1024 + 512],
+            &vec![b'x'; 37 * 1024 + 512],
+        );
+        archive.flush_blocking();
+        let saved = TraceArchive::read_by_request_id(&archive_dir, "http-b64-fit")
+            .unwrap()
+            .expect("binary HTTP request with large reply must stay within pack cap and persist");
+        let b64_len = saved.events[0]["data"].as_str().unwrap().len();
+        assert!(saved.truncated && b64_len + saved.response_body.len() <= 60 * 1024);
     }
 }
