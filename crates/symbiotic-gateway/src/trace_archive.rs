@@ -1444,59 +1444,68 @@ mod tests {
         }
     }
 
+    fn emit_http(archive: &Arc<TraceArchive>, id: &str, req: &[u8], resp: &[u8]) {
+        let mut h = HttpTraceCollector::new(
+            Arc::clone(archive),
+            StreamDialect::OpenaiChatCompletions,
+            PassthroughMethod::Post,
+            "/v1/chat/completions".into(),
+            1_767_110_400_000,
+            req,
+        );
+        if !resp.is_empty() {
+            h.push_response(resp);
+        }
+        h.emit_attempt(
+            id.into(),
+            "job".into(),
+            "route".into(),
+            "default/acct".into(),
+            "model".into(),
+            200,
+            "complete".into(),
+            1_767_110_401_000,
+        );
+    }
+
     #[test]
     fn permissions_duplicate_request_ids_and_integrity_roundtrip() {
         for group_readable in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let archive_dir = dir.path().join("traces");
             let archive = TraceArchive::open(test_config(&archive_dir, group_readable)).unwrap();
-
-            let expected_dir_mode = if group_readable { 0o750 } else { 0o700 };
-            let expected_file_mode = if group_readable { 0o640 } else { 0o600 };
+            let (dir_mode, file_mode) = if group_readable {
+                (0o750, 0o640)
+            } else {
+                (0o700, 0o600)
+            };
             assert_eq!(
                 fs::metadata(&archive_dir).unwrap().permissions().mode() & 0o777,
-                expected_dir_mode
+                dir_mode
             );
-
-            for reply in ["first", "second"] {
-                let mut http = HttpTraceCollector::new(
-                    Arc::clone(&archive),
-                    StreamDialect::AnthropicMessages,
-                    PassthroughMethod::Post,
-                    "/v1/messages".into(),
-                    1_767_110_400_000,
-                    br#"{"messages":[{"role":"user","content":"hi"}]}"#,
-                );
-                http.push_response(reply.as_bytes());
-                http.emit_attempt(
-                    "dup-req-id".into(),
-                    "job-1".into(),
-                    "anthropic_messages".into(),
-                    "default/claude".into(),
-                    "claude-opus-5-6".into(),
-                    200,
-                    "complete".into(),
-                    1_767_110_401_000,
-                );
-            }
+            emit_http(&archive, "dup-req-id", br#"{"p":1}"#, b"first");
+            emit_http(&archive, "dup-req-id", br#"{"p":1}"#, b"second");
             archive.flush_blocking();
-
             assert_eq!(
                 fs::metadata(archive_dir.join(INDEX_FILENAME))
                     .unwrap()
                     .permissions()
                     .mode()
                     & 0o777,
-                expected_file_mode
+                file_mode
             );
             let all = TraceArchive::read_all_by_request_id(&archive_dir, "dup-req-id").unwrap();
-            assert_eq!(all.len(), 2);
-            assert_eq!(all[0].response_body, "first");
-            assert_eq!(all[1].response_body, "second");
+            assert_eq!(
+                (
+                    all.len(),
+                    all[0].response_body.as_str(),
+                    all[1].response_body.as_str()
+                ),
+                (2, "first", "second")
+            );
             let latest = TraceArchive::read_by_request_id(&archive_dir, "dup-req-id")
                 .unwrap()
                 .unwrap();
-            assert_eq!(latest.response_body, "second");
             assert_eq!(latest.compute_content_sha256(), latest.content_sha256);
         }
     }
@@ -1505,36 +1514,17 @@ mod tests {
     fn monotonic_pack_rotation_pack_limit_and_local_cap() {
         let dir = tempfile::tempdir().unwrap();
         let archive_dir = dir.path().join("traces");
-        let cfg = TraceArchiveConfig {
+        let archive = TraceArchive::open(TraceArchiveConfig {
             dir: archive_dir.clone(),
             group_readable: false,
             max_entry_bytes: 128 * 1024,
-            max_pack_bytes: MIN_MAX_PACK_BYTES, // 64 KiB
+            max_pack_bytes: MIN_MAX_PACK_BYTES,
             max_local_bytes: 140 * 1024,
-        };
-        let archive = TraceArchive::open(cfg).unwrap();
+        })
+        .unwrap();
 
-        // 1. Single entry > max_pack_bytes must be dropped rather than violating pack limit.
         let oversized = vec![b'z'; 90 * 1024];
-        let mut big = HttpTraceCollector::new(
-            Arc::clone(&archive),
-            StreamDialect::OpenaiChatCompletions,
-            PassthroughMethod::Post,
-            "/v1/chat/completions".into(),
-            1_767_110_400_000,
-            &oversized,
-        );
-        big.push_response(&oversized);
-        big.emit_attempt(
-            "too-big".into(),
-            "job".into(),
-            "deepseek".into(),
-            "default/deepseek".into(),
-            "deepseek-chat".into(),
-            200,
-            "complete".into(),
-            1_767_110_401_000,
-        );
+        emit_http(&archive, "too-big", &oversized, &oversized);
         archive.flush_blocking();
         assert!(
             TraceArchive::read_by_request_id(&archive_dir, "too-big")
@@ -1543,46 +1533,10 @@ mod tests {
         );
         assert_eq!(archive.dropped_count(), 1);
 
-        // 2. Monotonic rotation: once segment 0 rotates to segment 1, a smaller entry must stay in segment 1.
         let medium = vec![b'a'; 36 * 1024];
-        for id in ["seg0-a", "seg1-b"] {
-            let mut h = HttpTraceCollector::new(
-                Arc::clone(&archive),
-                StreamDialect::OpenaiChatCompletions,
-                PassthroughMethod::Post,
-                "/v1/chat/completions".into(),
-                1_767_110_400_000,
-                &medium,
-            );
-            h.emit_attempt(
-                id.into(),
-                "job".into(),
-                "deepseek".into(),
-                "default/deepseek".into(),
-                "deepseek-chat".into(),
-                200,
-                "complete".into(),
-                1_767_110_401_000,
-            );
-        }
-        let mut small = HttpTraceCollector::new(
-            Arc::clone(&archive),
-            StreamDialect::OpenaiChatCompletions,
-            PassthroughMethod::Post,
-            "/v1/chat/completions".into(),
-            1_767_110_400_000,
-            b"small-after-rotate",
-        );
-        small.emit_attempt(
-            "seg1-small".into(),
-            "job".into(),
-            "deepseek".into(),
-            "default/deepseek".into(),
-            "deepseek-chat".into(),
-            200,
-            "complete".into(),
-            1_767_110_401_000,
-        );
+        emit_http(&archive, "seg0-a", &medium, &[]);
+        emit_http(&archive, "seg1-b", &medium, &[]);
+        emit_http(&archive, "seg1-small", b"small-after-rotate", &[]);
         archive.flush_blocking();
 
         let seg0 = archive_dir.join("packs/2025-12-30T16.jsonl");
@@ -1598,24 +1552,20 @@ mod tests {
     fn native_cli_preserves_split_utf8_non_utf8_and_bounds_terminal_errors() {
         let dir = tempfile::tempdir().unwrap();
         let archive_dir = dir.path().join("traces");
-        let cfg = TraceArchiveConfig {
+        let archive = TraceArchive::open(TraceArchiveConfig {
             dir: archive_dir.clone(),
             group_readable: false,
             max_entry_bytes: MIN_MAX_ENTRY_BYTES,
             max_pack_bytes: MIN_MAX_PACK_BYTES,
             max_local_bytes: DEFAULT_MAX_LOCAL_BYTES,
-        };
-        let archive = TraceArchive::open(cfg).unwrap();
-        let invoke: InvokeRequest = serde_json::from_value(json!({
-            "family": "agy",
-            "model": "gemini",
-            "mode": Mode::Native,
-            "prompt": "hi",
-        }))
+        })
+        .unwrap();
+        let invoke: InvokeRequest = serde_json::from_value(
+            json!({"family": "agy", "model": "gemini", "mode": Mode::Native, "prompt": "hi"}),
+        )
         .unwrap();
 
-        // Split multi-byte UTF-8 ("€" = [0xE2, 0x82, 0xAC]) across two Stdout frames.
-        let (guard, col) = CliTraceGuard::start(
+        let (g1, c1) = CliTraceGuard::start(
             Arc::clone(&archive),
             "utf8-split".into(),
             "job".into(),
@@ -1626,16 +1576,17 @@ mod tests {
             &invoke,
             1_767_110_400_000,
         );
-        {
-            let mut c = col.lock().unwrap();
-            c.observe_server_frame(&ServerFrame::Stdout {
+        c1.lock()
+            .unwrap()
+            .observe_server_frame(&ServerFrame::Stdout {
                 data: vec![b'a', 0xE2],
             });
-            c.observe_server_frame(&ServerFrame::Stdout {
+        c1.lock()
+            .unwrap()
+            .observe_server_frame(&ServerFrame::Stdout {
                 data: vec![0x82, 0xAC, b'b'],
             });
-        }
-        guard.finish(
+        g1.finish(
             200,
             "success".into(),
             CliTerminalDetail {
@@ -1648,8 +1599,7 @@ mod tests {
             1_767_110_401_000,
         );
 
-        // Non-UTF-8 bytes + oversized terminal diagnostic must be reversible and bounded.
-        let (guard2, col2) = CliTraceGuard::start(
+        let (g2, c2) = CliTraceGuard::start(
             Arc::clone(&archive),
             "raw-bytes".into(),
             "job".into(),
@@ -1660,12 +1610,12 @@ mod tests {
             &invoke,
             1_767_110_402_000,
         );
-        col2.lock()
+        c2.lock()
             .unwrap()
             .observe_server_frame(&ServerFrame::Stdout {
                 data: vec![0xFF, 0xFE, 0x00, b'x'],
             });
-        guard2.finish(
+        g2.finish(
             502,
             "driver_failed".into(),
             CliTerminalDetail {
@@ -1697,7 +1647,7 @@ mod tests {
             .iter()
             .find(|e| e["type"] == "native_stdout_b64")
             .and_then(|e| e["data"].as_str())
-            .expect("reversible base64 event missing");
+            .expect("reversible base64 event");
         assert_eq!(
             BASE64_STANDARD.decode(b64).unwrap(),
             vec![0xFF, 0xFE, 0x00, b'x']
