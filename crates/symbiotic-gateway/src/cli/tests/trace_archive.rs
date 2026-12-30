@@ -1,5 +1,4 @@
 //! End-to-end CLI harness trace capture verification over real Unix sockets.
-
 use super::*;
 use crate::trace_archive::{
     DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_LOCAL_BYTES, DEFAULT_MAX_PACK_BYTES, TraceArchive,
@@ -17,8 +16,8 @@ fn setup_cli_archive(dir: &Path) -> (PathBuf, PathBuf, Gateway) {
         &fake_cli,
         format!(
             "#!/bin/sh\ncat >/dev/null\n\
-             printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"thinking\",\"thinking\":\"internal reasoning step\"}},{{\"type\":\"text\",\"text\":\"answer with {CLI_SECRET}\"}}]}}}}'\n\
-             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"answer with {CLI_SECRET}\",\"num_turns\":1}}'\n\
+             printf '%s\\r\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"thinking\",\"thinking\":\"internal reasoning step\"}},{{\"type\":\"text\",\"text\":\"answer with {CLI_SECRET}\"}}]}}}}'\n\
+             printf '%s' '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"answer with {CLI_SECRET}\",\"num_turns\":1}}'\n\
              printf 'stderr diag %s\\n' '{CLI_SECRET}' >&2\n"
         ),
     )
@@ -73,7 +72,6 @@ async fn cli_trace_archive_captures_raw_stdout_stderr_scrubbing_and_refusals() {
         )
         .await
     });
-
     let res = HarnessClient::invoke(
         &sock,
         &ws,
@@ -95,7 +93,6 @@ async fn cli_trace_archive_captures_raw_stdout_stderr_scrubbing_and_refusals() {
     );
     let _ = stop.send(true);
     task.await.unwrap().unwrap();
-
     let conn = rusqlite::Connection::open(archive_dir.join("index.sqlite")).unwrap();
     let mut stmt = conn
         .prepare("SELECT request_id FROM traces ORDER BY seq ASC")
@@ -106,7 +103,6 @@ async fn cli_trace_archive_captures_raw_stdout_stderr_scrubbing_and_refusals() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(ids.len(), 2);
-
     let ok = TraceArchive::read_by_request_id(&archive_dir, &ids[0])
         .unwrap()
         .unwrap();
@@ -119,15 +115,24 @@ async fn cli_trace_archive_captures_raw_stdout_stderr_scrubbing_and_refusals() {
         }
     ));
     assert!(!ok.response_body.contains(CLI_SECRET));
-    let events_json = serde_json::to_string(&ok.events).unwrap();
+    let raw_stdout = ok
+        .events
+        .iter()
+        .find(|e| e["type"] == "raw_stdout")
+        .and_then(|e| e["text"].as_str())
+        .expect("raw_stdout event");
+    let expected_raw = concat!(
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"internal reasoning step\"},{\"type\":\"text\",\"text\":\"answer with [REDACTED]\"}]}}\r\n",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"answer with [REDACTED]\",\"num_turns\":1}"
+    );
+    assert_eq!(raw_stdout, expected_raw);
     assert!(
-        !events_json.contains(CLI_SECRET)
-            && events_json.contains("raw_stdout")
-            && events_json.contains("internal reasoning step")
+        !serde_json::to_string(&ok.events)
+            .unwrap()
+            .contains(CLI_SECRET)
     );
     let stderr = ok.error_body.as_deref().unwrap_or_default();
     assert!(stderr.contains("stderr diag") && !stderr.contains(CLI_SECRET));
-
     let refused = TraceArchive::read_by_request_id(&archive_dir, &ids[1])
         .unwrap()
         .unwrap();

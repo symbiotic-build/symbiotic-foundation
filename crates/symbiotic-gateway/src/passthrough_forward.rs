@@ -1205,7 +1205,8 @@ impl Passthrough {
                 }
             };
             wait.outcome = failure.code.clone();
-            if let Some(ref event_bytes) = failure.event
+            if wait.has_trace()
+                && let Some(ref event_bytes) = failure.event
                 && !wait.has_trace_error()
                 && let Ok(scrubbed) = scrub_failure(event_bytes, &route.secrets().await)
             {

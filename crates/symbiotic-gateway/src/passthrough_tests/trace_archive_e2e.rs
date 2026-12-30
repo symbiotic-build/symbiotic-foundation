@@ -1,5 +1,4 @@
 //! End-to-end HTTP passthrough trace capture verification across every `StreamDialect`.
-
 use super::*;
 use crate::trace_archive::{
     DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_LOCAL_BYTES, DEFAULT_MAX_PACK_BYTES, TraceArchive,
@@ -102,7 +101,6 @@ async fn passthrough_trace_archive_captures_all_dialects_without_mutating_wire_o
             archive_dir = enable_trace_archive(cfg);
         })
         .await;
-
         let (ok_id, err_id, unauth_id) = (
             format!("e2e-ok-{:?}", c.dialect),
             format!("e2e-err-{:?}", c.dialect),
@@ -145,7 +143,6 @@ async fn passthrough_trace_archive_captures_all_dialects_without_mutating_wire_o
             401
         );
         shutdown_harness(&mut harness).await;
-
         let ok = TraceArchive::read_by_request_id(&archive_dir, &ok_id)
             .unwrap()
             .expect("ok trace");
@@ -157,7 +154,6 @@ async fn passthrough_trace_archive_captures_all_dialects_without_mutating_wire_o
         assert!(
             matches!(ok.transport, TraceTransport::HttpPassthrough { dialect, .. } if dialect == c.dialect)
         );
-
         for (id, code) in [(&err_id, 400u16), (&unauth_id, 401u16)] {
             let t = TraceArchive::read_by_request_id(&archive_dir, id)
                 .unwrap()
@@ -193,7 +189,6 @@ async fn passthrough_trace_archive_captures_responses_continuation_attempts() {
         archive_dir = enable_trace_archive(cfg);
     })
     .await;
-
     let orig = serde_json::to_vec(&json!({
         "model": "gpt-6.2-sol",
         "stream": true,
@@ -208,7 +203,6 @@ async fn passthrough_trace_archive_captures_responses_continuation_attempts() {
             &format!("Content-Type: application/json\r\nX-Symbiotic-Request-Id: {req_id}\r\n"),
         )
         .await;
-
     let reasoning = json!({"id": "rs_1", "type": "reasoning", "summary": [{"type": "summary_text", "text": "step 1"}]});
     let sse = |items: &[Value]| Reply {
         status: 200,
@@ -224,7 +218,6 @@ async fn passthrough_trace_archive_captures_responses_continuation_attempts() {
         json!({"type": "response.output_item.done", "sequence_number": 1, "output_index": 0, "item": reasoning}),
         json!({"type": "response.failed", "sequence_number": 2, "response": {"id": "r1", "error": {"code": "slow_down"}}}),
     ])).ok().unwrap();
-
     let cont = fixture.next().await;
     assert_ne!(cont.body, orig);
     let answer = json!({"id": "a1", "type": "message", "content": [{"type": "output_text", "text": "done"}]});
@@ -235,7 +228,6 @@ async fn passthrough_trace_archive_captures_responses_continuation_attempts() {
     ])).ok().unwrap();
     assert_eq!(decoded(&read(caller).await).0, 200);
     shutdown_harness(&mut harness).await;
-
     let a1 = TraceArchive::read_by_request_id(&archive_dir, req_id)
         .unwrap()
         .expect("attempt 1");
