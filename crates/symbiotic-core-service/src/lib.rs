@@ -154,29 +154,32 @@ impl ParsedRequest {
 }
 
 pub(crate) fn parse_and_authorize(line: &str, role: PeerRole) -> Result<ParsedRequest> {
-    let request: Value = serde_json::from_str(line)?;
+    let mut request: Value = serde_json::from_str(line)?;
     fields(&request, &["call", "args"])?;
-    let call = string(&request, "call")?.to_owned();
-    let args = request
-        .get("args")
-        .filter(|v| v.is_object())
-        .cloned()
-        .ok_or_else(|| invalid("args"))?;
+    let call_str = string(&request, "call")?;
+    if !request.get("args").is_some_and(Value::is_object) {
+        return Err(invalid("args"));
+    }
     let allowed = match role {
         PeerRole::Owner => true,
-        PeerRole::Gateway => matches!(call.as_str(), "request.record" | "budget.get"),
-        PeerRole::Reader => matches!(call.as_str(), "request.list" | "request.buckets"),
+        PeerRole::Gateway => matches!(call_str, "request.record" | "budget.get"),
+        PeerRole::Reader => matches!(call_str, "request.list" | "request.buckets"),
         PeerRole::GatewayReader => matches!(
-            call.as_str(),
+            call_str,
             "request.record" | "budget.get" | "request.list" | "request.buckets"
         ),
     };
     if !allowed {
         return Err(Error::new(
             "forbidden",
-            format!("call {call} is not permitted for this peer"),
+            format!("call {call_str} is not permitted for this peer"),
         ));
     }
+    let object = request.as_object_mut().ok_or_else(|| invalid("args"))?;
+    let Value::String(call) = object.remove("call").ok_or_else(|| invalid("call"))? else {
+        return Err(invalid("call"));
+    };
+    let args = object.remove("args").ok_or_else(|| invalid("args"))?;
     Ok(ParsedRequest { call, args })
 }
 
