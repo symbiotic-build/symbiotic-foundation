@@ -91,7 +91,7 @@ async fn gateway_connect_failure(
         caller.read_to_end(&mut reply).await.unwrap();
         reply
     };
-    let proxy_exchange = async {
+    let proxy_exchange = async move {
         for &proxy_status in proxy_responses {
             let (mut tunnel, _) = proxy.accept().await.unwrap();
             let mut head = Vec::new();
@@ -114,6 +114,7 @@ async fn gateway_connect_failure(
                 .await
                 .unwrap();
         }
+        drop(proxy);
     };
     let (reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(request, proxy_exchange)

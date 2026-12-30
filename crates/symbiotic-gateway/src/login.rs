@@ -206,9 +206,6 @@ impl Login {
     // Start once per store owner. Keep only a weak reference while waiting so
     // dropping the service releases its login's lifetime lock.
     pub(crate) fn start_proactive_renewal(self: &std::sync::Arc<Self>) -> Result<()> {
-        if self.family != LoginFamily::XaiGrok {
-            return Ok(());
-        }
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| GatewayError::StateUnavailable)?;
         let login = std::sync::Arc::downgrade(self);
@@ -222,7 +219,7 @@ impl Login {
                     None => {
                         let Ok(at) = now() else {
                             tracing::warn!(
-                                "Grok proactive renewal stopped: system clock unavailable"
+                                "proactive login renewal stopped: system clock unavailable"
                             );
                             return;
                         };
@@ -248,10 +245,31 @@ impl Login {
                 let mut state = login.state.lock().await;
                 // Renewal publishes LoginRequired while an exchange is in flight.
                 // Inspect only its settled result under the mutex before stopping.
-                if login.renew(&mut state, false).await.is_err()
-                    && !(state.failure == Some(LoginHealth::RenewalFailed) && state.retry_renewal)
-                {
-                    return;
+                match login.renew(&mut state, false).await {
+                    Ok(true) => {
+                        tracing::info!(
+                            family = ?login.family,
+                            expires_at = state.store.expires_at,
+                            "proactive login renewal succeeded"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        if state.failure == Some(LoginHealth::RenewalFailed) && state.retry_renewal
+                        {
+                            tracing::warn!(
+                                family = ?login.family,
+                                "proactive login renewal failed before send; retrying in 60s"
+                            );
+                        } else {
+                            tracing::warn!(
+                                family = ?login.family,
+                                health = ?state.failure,
+                                "proactive login renewal stopped"
+                            );
+                            return;
+                        }
+                    }
                 }
             }
         });
@@ -1055,6 +1073,8 @@ mod tests {
                 .unwrap();
         });
         assert!(login.request().await.is_err());
+        assert_eq!(login.health().await.unwrap().0, LoginHealth::RenewalFailed);
+        assert!(fs::read(sibling(&path, ".renewal")).unwrap().is_empty());
         tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .unwrap()
@@ -1619,43 +1639,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grok_proactively_renews_without_requests_and_releases_store_on_drop() {
-        let fixture = Fixture::start(200, "https://auth.x.ai/token").await;
-        let dir = tempfile::tempdir().unwrap();
-        let expiry = now().unwrap() + 301;
-        let login = Arc::new(login(dir.path(), LoginFamily::XaiGrok, expiry, &fixture));
-        let mut health = login.health_state.subscribe();
-        login.start_proactive_renewal().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let (failure, expires_at, _) = *health.borrow_and_update();
-                if failure.is_none() && expires_at > expiry {
-                    break;
+    async fn all_login_families_proactively_renew_without_requests_and_release_store_on_drop() {
+        for (family, discovery) in [
+            (LoginFamily::XaiGrok, "https://auth.x.ai/token"),
+            (LoginFamily::AnthropicClaude, ""),
+            (LoginFamily::ChatgptCodex, ""),
+            (LoginFamily::KimiCode, ""),
+        ] {
+            let fixture = Fixture::start(200, discovery).await;
+            let dir = tempfile::tempdir().unwrap();
+            let expiry = now().unwrap() + 301;
+            let login = Arc::new(login(dir.path(), family, expiry, &fixture));
+            let mut health = login.health_state.subscribe();
+            login.start_proactive_renewal().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let (failure, expires_at, _) = *health.borrow_and_update();
+                    if failure.is_none() && expires_at > expiry {
+                        break;
+                    }
+                    health.changed().await.unwrap();
                 }
-                health.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("background renewal must complete without a request");
-        assert_eq!(fixture.count(), 1);
-        let stored: Store =
-            serde_json::from_slice(&read_private_file(&dir.path().join("login"), LIMIT).unwrap())
-                .unwrap();
-        assert!(
-            stored.access_token.text() == "new-access",
-            "rotated access credential must be persisted"
-        );
-        assert!(
-            stored.refresh_token.text() == "new-refresh",
-            "rotated refresh credential must be persisted"
-        );
-        assert!(stored.expires_at > expiry);
-        drop(login);
-        let reopened = Login::open(&dir.path().join("login"), LoginFamily::XaiGrok, LIMIT).unwrap();
-        assert_eq!(
-            reopened.health().await.unwrap(),
-            (LoginHealth::Ok, stored.expires_at)
-        );
+            })
+            .await
+            .expect("background renewal must complete without a request");
+            assert_eq!(fixture.count(), 1);
+            let stored: Store = serde_json::from_slice(
+                &read_private_file(&dir.path().join("login"), LIMIT).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                stored.access_token.text() == "new-access",
+                "rotated access credential must be persisted"
+            );
+            assert!(
+                stored.refresh_token.text() == "new-refresh",
+                "rotated refresh credential must be persisted"
+            );
+            assert!(stored.expires_at > expiry);
+            drop(login);
+            let reopened = Login::open(&dir.path().join("login"), family, LIMIT).unwrap();
+            let expected_health =
+                if matches!(family, LoginFamily::XaiGrok | LoginFamily::AnthropicClaude) {
+                    LoginHealth::Ok
+                } else {
+                    // Fixture returns expires_in = 3600 (< 2-day warning window for Codex/Kimi).
+                    LoginHealth::Expiring
+                };
+            assert_eq!(
+                reopened.health().await.unwrap(),
+                (expected_health, stored.expires_at)
+            );
+        }
     }
 
     #[tokio::test]
@@ -1809,6 +1844,8 @@ mod tests {
                 .unwrap();
         });
         assert!(login.request().await.is_err());
+        assert_eq!(login.health().await.unwrap().0, LoginHealth::RenewalFailed);
+        assert!(fs::read(sibling(&path, ".renewal")).unwrap().is_empty());
         tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .unwrap()

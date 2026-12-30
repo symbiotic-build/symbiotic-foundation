@@ -1302,8 +1302,9 @@ zeroizing storage and have no diagnostic representation. A lifetime-exclusive
 nonblocking lock prevents another owner or import while the process runs.
 
 Renewal occurs within 300 s of expiry under one async mutex per store.
-Grok logins also renew in the background at expiry minus 300 s while the process
-runs, without requests. Codex, Kimi and Claude renew only on requests.
+Every login family (`chatgpt_codex`, `xai_grok`, `kimi_code`, and `anthropic_claude`)
+also renews proactively in the background at expiry minus 300 s while the process
+runs, without requests.
 Concurrent callers and background renewal share the completed renewal. Before an
 exchange, the process writes and syncs a nonempty renewal fence and syncs its directory. It installs
 rotated tokens by syncing a temporary store, renaming it and syncing the directory.
@@ -1311,7 +1312,7 @@ Import follows this same durable-install-before-fence-clear ordering.
 Only then does it truncate and sync the fence. A cancelled or uncertain exchange
 leaves the fence set and requires fresh import. A transport failure established
 before send clears the fence and permits renewal on the next request.
-Grok background renewal retries safe-to-retry failures after 60 s and stops when
+Background renewal retries safe-to-retry failures after 60 s and stops when
 the login requires import or the fence remains set.
 One upstream 401 forces renewal and one resend. A second 401 marks
 `renewal_failed` and returns 401. It sets the existing refusal fence so restart
