@@ -750,9 +750,7 @@ impl Passthrough {
                                 proxy.map(String::as_str),
                             )?;
                             login.notifications = changed.clone();
-                            let login = Arc::new(login);
-                            login.start_proactive_renewal()?;
-                            entry.insert((*family, proxy.cloned(), login))
+                            entry.insert((*family, proxy.cloned(), Arc::new(login)))
                         }
                     };
                     Credential::Login(entry.2.clone())
@@ -950,6 +948,11 @@ pub(crate) async fn serve_until(
         .ok_or(GatewayError::InvalidRequest)?
         .account
         .subscribe_cooldowns();
+    for route in &pass.routes {
+        if let Credential::Login(login) = &route.credential {
+            login.start_proactive_renewal()?;
+        }
+    }
     pass.publish_health(config, "running").await?;
     let connections = Arc::new(Semaphore::new(config.max_connections));
     let mut handlers = tokio::task::JoinSet::new();

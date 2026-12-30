@@ -196,6 +196,7 @@ pub struct Login {
     state: Mutex<State>,
     http: Http,
     renewing: std::sync::atomic::AtomicBool,
+    proactive_started: std::sync::atomic::AtomicBool,
     history_state: tokio::sync::watch::Sender<SecretValue<Vec<String>>>,
     health_state: tokio::sync::watch::Sender<(Option<LoginHealth>, u64, bool)>,
     pub(crate) notifications: std::sync::Arc<tokio::sync::Notify>,
@@ -208,6 +209,12 @@ impl Login {
     pub(crate) fn start_proactive_renewal(self: &std::sync::Arc<Self>) -> Result<()> {
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| GatewayError::StateUnavailable)?;
+        if self
+            .proactive_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Ok(());
+        }
         let login = std::sync::Arc::downgrade(self);
         let mut health = self.health_state.subscribe();
         runtime.spawn(async move {
@@ -244,7 +251,18 @@ impl Login {
                 };
                 let mut state = login.state.lock().await;
                 // Renewal publishes LoginRequired while an exchange is in flight.
-                // Inspect only its settled result under the mutex before stopping.
+                // Inspect only its settled result under the mutex before renewing or stopping,
+                // so a settled terminal RenewalFailed is never overwritten by check_fence().
+                if state.failure == Some(LoginHealth::LoginRequired)
+                    || (state.failure == Some(LoginHealth::RenewalFailed) && !state.retry_renewal)
+                {
+                    tracing::warn!(
+                        family = ?login.family,
+                        health = ?state.failure,
+                        "proactive login renewal stopped"
+                    );
+                    return;
+                }
                 match login.renew(&mut state, false).await {
                     Ok(true) => {
                         tracing::info!(
@@ -308,6 +326,7 @@ impl Login {
         Ok(Self {
             family,
             renewing: std::sync::atomic::AtomicBool::new(false),
+            proactive_started: std::sync::atomic::AtomicBool::new(false),
             history_state: tokio::sync::watch::channel(history).0,
             health_state,
             notifications: Default::default(),
@@ -451,10 +470,13 @@ impl Login {
     }
 
     async fn renew(&self, state: &mut State, force: bool) -> Result<bool> {
-        self.check_fence(state)?;
         if state.failure == Some(LoginHealth::LoginRequired)
             || (state.failure == Some(LoginHealth::RenewalFailed) && !state.retry_renewal)
         {
+            return Err(UNAVAILABLE);
+        }
+        self.check_fence(state)?;
+        if state.failure == Some(LoginHealth::LoginRequired) {
             return Err(UNAVAILABLE);
         }
         let at = now()?;
@@ -1691,6 +1713,44 @@ mod tests {
                 (expected_health, stored.expires_at)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn second_unauthorized_keeps_renewal_failed_health_with_proactive_renewal() {
+        let fixture = Fixture::start(200, "").await;
+        let dir = tempfile::tempdir().unwrap();
+        let expiry = now().unwrap() + 3600;
+        let login = Arc::new(login(
+            dir.path(),
+            LoginFamily::AnthropicClaude,
+            expiry,
+            &fixture,
+        ));
+        login.start_proactive_renewal().unwrap();
+        let mut request = login.request().await.unwrap();
+        login.after_unauthorized(&mut request).await.unwrap();
+        assert_eq!(
+            login.after_unauthorized(&mut request).await,
+            Err(UNAVAILABLE)
+        );
+        // Yield so the proactive worker observes the published terminal state and exits.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(login.health().await.unwrap().0, LoginHealth::RenewalFailed);
+        assert!(login.request().await.is_err());
+        assert_eq!(login.health().await.unwrap().0, LoginHealth::RenewalFailed);
+        drop(login);
+        let reopened = Login::open(
+            &dir.path().join("login"),
+            LoginFamily::AnthropicClaude,
+            LIMIT,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.health().await.unwrap().0,
+            LoginHealth::LoginRequired
+        );
     }
 
     #[tokio::test]

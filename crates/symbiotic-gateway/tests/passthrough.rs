@@ -214,6 +214,77 @@ async fn gateway_expired_codex_login_uses_connect() {
 }
 
 #[test]
+fn embedded_gateway_opens_login_routes_outside_tokio_runtime() {
+    use symbiotic_gateway::secrets::{LoginFamily, SecretSource};
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    for (family, family_name, issuer, client_id, account_id) in [
+        (
+            LoginFamily::ChatgptCodex,
+            "chatgpt_codex",
+            "https://auth.openai.com",
+            "app_EMoamEEZ73f0CkXaXp7hrann",
+            Some("synthetic-account"),
+        ),
+        (
+            LoginFamily::AnthropicClaude,
+            "anthropic_claude",
+            "https://console.anthropic.com",
+            "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            None,
+        ),
+        (
+            LoginFamily::KimiCode,
+            "kimi_code",
+            "https://auth.kimi.com",
+            "17e5f671-d194-4dfb-9706-5516cb48c098",
+            None,
+        ),
+        (
+            LoginFamily::XaiGrok,
+            "xai_grok",
+            "https://auth.x.ai",
+            "b1a00492-073a-47ea-816f-4c329264a828",
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("login.json");
+        write(
+            &store,
+            serde_json::to_string(&json!({
+                "version": 1,
+                "family": family_name,
+                "issuer": issuer,
+                "client_id": client_id,
+                "access_token": "synthetic-access",
+                "refresh_token": "synthetic-refresh",
+                "id_token": null,
+                "account_id": account_id,
+                "principal_type": null,
+                "principal_id": null,
+                "expires_at": expires_at
+            }))
+            .unwrap()
+            .as_bytes(),
+        );
+        let mut settings = config(dir.path());
+        settings.core_socket_path = None;
+        settings.passthrough.routes[0].secret = SecretSource::LoginFile {
+            path: store,
+            family,
+        };
+        assert!(
+            Gateway::open(settings).is_ok(),
+            "Gateway::open must succeed outside Tokio for {family_name}"
+        );
+    }
+}
+
+#[test]
 fn passthrough_contract_validation_refuses_ambiguous_routes_destinations_and_limits_without_io() {
     let dir = tempfile::tempdir().unwrap();
     let good = config(dir.path());

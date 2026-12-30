@@ -1075,7 +1075,9 @@ health fields.
 Slot waits last until admission or caller disconnect. Each send takes the existing
 rate gate, rechecks credential/cooldown state and charges pacing. First sends,
 resends and continuation sends use that same path. Both `login_required` and
-`renewal_failed` refuse admission after every wait. A static-key 401 gets a local
+terminal `renewal_failed` refuse admission after every wait; `renewal_failed`
+after a proven pre-send failure permits another renewal attempt on the next
+request and forwards only after obtaining usable credentials. A static-key 401 gets a local
 fixed 401 without upstream headers. Login 401 renewal remains limited to one exchange.
 
 The Responses adapter classifies failures as `throttle`, `network`, `server` or
