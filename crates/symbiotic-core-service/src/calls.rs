@@ -477,6 +477,250 @@ pub(crate) fn events_since(conn: &Connection, args: &Value) -> Result<Value> {
     Ok(json!({"events":events,"last_seq":last}))
 }
 
+const MAX_TIMESTAMP_MS: i64 = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+const REQUEST_LIST_DEFAULT_LIMIT: i64 = 100;
+const REQUEST_LIST_MAX_LIMIT: i64 = 500;
+const BUCKET_DEFAULT_SECS: i64 = 3600;
+const BUCKET_MIN_SECS: i64 = 60;
+const BUCKET_MAX_SECS: i64 = 86400;
+
+#[derive(serde::Deserialize)]
+struct StoredUsage {
+    #[serde(default)]
+    normalized: NormalizedUsage,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct NormalizedUsage {
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+}
+
+fn parse_stored_usage(raw: Option<&str>) -> Result<Option<NormalizedUsage>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let parsed: StoredUsage =
+        serde_json::from_str(raw).map_err(|e| Error::new("store_error", e.to_string()))?;
+    Ok(Some(parsed.normalized))
+}
+
+fn since_ms_bound(args: &Value) -> Result<Option<String>> {
+    let Some(value) = args.get("since_ms") else {
+        return Ok(None);
+    };
+    let ms = value
+        .as_i64()
+        .filter(|ms| (0..=MAX_TIMESTAMP_MS).contains(ms))
+        .ok_or_else(|| invalid("since_ms"))?;
+    let dt = DateTime::<Utc>::from_timestamp_millis(ms).ok_or_else(|| invalid("since_ms"))?;
+    Ok(Some(dt.to_rfc3339_opts(SecondsFormat::Millis, true)))
+}
+
+fn checked_sum(total: &mut u64, addend: Option<u64>, field: &str) -> Result<()> {
+    if let Some(value) = addend {
+        *total = total
+            .checked_add(value)
+            .ok_or_else(|| Error::new("cost_overflow", format!("bucket {field} exceeds u64")))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn request_list(conn: &Connection, args: &Value) -> Result<Value> {
+    fields(args, &["since_ms", "limit"])?;
+    let since = since_ms_bound(args)?;
+    let limit = match args.get("limit") {
+        None => REQUEST_LIST_DEFAULT_LIMIT,
+        Some(v) => v
+            .as_i64()
+            .filter(|x| (0..=REQUEST_LIST_MAX_LIMIT).contains(x))
+            .ok_or_else(|| invalid("limit"))?,
+    };
+    let total_raw: i64 = match since.as_deref() {
+        Some(bound) => conn.query_row(
+            "SELECT COUNT(*) FROM requests WHERE time >= ?1",
+            [bound],
+            |row| row.get(0),
+        )?,
+        None => conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))?,
+    };
+    let total = u64::try_from(total_raw)
+        .map_err(|_| Error::new("store_error", "negative request count"))?;
+    let mut requests = Vec::new();
+    if limit > 0 {
+        let mut push_row = |row: &rusqlite::Row<'_>| -> Result<()> {
+            let request_id: String = row.get(0)?;
+            let job_id: String = row.get(1)?;
+            let account: String = row.get(2)?;
+            let route: String = row.get(3)?;
+            let model: String = row.get(4)?;
+            let status: i64 = row.get(5)?;
+            let refused: Option<String> = row.get(6)?;
+            let usage_raw: Option<String> = row.get(7)?;
+            let time: String = row.get(8)?;
+            let dt = DateTime::parse_from_rfc3339(&time)
+                .map_err(|e| Error::new("store_error", format!("invalid stored time: {e}")))?;
+            let norm = parse_stored_usage(usage_raw.as_deref())?;
+            requests.push(json!({
+                "request_id": request_id,
+                "job_id": job_id,
+                "account": account,
+                "route": route,
+                "model": model,
+                "status": status,
+                "refused": refused,
+                "time": time,
+                "time_ms": dt.timestamp_millis(),
+                "input_tokens": norm.as_ref().and_then(|u| u.input_tokens),
+                "cached_input_tokens": norm.as_ref().and_then(|u| u.cached_input_tokens),
+                "cache_write_tokens": norm.as_ref().and_then(|u| u.cache_write_tokens),
+                "output_tokens": norm.as_ref().and_then(|u| u.output_tokens),
+                "reasoning_tokens": norm.as_ref().and_then(|u| u.reasoning_tokens),
+            }));
+            Ok(())
+        };
+        if let Some(bound) = since.as_deref() {
+            let mut stmt = conn.prepare(
+                "SELECT request_id, job_id, account, route, model, status, refused, usage, time \
+                 FROM requests WHERE time >= ?1 ORDER BY time DESC, request_id DESC LIMIT ?2",
+            )?;
+            let mut cursor = stmt.query(params![bound, limit])?;
+            while let Some(row) = cursor.next()? {
+                push_row(row)?;
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT request_id, job_id, account, route, model, status, refused, usage, time \
+                 FROM requests ORDER BY time DESC, request_id DESC LIMIT ?1",
+            )?;
+            let mut cursor = stmt.query([limit])?;
+            while let Some(row) = cursor.next()? {
+                push_row(row)?;
+            }
+        }
+    }
+    let truncated = total > requests.len() as u64;
+    Ok(json!({
+        "requests": requests,
+        "total": total,
+        "truncated": truncated,
+    }))
+}
+
+#[derive(Default)]
+struct RequestBucket {
+    attempts: u64,
+    errors: u64,
+    measured: u64,
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+}
+
+pub(crate) fn request_buckets(conn: &Connection, args: &Value) -> Result<Value> {
+    fields(args, &["since_ms", "bucket_secs"])?;
+    let since = since_ms_bound(args)?;
+    let bucket_secs = match args.get("bucket_secs") {
+        None => BUCKET_DEFAULT_SECS,
+        Some(v) => v
+            .as_i64()
+            .filter(|x| (BUCKET_MIN_SECS..=BUCKET_MAX_SECS).contains(x))
+            .ok_or_else(|| invalid("bucket_secs"))?,
+    };
+    let mut map: std::collections::BTreeMap<(i64, String, String, String, String), RequestBucket> =
+        std::collections::BTreeMap::new();
+    let mut fold_row = |row: &rusqlite::Row<'_>| -> Result<()> {
+        let time: String = row.get(0)?;
+        let account: String = row.get(1)?;
+        let route: String = row.get(2)?;
+        let model: String = row.get(3)?;
+        let job_id: String = row.get(4)?;
+        let status: i64 = row.get(5)?;
+        let refused: Option<String> = row.get(6)?;
+        let usage_raw: Option<String> = row.get(7)?;
+        let dt = DateTime::parse_from_rfc3339(&time)
+            .map_err(|e| Error::new("store_error", format!("invalid stored time: {e}")))?;
+        let bucket_unix = dt.timestamp().div_euclid(bucket_secs) * bucket_secs;
+        let norm = parse_stored_usage(usage_raw.as_deref())?;
+        let entry = map
+            .entry((bucket_unix, account, route, model, job_id))
+            .or_default();
+        entry.attempts += 1;
+        if !(200..400).contains(&status) || refused.is_some() {
+            entry.errors += 1;
+        }
+        if let Some(usage) = norm {
+            entry.measured += 1;
+            checked_sum(&mut entry.input_tokens, usage.input_tokens, "input_tokens")?;
+            checked_sum(
+                &mut entry.cached_input_tokens,
+                usage.cached_input_tokens,
+                "cached_input_tokens",
+            )?;
+            checked_sum(
+                &mut entry.cache_write_tokens,
+                usage.cache_write_tokens,
+                "cache_write_tokens",
+            )?;
+            checked_sum(
+                &mut entry.output_tokens,
+                usage.output_tokens,
+                "output_tokens",
+            )?;
+            checked_sum(
+                &mut entry.reasoning_tokens,
+                usage.reasoning_tokens,
+                "reasoning_tokens",
+            )?;
+        }
+        Ok(())
+    };
+    if let Some(bound) = since.as_deref() {
+        let mut stmt = conn.prepare(
+            "SELECT time, account, route, model, job_id, status, refused, usage \
+             FROM requests WHERE time >= ?1",
+        )?;
+        let mut cursor = stmt.query([bound])?;
+        while let Some(row) = cursor.next()? {
+            fold_row(row)?;
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT time, account, route, model, job_id, status, refused, usage FROM requests",
+        )?;
+        let mut cursor = stmt.query([])?;
+        while let Some(row) = cursor.next()? {
+            fold_row(row)?;
+        }
+    }
+    let buckets = map
+        .into_iter()
+        .map(|((bucket_unix, account, route, model, job_id), acc)| {
+            json!({
+                "bucket_unix": bucket_unix,
+                "account": account,
+                "route": route,
+                "model": model,
+                "job_id": job_id,
+                "attempts": acc.attempts,
+                "errors": acc.errors,
+                "measured": acc.measured,
+                "input_tokens": acc.input_tokens,
+                "cached_input_tokens": acc.cached_input_tokens,
+                "cache_write_tokens": acc.cache_write_tokens,
+                "output_tokens": acc.output_tokens,
+                "reasoning_tokens": acc.reasoning_tokens,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"buckets": buckets}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

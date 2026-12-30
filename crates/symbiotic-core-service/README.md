@@ -225,6 +225,22 @@ Warning options are `continue_to_limit` (recommended), `pause_new_jobs` and `mov
 
 A reading needs a limit and either used or remaining to create a budget. A jump directly to 100 % emits the warning and opens its decision before the exhaustion event and decision. Within the same window, a fall from exhausted to between 90 % and 100 % returns to warning without a new decision. Returning to exhaustion reuses any still-open exhaustion decision; each budget has at most one open decision of each kind. Equal read times apply in arrival order; older readings do not change budget state.
 
+### `request.list`
+
+Args: `{since_ms?: integer, limit?: integer}`.
+
+`since_ms` is an inclusive lower bound in Unix epoch milliseconds (`0` through `253402300799999`). `limit` defaults to `100` and accepts `0` through `500`. Invalid bounds or limits fail with `args_invalid`.
+
+Response: `{requests: [...], total, truncated}`. Rows follow descending `time`, then descending `request_id`. Each row holds `request_id`, `job_id`, `account`, `route`, `model`, `status`, `refused`, `time` (RFC 3339 UTC milliseconds), `time_ms`, and normalized token fields `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` and `reasoning_tokens` (each `u64` or null when absent). `total` counts all matching rows; `truncated` is `total > requests.len()`. Runs in a read-only SQLite snapshot without writing events.
+
+### `request.buckets`
+
+Args: `{since_ms?: integer, bucket_secs?: integer}`.
+
+`since_ms` is an inclusive lower bound in Unix epoch milliseconds. `bucket_secs` defaults to `3600` and accepts `60` through `86400`.
+
+Response: `{buckets: [...]}` ordered by ascending `bucket_unix`, `account`, `route`, `model`, `job_id`. Each bucket holds `bucket_unix` (Unix epoch seconds floored to `bucket_secs`), `account`, `route`, `model`, `job_id`, `attempts`, `errors` (`status < 200`, `status >= 400`, or `refused != null`), `measured` (`usage != null`), and `u64` sums of `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` and `reasoning_tokens`. Runs in a read-only SQLite snapshot without writing events.
+
 ### `events.since`
 
 Args: `{after?: integer, limit?: integer}`. Defaults: `after` 0, `limit` 1000. `after` must be non-negative; `limit` is 0 through 10000.
@@ -257,10 +273,12 @@ The Warden job id uses the first 10 bytes of the directory's file name, replacin
 symbiotic-core --help
 symbiotic-core --version
 symbiotic-core --state /state serve
-symbiotic-core --state /state serve --socket /run/symbiotic-core/core.sock --allow-uid 990 --allow-uid 991
+symbiotic-core --state /state serve --socket /run/symbiotic-core/core.sock --allow-uid 990 --allow-uid 991 --allow-read-uid 999
 symbiotic-core --state /state job.create '{"id":"job","kind":"review","product":"warden"}'
 symbiotic-core --socket /run/symbiotic-core/core.sock events.since '{"after":0}'
 symbiotic-core --state /state request.record -
+symbiotic-core --state /state request.list '{"since_ms":1793600000000,"limit":100}'
+symbiotic-core --state /state request.buckets '{"since_ms":1793600000000,"bucket_secs":3600}'
 symbiotic-core --state /state budget.get '{"account":"codex-gmail"}'
 symbiotic-core --state /state decision.answer '<JSON args>'
 symbiotic-core --state /state job.transition '{"id":"job","to":"running"}'
@@ -276,9 +294,9 @@ The server removes a stale socket only after a connection is refused. It authent
 
 ## Threat model
 
-By default, the socket admits only peers with the server's effective uid (owner-only socket, mode `0700` on Linux under Core's `0077` creation mask, inside a `0700` state directory). When cross-user isolation is enabled via `--socket PATH --allow-uid UID`, the socket is bound `0660` outside the `0700` state directory while `core.sqlite` and backups remain owner-only (`0600`/`0700`). The server authenticates each peer via `SO_PEERCRED` before reading any line: non-owner allowlisted peers are restricted to `request.record` and `budget.get`, while operator and reconciliation commands (`decision.answer`, `reconcile`, `job.*`, `events.since`) remain strictly reserved for the owning user (`forbidden` otherwise).
+By default, the socket admits only peers with the server's effective uid (owner-only socket, mode `0700` on Linux under Core's `0077` creation mask, inside a `0700` state directory). When cross-user isolation is enabled via `--socket PATH --allow-uid UID` or `--allow-read-uid UID`, the socket is bound `0660` outside the `0700` state directory while `core.sqlite` and backups remain owner-only (`0600`/`0700`). The server authenticates each peer via `SO_PEERCRED` before reading any line: `--allow-uid` gateway peers are restricted to `request.record` and `budget.get`, `--allow-read-uid` telemetry peers are restricted to read-only `request.list` and `request.buckets`, while operator and reconciliation commands (`decision.answer`, `reconcile`, `job.*`, `events.since`) remain strictly reserved for the owning user (`forbidden` otherwise).
 
-Coverage-guided fuzzing for the Core JSON request parser is provided by `fuzz/fuzz_targets/core_dispatch.rs` (`dispatch_for_peer` for both owner and non-owner callers), alongside the seeded malformed-input tests checking that `dispatch` never panics.
+Coverage-guided fuzzing for the Core JSON request parser is provided by `fuzz/fuzz_targets/core_dispatch.rs` (`dispatch_for_role` for gateway, reader, and owner callers), alongside the seeded malformed-input tests checking that `dispatch` never panics.
 
 ## Guarantees and their tests
 
@@ -299,6 +317,7 @@ Each bullet names the failure prevented and the test function in its linked file
 - Migration from version 2 preserves jobs and events with null heartbeats, preventing upgrade data loss: [tests/store.rs](tests/store.rs), `version_two_records_survive_the_heartbeat_migration`. Creation, heartbeats and reopening work after upgrade.
 - Both calls work through the real socket and CLI, preventing a dispatch-only implementation: [tests/cli.rs](tests/cli.rs), `cli_records_a_heartbeat_and_lists_running_jobs`.
 - Idempotent `request.record` prevents duplicate charges and rejects changed request bodies: [tests/requests.rs](tests/requests.rs), `request_retry_uses_original_sequence_and_rejects_changed_body`.
+- Read-only `request.list` and `request.buckets` expose normalized token counts, counts and bucketed sums while rejecting invalid bounds/limits and isolating `--allow-read-uid` peers from writes and privileged calls: [tests/requests.rs](tests/requests.rs), `request_list_returns_newest_first_with_tokens_counts_and_validation` and `request_buckets_aggregates_attempts_errors_measured_and_tokens_by_window`; [src/server.rs](src/server.rs), `socket_peer_admission_enforces_allowlist_and_least_privilege`.
 - A job naming an unanswered decision starts `waiting` and cannot run, preventing unauthorized work: [tests/jobs.rs](tests/jobs.rs), `unanswered_decision_blocks_running_until_answered`.
 - The 90 % and 100 % thresholds raise their decisions, preventing missed budget choices: [tests/budgets.rs](tests/budgets.rs), `thresholds_open_one_decision_each_and_reset_withdraws_open_decisions`.
 - A direct jump to 100 % raises warning before exhaustion, preventing an exhaustion without warning: [tests/budgets.rs](tests/budgets.rs), `jump_to_limit_opens_warning_before_exhaustion_and_reset_withdraws_both_open_decisions`.

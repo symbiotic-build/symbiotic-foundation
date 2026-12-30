@@ -201,3 +201,142 @@ fn request_time_is_stored_as_utc_milliseconds_while_event_preserves_original_arg
         assert_eq!(ok(&mut store, "request.record", args)["duplicate"], true);
     }
 }
+
+#[test]
+fn request_list_returns_newest_first_with_tokens_counts_and_validation() {
+    let (_dir, mut store) = store();
+    let mut old = record("r1", None);
+    old["time"] = json!("2026-11-02T10:00:00.000Z");
+    old["usage"]["normalized"] = json!({"input_tokens": 100, "cached_input_tokens": 40, "cache_write_tokens": 10, "output_tokens": 20, "reasoning_tokens": 5});
+    ok(&mut store, "request.record", old);
+
+    let mut refused = record("r2", None);
+    refused["time"] = json!("2026-11-02T11:00:00.000Z");
+    refused["status"] = json!(402);
+    refused["refused"] = json!("quota_exhausted");
+    refused["usage"] = json!(null);
+    ok(&mut store, "request.record", refused);
+
+    let mut newest = record("r3", None);
+    newest["time"] = json!("2026-11-02T12:00:00.500Z");
+    newest["usage"]["normalized"] = json!({"input_tokens": 50, "output_tokens": 12});
+    ok(&mut store, "request.record", newest);
+
+    let all = ok(&mut store, "request.list", json!({"limit": 2}));
+    assert_eq!(all["total"], 3);
+    assert_eq!(all["truncated"], true);
+    let rows = all["requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["request_id"], "r3");
+    assert_eq!(rows[0]["time"], "2026-11-02T12:00:00.500Z");
+    assert_eq!(rows[0]["time_ms"], 1793620800500_i64);
+    assert_eq!(rows[0]["input_tokens"], 50);
+    assert_eq!(rows[0]["cached_input_tokens"], json!(null));
+    assert_eq!(rows[0]["output_tokens"], 12);
+    assert_eq!(rows[1]["request_id"], "r2");
+    assert_eq!(rows[1]["status"], 402);
+    assert_eq!(rows[1]["refused"], "quota_exhausted");
+    assert_eq!(rows[1]["input_tokens"], json!(null));
+
+    let since = ok(
+        &mut store,
+        "request.list",
+        json!({"since_ms": 1793617200000_i64, "limit": 10}),
+    );
+    assert_eq!(since["total"], 2);
+    assert_eq!(since["truncated"], false);
+    assert_eq!(
+        ok(&mut store, "request.list", json!({"limit": 0})),
+        json!({"requests": [], "total": 3, "truncated": true})
+    );
+    for bad in [
+        json!({"limit": -1}),
+        json!({"limit": 501}),
+        json!({"since_ms": -1}),
+        json!({"since_ms": "not-an-int"}),
+        json!({"extra": 1}),
+    ] {
+        assert_eq!(
+            call(&mut store, "request.list", bad)["error"]["reason"],
+            "args_invalid"
+        );
+    }
+}
+
+#[test]
+fn request_buckets_aggregates_attempts_errors_measured_and_tokens_by_window() {
+    let (_dir, mut store) = store();
+    let mut a = record("b1", None);
+    a["time"] = json!("2026-11-02T10:15:00.000Z");
+    a["usage"]["normalized"] = json!({"input_tokens": 100, "cached_input_tokens": 60, "cache_write_tokens": 15, "output_tokens": 25, "reasoning_tokens": 5});
+    ok(&mut store, "request.record", a);
+
+    let mut b = record("b2", None);
+    b["time"] = json!("2026-11-02T10:45:00.000Z");
+    b["status"] = json!(502);
+    b["usage"] = json!(null);
+    ok(&mut store, "request.record", b);
+
+    let mut c = record("b3", None);
+    c["time"] = json!("2026-11-02T11:05:00.000Z");
+    c["model"] = json!("other-model");
+    c["usage"]["normalized"] = json!({"input_tokens": 40, "output_tokens": 10});
+    ok(&mut store, "request.record", c);
+
+    let hourly = ok(&mut store, "request.buckets", json!({"bucket_secs": 3600}));
+    assert_eq!(
+        hourly,
+        json!({"buckets": [
+            {
+                "bucket_unix": 1793613600_i64,
+                "account": "account",
+                "route": "route",
+                "model": "model",
+                "job_id": "job",
+                "attempts": 2,
+                "errors": 1,
+                "measured": 1,
+                "input_tokens": 100,
+                "cached_input_tokens": 60,
+                "cache_write_tokens": 15,
+                "output_tokens": 25,
+                "reasoning_tokens": 5
+            },
+            {
+                "bucket_unix": 1793617200_i64,
+                "account": "account",
+                "route": "route",
+                "model": "other-model",
+                "job_id": "job",
+                "attempts": 1,
+                "errors": 0,
+                "measured": 1,
+                "input_tokens": 40,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 10,
+                "reasoning_tokens": 0
+            }
+        ]})
+    );
+
+    let filtered = ok(
+        &mut store,
+        "request.buckets",
+        json!({"since_ms": 1793617200000_i64}),
+    );
+    assert_eq!(filtered["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["buckets"][0]["model"], "other-model");
+
+    for bad in [
+        json!({"bucket_secs": 59}),
+        json!({"bucket_secs": 86401}),
+        json!({"since_ms": -1}),
+        json!({"extra": true}),
+    ] {
+        assert_eq!(
+            call(&mut store, "request.buckets", bad)["error"]["reason"],
+            "args_invalid"
+        );
+    }
+}

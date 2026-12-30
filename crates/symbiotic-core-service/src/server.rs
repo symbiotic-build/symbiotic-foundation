@@ -58,7 +58,7 @@ async fn backup_logged(state: PathBuf) {
         Err(e) => eprintln!("core backup task failed: {e}"),
     }
 }
-async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>, is_owner: bool) -> Result<()> {
+async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>, role: PeerRole) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
@@ -67,7 +67,7 @@ async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>, is_owner: bool
             let mut guard = store
                 .lock()
                 .map_err(|_| Error::new("store_error", "writer mutex is poisoned"))?;
-            Ok::<_, Error>(dispatch_for_peer(&mut guard, &line, is_owner))
+            Ok::<_, Error>(dispatch_for_role(&mut guard, &line, role))
         })
         .await
         .map_err(|e| Error::new("store_error", e.to_string()))??;
@@ -76,38 +76,73 @@ async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>, is_owner: bool
     }
     Ok(())
 }
+/// Resolve the authorized [`PeerRole`] for a peer UID on `core.sock`, or `None` if refused.
+pub fn peer_role(
+    owner_uid: u32,
+    gateway_uids: &[u32],
+    reader_uids: &[u32],
+    peer_uid: u32,
+) -> Option<PeerRole> {
+    if peer_uid == owner_uid {
+        return Some(PeerRole::Owner);
+    }
+    match (
+        gateway_uids.contains(&peer_uid),
+        reader_uids.contains(&peer_uid),
+    ) {
+        (true, true) => Some(PeerRole::GatewayReader),
+        (true, false) => Some(PeerRole::Gateway),
+        (false, true) => Some(PeerRole::Reader),
+        (false, false) => None,
+    }
+}
+
 /// Check whether a peer UID is authorized to call `core.sock`.
 pub fn peer_uid_allowed(owner_uid: u32, allowed_uids: &[u32], peer_uid: u32) -> bool {
-    peer_uid == owner_uid || allowed_uids.contains(&peer_uid)
+    peer_role(owner_uid, allowed_uids, &[], peer_uid).is_some()
 }
 
 /// Serve until the process stops, authenticating each peer before reading requests.
 pub async fn serve(state: &Path) -> Result<()> {
-    serve_with_options(state, None, &[]).await
+    serve_with_roles(state, None, &[], &[]).await
 }
 
-/// Serve until the process stops on an optional custom socket path with explicit peer UID allowlist.
+/// Serve until the process stops on an optional custom socket path with explicit gateway peer UID allowlist.
 pub async fn serve_with_options(
     state: &Path,
     socket_path: Option<&Path>,
     allowed_uids: &[u32],
 ) -> Result<()> {
+    serve_with_roles(state, socket_path, allowed_uids, &[]).await
+}
+
+/// Serve until the process stops with explicit gateway (`--allow-uid`) and read-only (`--allow-read-uid`) peer allowlists.
+pub async fn serve_with_roles(
+    state: &Path,
+    socket_path: Option<&Path>,
+    gateway_uids: &[u32],
+    reader_uids: &[u32],
+) -> Result<()> {
     // SAFETY: geteuid has no preconditions and does not access memory.
     let owner_uid = unsafe { libc::geteuid() };
-    serve_with_owner_uid(state, socket_path, allowed_uids, owner_uid).await
+    serve_with_owner_uid(state, socket_path, gateway_uids, reader_uids, owner_uid).await
 }
 
 async fn serve_with_owner_uid(
     state: &Path,
     socket_path: Option<&Path>,
-    allowed_uids: &[u32],
+    gateway_uids: &[u32],
+    reader_uids: &[u32],
     owner_uid: u32,
 ) -> Result<()> {
     // Owner-only files from creation on: the socket is reachable as soon as it is bound,
     // and the store and its backups hold every record.
     // SAFETY: umask has no preconditions and does not access memory.
     unsafe { libc::umask(0o077) };
-    let cross_user = allowed_uids.iter().any(|&uid| uid != owner_uid);
+    let cross_user = gateway_uids
+        .iter()
+        .chain(reader_uids.iter())
+        .any(|&uid| uid != owner_uid);
     let path = socket_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state.join("core.sock"));
@@ -117,7 +152,7 @@ async fn serve_with_owner_uid(
         if socket_path.is_none() || abs_sock.starts_with(&abs_state) {
             return Err(Error::new(
                 "invalid_argument",
-                "cross-user --allow-uid requires --socket outside the private state directory",
+                "cross-user --allow-uid/--allow-read-uid requires --socket outside the private state directory",
             ));
         }
     }
@@ -138,7 +173,7 @@ async fn serve_with_owner_uid(
         }
     }
     let listener = UnixListener::bind(&path)?;
-    if !allowed_uids.is_empty() {
+    if !gateway_uids.is_empty() || !reader_uids.is_empty() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
     }
     backup_logged(state.to_owned()).await;
@@ -162,17 +197,17 @@ async fn serve_with_owner_uid(
                     continue;
                 }
             };
-            if !peer_uid_allowed(owner_uid, allowed_uids, credentials.uid()) {
+            let Some(role) = peer_role(owner_uid, gateway_uids, reader_uids, credentials.uid())
+            else {
                 eprintln!(
                     "core refused a peer with unauthorized uid {}",
                     credentials.uid()
                 );
                 continue;
-            }
-            let is_owner = credentials.uid() == owner_uid;
+            };
             let store = store.clone();
             tokio::spawn(async move {
-                if let Err(e) = connection(stream, store, is_owner).await {
+                if let Err(e) = connection(stream, store, role).await {
                     eprintln!("core connection failed: {e}");
                 }
             });
@@ -214,6 +249,7 @@ mod tests {
 
     fn spawn_server(
         allowed: Vec<u32>,
+        readers: Vec<u32>,
         owner: u32,
     ) -> (
         tempfile::TempDir,
@@ -225,7 +261,7 @@ mod tests {
         let sock = run.path().join("core.sock");
         let (sp, sk) = (state.path().to_path_buf(), sock.clone());
         let task = tokio::spawn(async move {
-            let _ = serve_with_owner_uid(&sp, Some(&sk), &allowed, owner).await;
+            let _ = serve_with_owner_uid(&sp, Some(&sk), &allowed, &readers, owner).await;
         });
         (state, run, sock, task)
     }
@@ -257,8 +293,8 @@ mod tests {
         let caller = unsafe { libc::geteuid() };
         let (owner, unlisted) = (caller.wrapping_add(1), caller.wrapping_add(2));
 
-        // 1. Allowlisted non-owner peer: accounting succeeds; privileged calls return forbidden.
-        let (_state, _run, sock, srv) = spawn_server(vec![caller], owner);
+        // 1. Allowlisted gateway peer: accounting succeeds; privileged and reader-only calls return forbidden.
+        let (_state, _run, sock, srv) = spawn_server(vec![caller], vec![], owner);
         let _ = connect_ready(&sock).await;
         let budget = tokio::time::timeout(
             Duration::from_secs(10),
@@ -270,12 +306,14 @@ mod tests {
         assert_eq!(budget, json!({"ok": {"budgets": []}}));
         let dec = json!({"decision_id":"d","revision":1,"answer":{"kind":"option","optionId":"allow_over_limit"},"answered_by":{"id":"op","kind":"human","displayName":"Op"}});
         for (call, args) in [
-            ("decision.answer", dec),
+            ("decision.answer", dec.clone()),
             (
                 "reconcile",
                 json!({"day":"2026-12-29","warden_state":"/tmp"}),
             ),
             ("events.since", json!({})),
+            ("request.list", json!({})),
+            ("request.buckets", json!({})),
         ] {
             let r = tokio::time::timeout(Duration::from_secs(10), request_at(&sock, call, args))
                 .await
@@ -285,8 +323,41 @@ mod tests {
         }
         srv.abort();
 
-        // 2. Unlisted peer with filesystem access connects, then is closed/reset before any reply.
-        let (_s2, _r2, sock2, srv2) = spawn_server(vec![unlisted], owner);
+        // 2. Allowlisted read-only telemetry peer: request.list/request.buckets succeed; writes and privileged calls return forbidden.
+        let (_s_ro, _r_ro, sock_ro, srv_ro) = spawn_server(vec![], vec![caller], owner);
+        let _ = connect_ready(&sock_ro).await;
+        for (call, expected) in [
+            (
+                "request.list",
+                json!({"ok": {"requests": [], "total": 0, "truncated": false}}),
+            ),
+            ("request.buckets", json!({"ok": {"buckets": []}})),
+        ] {
+            let r = tokio::time::timeout(
+                Duration::from_secs(10),
+                request_at(&sock_ro, call, json!({})),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(r, expected, "{call}");
+        }
+        for (call, args) in [
+            ("budget.get", json!({"account": "acct"})),
+            ("request.record", json!({})),
+            ("decision.answer", dec),
+            ("events.since", json!({})),
+        ] {
+            let r = tokio::time::timeout(Duration::from_secs(10), request_at(&sock_ro, call, args))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r["error"]["reason"], "forbidden", "{call}");
+        }
+        srv_ro.abort();
+
+        // 3. Unlisted peer with filesystem access connects, then is closed/reset before any reply.
+        let (_s2, _r2, sock2, srv2) = spawn_server(vec![unlisted], vec![], owner);
         let mut stream = connect_ready(&sock2).await;
         let _ = stream
             .write_all(b"{\"call\":\"budget.get\",\"args\":{\"account\":\"acct\"}}\n")

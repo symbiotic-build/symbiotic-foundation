@@ -280,20 +280,22 @@ fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
     let my_uid = unsafe { libc::geteuid() };
     let other_uid = my_uid.wrapping_add(1);
 
-    // Cross-user --allow-uid without an external --socket must fail closed.
-    let bad = Command::new(BIN)
-        .env_remove("SYMBIOTIC_CORE_SOCKET")
-        .arg("--state")
-        .arg(state.path())
-        .arg("serve")
-        .arg("--allow-uid")
-        .arg(other_uid.to_string())
-        .output()
-        .unwrap();
-    assert!(
-        !bad.status.success(),
-        "cross-user --allow-uid inside private state dir must be refused"
-    );
+    // Cross-user --allow-uid or --allow-read-uid without an external --socket must fail closed.
+    for flag in ["--allow-uid", "--allow-read-uid"] {
+        let bad = Command::new(BIN)
+            .env_remove("SYMBIOTIC_CORE_SOCKET")
+            .arg("--state")
+            .arg(state.path())
+            .arg("serve")
+            .arg(flag)
+            .arg(other_uid.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            !bad.status.success(),
+            "cross-user {flag} inside private state dir must be refused"
+        );
+    }
 
     let ver = Command::new(BIN).arg("--version").output().unwrap();
     assert!(ver.status.success());
@@ -309,6 +311,8 @@ fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
             .arg(&sock_path)
             .arg("--allow-uid")
             .arg(other_uid.to_string())
+            .arg("--allow-read-uid")
+            .arg(other_uid.wrapping_add(1).to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -378,5 +382,47 @@ fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
     assert_eq!(
         serde_json::from_slice::<Value>(&reply.stdout).unwrap(),
         json!({"budgets": []})
+    );
+    let list_reply = wait_output_bounded(
+        Command::new(BIN)
+            .arg("--socket")
+            .arg(&sock_path)
+            .arg("request.list")
+            .arg(json!({"limit": 10}).to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(10),
+    );
+    assert!(
+        list_reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_reply.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&list_reply.stdout).unwrap(),
+        json!({"requests": [], "total": 0, "truncated": false})
+    );
+    let buckets_reply = wait_output_bounded(
+        Command::new(BIN)
+            .arg("--socket")
+            .arg(&sock_path)
+            .arg("request.buckets")
+            .arg(json!({"bucket_secs": 3600}).to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(10),
+    );
+    assert!(
+        buckets_reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&buckets_reply.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&buckets_reply.stdout).unwrap(),
+        json!({"buckets": []})
     );
 }

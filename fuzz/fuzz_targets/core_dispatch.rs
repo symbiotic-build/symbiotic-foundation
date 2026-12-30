@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use std::cell::RefCell;
-use symbiotic_core_service::{Store, dispatch_for_peer};
+use symbiotic_core_service::{PeerRole, Store, dispatch_for_role};
 
 thread_local! {
     static CORE_STORE: RefCell<(tempfile::TempDir, Store)> = {
@@ -18,7 +18,8 @@ fuzz_target!(|data: &[u8]| {
     };
     CORE_STORE.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let _ = dispatch_for_peer(&mut guard.1, line, false);
-        let _ = dispatch_for_peer(&mut guard.1, line, true);
+        let _ = dispatch_for_role(&mut guard.1, line, PeerRole::Gateway);
+        let _ = dispatch_for_role(&mut guard.1, line, PeerRole::Reader);
+        let _ = dispatch_for_role(&mut guard.1, line, PeerRole::Owner);
     });
 });

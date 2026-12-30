@@ -108,16 +108,41 @@ pub fn migrate(conn: &mut Connection, target: u32) -> Result<()> {
     Ok(())
 }
 
+/// Least-privilege caller role authenticated on `core.sock` via `SO_PEERCRED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerRole {
+    /// Owning process UID: full access to every core service call.
+    Owner,
+    /// Allowlisted gateway UID (`--allow-uid`): `request.record` and `budget.get`.
+    Gateway,
+    /// Allowlisted read-only telemetry UID (`--allow-read-uid`): `request.list` and `request.buckets`.
+    Reader,
+    /// UID allowlisted in both `--allow-uid` and `--allow-read-uid`.
+    GatewayReader,
+}
+
 /// Dispatch one request line into one response line (without a trailing newline) as the owning user.
 /// Every mutating call commits its records and events in one IMMEDIATE transaction.
 pub fn dispatch(store: &mut Store, line: &str) -> String {
-    dispatch_for_peer(store, line, true)
+    dispatch_for_role(store, line, PeerRole::Owner)
 }
 
 /// Dispatch one request line into one response line, enforcing least-privilege command access.
-/// Non-owner allowlisted peers (for example isolated Gateway UIDs) may call only `request.record`
-/// and `budget.get`; operator and reconciliation commands require the owning user.
+/// Non-owner allowlisted peers (`is_owner = false`) are evaluated with [`PeerRole::Gateway`].
 pub fn dispatch_for_peer(store: &mut Store, line: &str, is_owner: bool) -> String {
+    dispatch_for_role(
+        store,
+        line,
+        if is_owner {
+            PeerRole::Owner
+        } else {
+            PeerRole::Gateway
+        },
+    )
+}
+
+/// Dispatch one request line into one response line for an explicit [`PeerRole`].
+pub fn dispatch_for_role(store: &mut Store, line: &str, role: PeerRole) -> String {
     let response = (|| -> Result<Value> {
         let request: Value = serde_json::from_str(line)?;
         fields(&request, &["call", "args"])?;
@@ -126,14 +151,33 @@ pub fn dispatch_for_peer(store: &mut Store, line: &str, is_owner: bool) -> Strin
             .get("args")
             .filter(|v| v.is_object())
             .ok_or_else(|| invalid("args"))?;
-        if !is_owner && !matches!(call, "request.record" | "budget.get") {
+        let allowed = match role {
+            PeerRole::Owner => true,
+            PeerRole::Gateway => matches!(call, "request.record" | "budget.get"),
+            PeerRole::Reader => matches!(call, "request.list" | "request.buckets"),
+            PeerRole::GatewayReader => matches!(
+                call,
+                "request.record" | "budget.get" | "request.list" | "request.buckets"
+            ),
+        };
+        if !allowed {
             return Err(Error::new(
                 "forbidden",
-                format!("call {call} requires the owning user"),
+                format!("call {call} is not permitted for this peer"),
             ));
         }
         if call == "reconcile" {
             return reconcile::run(&store.conn, args);
+        }
+        if matches!(call, "request.list" | "request.buckets") {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)?;
+            return match call {
+                "request.list" => calls::request_list(&tx, args),
+                "request.buckets" => calls::request_buckets(&tx, args),
+                _ => unreachable!(),
+            };
         }
         let tx = store
             .conn

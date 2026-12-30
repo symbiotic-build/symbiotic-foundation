@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf};
 use symbiotic_core_service::server;
-const USAGE: &str = "Usage: symbiotic-core [--state DIR] [--socket PATH] serve [--socket PATH] [--allow-uid UID]...\n       symbiotic-core [--state DIR] [--socket PATH] <job.create|job.transition|job.heartbeat|job.list|request.record|budget.get|decision.answer|events.since> <JSON|->\n       symbiotic-core [--state DIR] [--socket PATH] reconcile --day YYYY-MM-DD --warden-state DIR\nState defaults to SYMBIOTIC_CORE_STATE; socket defaults to SYMBIOTIC_CORE_SOCKET or <state>/core.sock.\n";
+const USAGE: &str = "Usage: symbiotic-core [--state DIR] [--socket PATH] serve [--socket PATH] [--allow-uid UID]... [--allow-read-uid UID]...\n       symbiotic-core [--state DIR] [--socket PATH] <job.create|job.transition|job.heartbeat|job.list|request.record|request.list|request.buckets|budget.get|decision.answer|events.since> <JSON|->\n       symbiotic-core [--state DIR] [--socket PATH] reconcile --day YYYY-MM-DD --warden-state DIR\nState defaults to SYMBIOTIC_CORE_STATE; socket defaults to SYMBIOTIC_CORE_SOCKET or <state>/core.sock.\n";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
@@ -56,6 +56,7 @@ async fn run() -> Result<u8, Box<dyn std::error::Error>> {
     if call == "serve" {
         let state = state.ok_or(USAGE)?;
         let mut allowed_uids: Vec<u32> = Vec::new();
+        let mut read_uids: Vec<u32> = Vec::new();
         let (pairs, remainder) = args[1..].as_chunks::<2>();
         if !remainder.is_empty() {
             return Err(USAGE.into());
@@ -69,11 +70,17 @@ async fn run() -> Result<u8, Box<dyn std::error::Error>> {
                         allowed_uids.push(uid);
                     }
                 }
+                "--allow-read-uid" => {
+                    let uid = pair[1].parse::<u32>().map_err(|_| USAGE)?;
+                    if !read_uids.contains(&uid) {
+                        read_uids.push(uid);
+                    }
+                }
                 _ => return Err(USAGE.into()),
             }
         }
         let socket_path = socket_path.or_else(env_socket);
-        server::serve_with_options(&state, socket_path.as_deref(), &allowed_uids).await?;
+        server::serve_with_roles(&state, socket_path.as_deref(), &allowed_uids, &read_uids).await?;
         return Ok(0);
     }
     let client_socket = match (socket_path.or_else(env_socket), state) {
@@ -105,6 +112,8 @@ async fn run() -> Result<u8, Box<dyn std::error::Error>> {
             "job.heartbeat",
             "job.list",
             "request.record",
+            "request.list",
+            "request.buckets",
             "budget.get",
             "decision.answer",
             "events.since",
