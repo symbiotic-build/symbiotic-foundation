@@ -1305,6 +1305,111 @@ mod tests {
     }
 
     /// Anti-spec-drift guard: exhaustive match over EVERY `StreamDialect` (no wildcard `_ =>` arm).
+    fn verify_dialect_outcomes(
+        archive: &Arc<TraceArchive>,
+        archive_dir: &Path,
+        dialect: StreamDialect,
+        path: &str,
+        sample_req: &[u8],
+        sample_resp: &[u8],
+        sample_err: &[u8],
+    ) {
+        let label = TraceTransport::HttpPassthrough {
+            dialect,
+            method: PassthroughMethod::Post,
+            path: path.into(),
+        }
+        .driver_or_dialect_label();
+
+        let ok_id = format!("dialect-{label}-ok");
+        let mut ok = HttpTraceCollector::new(
+            Arc::clone(archive),
+            dialect,
+            PassthroughMethod::Post,
+            path.into(),
+            1_767_110_400_000,
+            sample_req,
+        );
+        ok.push_response(sample_resp);
+        ok.emit_attempt(
+            ok_id.clone(),
+            "job-dialect".into(),
+            label.into(),
+            "default/test".into(),
+            "test-model".into(),
+            200,
+            "complete".into(),
+            1_767_110_401_000,
+        );
+
+        let err_id = format!("dialect-{label}-err");
+        let mut err = HttpTraceCollector::new(
+            Arc::clone(archive),
+            dialect,
+            PassthroughMethod::Post,
+            path.into(),
+            1_767_110_402_000,
+            sample_req,
+        );
+        err.push_error(sample_err);
+        err.emit_attempt(
+            err_id.clone(),
+            "job-dialect".into(),
+            label.into(),
+            "default/test".into(),
+            "test-model".into(),
+            429,
+            "upstream_status".into(),
+            1_767_110_403_000,
+        );
+
+        let cancel_id = format!("dialect-{label}-cancel");
+        let mut cancel = HttpTraceCollector::new(
+            Arc::clone(archive),
+            dialect,
+            PassthroughMethod::Post,
+            path.into(),
+            1_767_110_404_000,
+            sample_req,
+        );
+        cancel.push_response(&sample_resp[..sample_resp.len().min(12)]);
+        cancel.emit_attempt(
+            cancel_id.clone(),
+            "job-dialect".into(),
+            label.into(),
+            "default/test".into(),
+            "test-model".into(),
+            502,
+            "cancelled".into(),
+            1_767_110_405_000,
+        );
+
+        archive.flush_blocking();
+
+        let loaded_ok = TraceArchive::read_by_request_id(archive_dir, &ok_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            loaded_ok.request_body.contains("ping")
+                && loaded_ok.response_body.contains("pong")
+                && loaded_ok.status == 200
+        );
+        let loaded_err = TraceArchive::read_by_request_id(archive_dir, &err_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            loaded_err.status == 429
+                && loaded_err
+                    .error_body
+                    .as_deref()
+                    .is_some_and(|e| !e.is_empty())
+        );
+        let loaded_cancel = TraceArchive::read_by_request_id(archive_dir, &cancel_id)
+            .unwrap()
+            .unwrap();
+        assert!(loaded_cancel.outcome == "cancelled" && !loaded_cancel.response_body.is_empty());
+    }
+
     /// Adding a new HTTP dialect without trace capture support fails compilation or this test.
     #[test]
     fn exhaustive_stream_dialect_trace_capture_conformance() {
@@ -1339,104 +1444,15 @@ mod tests {
                     br#"{"type":"error","error":{"message":"overloaded"}}"#.as_slice(),
                 ),
             };
-            let label = TraceTransport::HttpPassthrough {
+            verify_dialect_outcomes(
+                &archive,
+                &archive_dir,
                 dialect,
-                method: PassthroughMethod::Post,
-                path: path.into(),
-            }
-            .driver_or_dialect_label();
-
-            // 1. Success path
-            let ok_id = format!("dialect-{label}-ok");
-            let mut ok = HttpTraceCollector::new(
-                Arc::clone(&archive),
-                dialect,
-                PassthroughMethod::Post,
-                path.into(),
-                1_767_110_400_000,
+                path,
                 sample_req,
+                sample_resp,
+                sample_err,
             );
-            ok.push_response(sample_resp);
-            ok.emit_attempt(
-                ok_id.clone(),
-                "job-dialect".into(),
-                label.into(),
-                "default/test".into(),
-                "test-model".into(),
-                200,
-                "complete".into(),
-                1_767_110_401_000,
-            );
-
-            // 2. Error path
-            let err_id = format!("dialect-{label}-err");
-            let mut err = HttpTraceCollector::new(
-                Arc::clone(&archive),
-                dialect,
-                PassthroughMethod::Post,
-                path.into(),
-                1_767_110_402_000,
-                sample_req,
-            );
-            err.push_error(sample_err);
-            err.emit_attempt(
-                err_id.clone(),
-                "job-dialect".into(),
-                label.into(),
-                "default/test".into(),
-                "test-model".into(),
-                429,
-                "upstream_status".into(),
-                1_767_110_403_000,
-            );
-
-            // 3. Cancellation path
-            let cancel_id = format!("dialect-{label}-cancel");
-            let mut cancel = HttpTraceCollector::new(
-                Arc::clone(&archive),
-                dialect,
-                PassthroughMethod::Post,
-                path.into(),
-                1_767_110_404_000,
-                sample_req,
-            );
-            cancel.push_response(&sample_resp[..sample_resp.len().min(12)]);
-            cancel.emit_attempt(
-                cancel_id.clone(),
-                "job-dialect".into(),
-                label.into(),
-                "default/test".into(),
-                "test-model".into(),
-                502,
-                "cancelled".into(),
-                1_767_110_405_000,
-            );
-
-            archive.flush_blocking();
-
-            let loaded_ok = TraceArchive::read_by_request_id(&archive_dir, &ok_id)
-                .unwrap()
-                .expect("ok trace missing");
-            assert!(loaded_ok.request_body.contains("ping"));
-            assert!(loaded_ok.response_body.contains("pong"));
-            assert_eq!(loaded_ok.status, 200);
-
-            let loaded_err = TraceArchive::read_by_request_id(&archive_dir, &err_id)
-                .unwrap()
-                .expect("error trace missing");
-            assert_eq!(loaded_err.status, 429);
-            assert!(
-                loaded_err
-                    .error_body
-                    .as_deref()
-                    .is_some_and(|e| !e.is_empty())
-            );
-
-            let loaded_cancel = TraceArchive::read_by_request_id(&archive_dir, &cancel_id)
-                .unwrap()
-                .expect("cancelled trace missing");
-            assert_eq!(loaded_cancel.outcome, "cancelled");
-            assert!(!loaded_cancel.response_body.is_empty());
         }
     }
 
