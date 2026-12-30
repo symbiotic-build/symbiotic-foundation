@@ -1442,6 +1442,27 @@ mod tests {
 
     /// Anti-spec-drift guard: exhaustive match over EVERY `DriverKind` (no wildcard `_ =>` arm).
     /// Adding a new CLI driver without trace capture support fails compilation or this test.
+    fn start_cli_guard(
+        archive: &Arc<TraceArchive>,
+        req_id: &str,
+        family: &str,
+        driver: DriverKind,
+        invoke: &InvokeRequest,
+        began_ms: i64,
+    ) -> (CliTraceGuard, Arc<Mutex<CliTraceCollector>>) {
+        CliTraceGuard::start(
+            Arc::clone(archive),
+            req_id.into(),
+            "job-cli".into(),
+            format!("cli:{family}"),
+            format!("default/{family}"),
+            "test-model".into(),
+            driver,
+            invoke,
+            began_ms,
+        )
+    }
+
     #[test]
     fn exhaustive_cli_driver_trace_capture_conformance() {
         let drivers = [
@@ -1472,19 +1493,9 @@ mod tests {
             }))
             .unwrap();
 
-            // 1. Success with tool calls + streamed text
             let ok_id = format!("cli-{}-ok", driver.as_str());
-            let (guard, col) = CliTraceGuard::start(
-                Arc::clone(&archive),
-                ok_id.clone(),
-                "job-cli".into(),
-                format!("cli:{family}"),
-                format!("default/{family}"),
-                "test-model".into(),
-                driver,
-                &invoke,
-                1_767_110_400_000,
-            );
+            let (guard, col) =
+                start_cli_guard(&archive, &ok_id, family, driver, &invoke, 1_767_110_400_000);
             {
                 let mut c = col.lock().unwrap();
                 c.observe_server_frame(&ServerFrame::TextDelta {
@@ -1511,15 +1522,11 @@ mod tests {
                 1_767_110_401_000,
             );
 
-            // 2. Failure with stderr
             let err_id = format!("cli-{}-err", driver.as_str());
-            let (guard, col) = CliTraceGuard::start(
-                Arc::clone(&archive),
-                err_id.clone(),
-                "job-cli".into(),
-                format!("cli:{family}"),
-                format!("default/{family}"),
-                "test-model".into(),
+            let (guard, col) = start_cli_guard(
+                &archive,
+                &err_id,
+                family,
                 driver,
                 &invoke,
                 1_767_110_402_000,
@@ -1538,16 +1545,12 @@ mod tests {
                 1_767_110_403_000,
             );
 
-            // 3. Cancellation via Drop guard
             let cancel_id = format!("cli-{}-cancel", driver.as_str());
             {
-                let (_guard, col) = CliTraceGuard::start(
-                    Arc::clone(&archive),
-                    cancel_id.clone(),
-                    "job-cli".into(),
-                    format!("cli:{family}"),
-                    format!("default/{family}"),
-                    "test-model".into(),
+                let (_guard, col) = start_cli_guard(
+                    &archive,
+                    &cancel_id,
+                    family,
                     driver,
                     &invoke,
                     1_767_110_404_000,
@@ -1563,7 +1566,7 @@ mod tests {
 
             let loaded_ok = TraceArchive::read_by_request_id(&archive_dir, &ok_id)
                 .unwrap()
-                .expect("cli ok trace missing");
+                .unwrap();
             assert!(loaded_ok.request_body.contains(driver.as_str()));
             assert!(loaded_ok.response_body.contains("answer-chunk"));
             assert!(
@@ -1581,7 +1584,7 @@ mod tests {
 
             let loaded_err = TraceArchive::read_by_request_id(&archive_dir, &err_id)
                 .unwrap()
-                .expect("cli err trace missing");
+                .unwrap();
             assert_eq!(loaded_err.status, 502);
             assert!(
                 loaded_err
@@ -1592,9 +1595,11 @@ mod tests {
 
             let loaded_cancel = TraceArchive::read_by_request_id(&archive_dir, &cancel_id)
                 .unwrap()
-                .expect("cli cancel trace missing");
-            assert_eq!(loaded_cancel.status, 499);
-            assert_eq!(loaded_cancel.outcome, "cancelled");
+                .unwrap();
+            assert_eq!(
+                (loaded_cancel.status, loaded_cancel.outcome.as_str()),
+                (499, "cancelled")
+            );
             assert!(
                 loaded_cancel
                     .response_body
