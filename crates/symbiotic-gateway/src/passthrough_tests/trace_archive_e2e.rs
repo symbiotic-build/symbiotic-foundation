@@ -165,6 +165,12 @@ async fn passthrough_trace_archive_captures_all_dialects_without_mutating_wire_o
             assert_eq!((t.request_body.as_bytes(), t.status), (c.req_body, code));
             let body = t.error_body.as_deref().unwrap_or_default();
             assert!(!body.is_empty() && !body.contains(KEY));
+            let parsed: Value = serde_json::from_str(body)
+                .unwrap_or_else(|e| panic!("corrupted error_body JSON for {id}: {body:?} ({e})"));
+            assert!(
+                parsed.get("error").is_some(),
+                "missing error object for {id}"
+            );
         }
     }
 }

@@ -226,8 +226,16 @@ impl RequestLog {
             trace.push_error(bytes);
         }
     }
+    fn has_trace(&self) -> bool {
+        self.trace.is_some()
+    }
     fn has_trace_error(&self) -> bool {
         self.trace.as_ref().is_some_and(|t| t.has_error())
+    }
+    fn reset_trace_attempt(&mut self, began_ms: i64) {
+        if let Some(trace) = &mut self.trace {
+            trace.reset_for_attempt(began_ms);
+        }
     }
     fn prepare_trace_attempt(&mut self, route: &Route, began_ms: i64, effective_body: &[u8]) {
         if let Some(trace) = &mut self.trace {
@@ -313,6 +321,12 @@ impl RequestLog {
             self.meter = Default::default();
             self.outcome = "cancelled".into();
             self.record_attempt = self.attempts.saturating_add(1);
+            let now_ms = self
+                .records
+                .as_ref()
+                .map_or_else(Utc::now, |records| (records.clock)())
+                .timestamp_millis();
+            self.reset_trace_attempt(now_ms);
         }
         self.account = route.config.record_account();
         self.record_route = route.config.name.clone();
@@ -473,7 +487,9 @@ impl Passthrough {
         until: Option<DateTime<Utc>>,
     ) -> Result<()> {
         wait.outcome = code.into();
-        wait.capture_error(code.as_bytes());
+        if !wait.has_trace_error() {
+            wait.capture_error(code.as_bytes());
+        }
         if wait.record_pending && wait.attempts < wait.record_attempt {
             wait.record_status = Some(status);
         }
@@ -1058,13 +1074,14 @@ impl Passthrough {
                             AnswerOutcome::Failure(f) => f,
                         }
                     } else {
-                        let body = error_body(&mut response, route.config.max_response_bytes).await;
                         let secrets = route.secrets().await;
-                        if let Ok(bytes) = &body
-                            && let Ok(scrubbed) = scrub_failure(bytes, &secrets)
-                        {
-                            wait.capture_error(&scrubbed);
-                        }
+                        let body = error_body(
+                            &mut response,
+                            route.config.max_response_bytes,
+                            wait,
+                            wait.has_trace().then_some(secrets.as_slice()),
+                        )
+                        .await;
                         let value = body
                             .as_ref()
                             .ok()
@@ -1775,13 +1792,31 @@ fn failure_message(value: &serde_json::Value, secrets: &[String]) -> Result<Opti
         .transpose()
 }
 
-async fn error_body(response: &mut RouteResponse, limit: usize) -> Result<Vec<u8>> {
+async fn error_body(
+    response: &mut RouteResponse,
+    limit: usize,
+    wait: &mut RequestLog,
+    secrets: Option<&[String]>,
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    let mut scrubber = secrets.and_then(|s| CredentialScrubber::new(s).ok());
     while let Some(chunk) = response.chunk().await.map_err(route_http_error)? {
+        if let Some(sc) = scrubber.as_mut() {
+            let clean = sc.feed(&chunk);
+            if !clean.is_empty() {
+                wait.capture_error(&clean);
+            }
+        }
         if bytes.len().saturating_add(chunk.len()) > limit {
             return Err(GatewayError::LimitExceeded);
         }
         bytes.extend_from_slice(&chunk);
+    }
+    if let Some(mut sc) = scrubber {
+        let tail = sc.finish();
+        if !tail.is_empty() {
+            wait.capture_error(&tail);
+        }
     }
     Ok(bytes)
 }

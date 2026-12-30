@@ -4,7 +4,7 @@
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_CLI_LINE_BYTES, accumulate_cli_usage,
     accumulate_usage, agy_acp::StoredSession, agy_native, drain_stderr_traced, push_bounded_text,
-    read_bounded_line, record_latest_usage, try_extract_structured_output, wait_cancelled,
+    read_bounded_line_traced, record_latest_usage, try_extract_structured_output, wait_cancelled,
 };
 use crate::records::CliUsage;
 use serde_json::Value;
@@ -189,12 +189,11 @@ pub(crate) async fn run(
                 let _ = child.kill().await;
                 return Err("cancelled".into());
             }
-            res = read_bounded_line(&mut reader, MAX_CLI_LINE_BYTES) => res?,
+            res = read_bounded_line_traced(&mut reader, MAX_CLI_LINE_BYTES, &tx) => res?,
         };
         let Some(line) = next else {
             break;
         };
-        tx.observe_raw_stdout_line(&line, ctx.api_key.as_deref().map(String::as_str));
         match parse_stream_line(&line) {
             Some(AgyPrintEvent::Session(id)) => stored.id = Some(id),
             Some(AgyPrintEvent::TextDelta(text)) => {

@@ -36,8 +36,7 @@ use symbiotic_harness::protocol::{InvokeRequest, ServerFrame, UsageReport};
 
 /// Current canonical `CapturedTrace` schema version.
 pub const TRACE_SCHEMA_VERSION: u32 = 1;
-/// Default per-call capture cap (16 MiB). Up to half (`max_entry_bytes / 2`) is reserved for
-/// request bytes so large prompts still leave budget for responses, reasoning, and errors.
+/// Default per-call capture cap (16 MiB; up to half reserved for request bytes).
 pub const DEFAULT_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 /// Minimum allowed per-call capture cap (4 KiB).
 pub const MIN_MAX_ENTRY_BYTES: usize = 4 * 1024;
@@ -56,11 +55,9 @@ const LOCAL_CAP_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 fn default_max_entry_bytes() -> usize {
     DEFAULT_MAX_ENTRY_BYTES
 }
-
 fn default_max_pack_bytes() -> u64 {
     DEFAULT_MAX_PACK_BYTES
 }
-
 fn default_max_local_bytes() -> u64 {
     DEFAULT_MAX_LOCAL_BYTES
 }
@@ -71,22 +68,16 @@ fn default_max_local_bytes() -> u64 {
 pub struct TraceArchiveConfig {
     /// Absolute directory storing `index.sqlite` and hourly `packs/*.jsonl` files.
     pub dir: PathBuf,
-    /// When `true`, create directories with mode `0750` and files with mode `0640` so a
-    /// same-group reader (such as Spaceport Control) can serve hot traces and ship sealed
-    /// encrypted packs to S3 without root access. When `false`, use `0700` / `0600`.
+    /// When `true`, use `0750`/`0640` for same-group readers; otherwise `0700`/`0600`.
     #[serde(default)]
     pub group_readable: bool,
-    /// Maximum aggregate payload bytes captured for one call before setting `truncated = true`.
-    /// Up to half of this budget is reserved for the request body; the remainder covers response,
-    /// raw CLI streams, tool events, and terminal diagnostics.
+    /// Aggregate payload byte cap per call (up to half reserved for request bytes).
     #[serde(default = "default_max_entry_bytes")]
     pub max_entry_bytes: usize,
-    /// Maximum bytes written to a single hourly pack file before monotonically rotating to
-    /// `-001`, `-002`, etc. Any single encoded line exceeding this bound is dropped with a
-    /// structured error log rather than exceeding the pack limit.
+    /// Max bytes per hourly pack before monotonic `-001`, `-002` rotation.
     #[serde(default = "default_max_pack_bytes")]
     pub max_pack_bytes: u64,
-    /// Emergency local disk ceiling across `packs/*.jsonl` (`0` disables the local ceiling).
+    /// Emergency local disk ceiling across `packs/*.jsonl` (`0` disables).
     #[serde(default = "default_max_local_bytes")]
     pub max_local_bytes: u64,
 }
@@ -327,62 +318,74 @@ impl TraceArchive {
         dir: &Path,
         request_id: &str,
     ) -> Result<Option<CapturedTrace>, GatewayError> {
-        let mut all = Self::read_all_by_request_id(dir, request_id)?;
-        Ok(all.pop())
+        Ok(read_indexed_rows(dir, request_id, true)?.pop())
     }
 
-    /// Look up and verify all captured traces matching `request_id` in capture order.
+    /// Look up and verify all locally retained traces matching `request_id` in capture order.
+    /// Packs already removed by external retention pruning are skipped.
     pub fn read_all_by_request_id(
         dir: &Path,
         request_id: &str,
     ) -> Result<Vec<CapturedTrace>, GatewayError> {
-        let index_path = dir.join(INDEX_FILENAME);
-        if !index_path.exists() {
-            return Ok(Vec::new());
-        }
-        let conn = Connection::open_with_flags(
-            &index_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|_| GatewayError::StateUnavailable)?;
-        let _ = conn.busy_timeout(Duration::from_secs(5));
-        let mut stmt = conn
-            .prepare(
-                "SELECT pack_name, byte_offset, byte_len, content_sha256
-                 FROM traces WHERE request_id = ?1 ORDER BY seq ASC",
-            )
-            .map_err(|_| GatewayError::StateUnavailable)?;
-        let mut rows = stmt
-            .query(params![request_id])
-            .map_err(|_| GatewayError::StateUnavailable)?;
-        let mut results = Vec::new();
-        while let Some(row) = rows.next().map_err(|_| GatewayError::StateUnavailable)? {
-            let pack_name: String = row.get(0).map_err(|_| GatewayError::StateUnavailable)?;
-            let byte_offset: i64 = row.get(1).map_err(|_| GatewayError::StateUnavailable)?;
-            let byte_len: i64 = row.get(2).map_err(|_| GatewayError::StateUnavailable)?;
-            let expected_sha: String = row.get(3).map_err(|_| GatewayError::StateUnavailable)?;
-
-            if !valid_pack_name(&pack_name) || byte_offset < 0 || byte_len <= 0 {
-                return Err(GatewayError::StateUnavailable);
-            }
-            let pack_path = dir.join(PACKS_SUBDIR).join(&pack_name);
-            let mut file = File::open(&pack_path).map_err(|_| GatewayError::StateUnavailable)?;
-            file.seek(SeekFrom::Start(byte_offset as u64))
-                .map_err(|_| GatewayError::StateUnavailable)?;
-            let mut buf = vec![0u8; byte_len as usize];
-            file.read_exact(&mut buf)
-                .map_err(|_| GatewayError::StateUnavailable)?;
-            let trace: CapturedTrace =
-                serde_json::from_slice(&buf).map_err(|_| GatewayError::InvalidProviderJson)?;
-            if trace.content_sha256 != expected_sha
-                || trace.compute_content_sha256() != trace.content_sha256
-            {
-                return Err(GatewayError::StateUnavailable);
-            }
-            results.push(trace);
-        }
-        Ok(results)
+        read_indexed_rows(dir, request_id, false)
     }
+}
+
+fn read_indexed_rows(
+    dir: &Path,
+    request_id: &str,
+    latest_only: bool,
+) -> Result<Vec<CapturedTrace>, GatewayError> {
+    let index_path = dir.join(INDEX_FILENAME);
+    if !index_path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(
+        &index_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| GatewayError::StateUnavailable)?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    let sql = if latest_only {
+        "SELECT pack_name, byte_offset, byte_len, content_sha256 FROM traces WHERE request_id = ?1 ORDER BY seq DESC LIMIT 1"
+    } else {
+        "SELECT pack_name, byte_offset, byte_len, content_sha256 FROM traces WHERE request_id = ?1 ORDER BY seq ASC"
+    };
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|_| GatewayError::StateUnavailable)?;
+    let mut rows = stmt
+        .query(params![request_id])
+        .map_err(|_| GatewayError::StateUnavailable)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| GatewayError::StateUnavailable)? {
+        let pack_name: String = row.get(0).map_err(|_| GatewayError::StateUnavailable)?;
+        let byte_offset: i64 = row.get(1).map_err(|_| GatewayError::StateUnavailable)?;
+        let byte_len: i64 = row.get(2).map_err(|_| GatewayError::StateUnavailable)?;
+        let expected_sha: String = row.get(3).map_err(|_| GatewayError::StateUnavailable)?;
+        if !valid_pack_name(&pack_name) || byte_offset < 0 || byte_len <= 0 {
+            return Err(GatewayError::StateUnavailable);
+        }
+        let mut file = match File::open(dir.join(PACKS_SUBDIR).join(&pack_name)) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(GatewayError::StateUnavailable),
+        };
+        file.seek(SeekFrom::Start(byte_offset as u64))
+            .map_err(|_| GatewayError::StateUnavailable)?;
+        let mut buf = vec![0u8; byte_len as usize];
+        file.read_exact(&mut buf)
+            .map_err(|_| GatewayError::StateUnavailable)?;
+        let trace: CapturedTrace =
+            serde_json::from_slice(&buf).map_err(|_| GatewayError::InvalidProviderJson)?;
+        if trace.content_sha256 != expected_sha
+            || trace.compute_content_sha256() != trace.content_sha256
+        {
+            return Err(GatewayError::StateUnavailable);
+        }
+        out.push(trace);
+    }
+    Ok(out)
 }
 
 impl Drop for TraceArchive {
@@ -450,6 +453,16 @@ fn set_file_permissions(path: &Path, group_readable: bool) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
 }
 
+fn set_index_permissions(path: &Path, group_readable: bool) {
+    set_file_permissions(path, group_readable);
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
+        if sidecar.exists() {
+            set_file_permissions(&sidecar, group_readable);
+        }
+    }
+}
+
 fn open_index_connection(path: &Path, group_readable: bool) -> Result<Connection, GatewayError> {
     let conn = Connection::open(path).map_err(|_| GatewayError::StateUnavailable)?;
     set_file_permissions(path, group_readable);
@@ -469,13 +482,7 @@ fn open_index_connection(path: &Path, group_readable: bool) -> Result<Connection
          CREATE INDEX IF NOT EXISTS idx_traces_request_id ON traces(request_id, seq);",
     )
     .map_err(|_| GatewayError::StateUnavailable)?;
-    set_file_permissions(path, group_readable);
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
-        if sidecar.exists() {
-            set_file_permissions(&sidecar, group_readable);
-        }
-    }
+    set_index_permissions(path, group_readable);
     Ok(conn)
 }
 
@@ -512,16 +519,7 @@ fn recover_packs_state(packs_dir: &Path) -> std::io::Result<(u64, ActiveHourPack
 }
 
 fn scan_packs_total_bytes(packs_dir: &Path) -> std::io::Result<u64> {
-    let mut total = 0u64;
-    for entry in fs::read_dir(packs_dir)? {
-        let entry = entry?;
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    Ok(total)
+    recover_packs_state(packs_dir).map(|(total, _)| total)
 }
 
 fn send_flush_barrier(sender: &mpsc::SyncSender<WriteCommand>) {
@@ -543,6 +541,7 @@ fn writer_loop(
     let index_path = config.dir.join(INDEX_FILENAME);
     let file_mode = if config.group_readable { 0o640 } else { 0o600 };
     let mut last_cap_rescan: Option<Instant> = None;
+    let mut current_writer_hour = active_packs.keys().max().cloned().unwrap_or_default();
     let record_drop = |code: &'static str, req: &str, detail: &str| {
         dropped.fetch_add(1, Ordering::AcqRel);
         tracing::error!(code, request_id = %req, detail = %detail, "trace archive write skipped");
@@ -589,7 +588,11 @@ fn writer_loop(
                     .timestamp_millis_opt(trace.ended_ms)
                     .single()
                     .unwrap_or_else(Utc::now);
-                let hour_prefix = dt.format("%Y-%m-%dT%H").to_string();
+                let record_hour = dt.format("%Y-%m-%dT%H").to_string();
+                if record_hour > current_writer_hour {
+                    current_writer_hour = record_hour;
+                }
+                let hour_prefix = current_writer_hour.clone();
                 let (seg, seg_len) = active_packs.entry(hour_prefix.clone()).or_insert((0, 0));
                 if *seg_len > 0 && seg_len.saturating_add(line_len) > config.max_pack_bytes {
                     *seg = seg.saturating_add(1);
@@ -643,13 +646,7 @@ fn writer_loop(
                 ) {
                     record_drop("trace_archive_index_write_failed", &trace.request_id, &err.to_string());
                 }
-                set_file_permissions(&index_path, config.group_readable);
-                for suffix in ["-wal", "-shm"] {
-                    let sidecar = PathBuf::from(format!("{}{suffix}", index_path.display()));
-                    if sidecar.exists() {
-                        set_file_permissions(&sidecar, config.group_readable);
-                    }
-                }
+                set_index_permissions(&index_path, config.group_readable);
             }
             WriteCommand::Flush(done) => {
                 let _ = done.send(());
@@ -766,7 +763,20 @@ impl HttpTraceCollector {
         }
     }
 
-    /// Prepare for a new upstream attempt, capturing the effective pre-auth request body and start time.
+    /// Reset per-attempt response/error buffers when a new numbered attempt begins before dispatch.
+    pub(crate) fn reset_for_attempt(&mut self, began_ms: i64) {
+        self.began_ms = began_ms;
+        self.response_bytes.clear();
+        self.error_bytes.clear();
+        self.attempt_truncated = false;
+        self.attempt_request_bytes = self.original_request_bytes.clone();
+        self.attempt_request_truncated = self.original_request_truncated;
+        self.attempt_request_differs = false;
+        self.attempt_budget_remaining = self
+            .max_entry_bytes
+            .saturating_sub(self.attempt_request_bytes.len());
+    }
+
     pub(crate) fn prepare_attempt(
         &mut self,
         dialect: StreamDialect,
@@ -783,15 +793,11 @@ impl HttpTraceCollector {
             *d = dialect;
             *m = method;
         }
-        self.began_ms = began_ms;
-        self.response_bytes.clear();
-        self.error_bytes.clear();
-        self.attempt_truncated = false;
-
-        let differs = effective_body != self.original_request_bytes.as_slice()
-            || self.original_request_truncated;
-        if differs {
-            let request_cap = (self.max_entry_bytes / 2).max(MIN_MAX_ENTRY_BYTES / 2);
+        self.reset_for_attempt(began_ms);
+        let request_cap = (self.max_entry_bytes / 2).max(MIN_MAX_ENTRY_BYTES / 2);
+        if effective_body != self.original_request_bytes.as_slice()
+            || self.original_request_truncated
+        {
             let mut req_budget = request_cap;
             self.attempt_request_bytes.clear();
             self.attempt_request_truncated = false;
@@ -803,20 +809,20 @@ impl HttpTraceCollector {
             );
             self.attempt_request_differs =
                 self.attempt_request_bytes != self.original_request_bytes;
-        } else {
-            self.attempt_request_bytes = self.original_request_bytes.clone();
-            self.attempt_request_truncated = self.original_request_truncated;
-            self.attempt_request_differs = false;
         }
-        let provenance_bytes = if self.attempt_request_differs {
-            self.original_request_bytes.len()
+        let prov_len = if self.attempt_request_differs {
+            let prov_cap = request_cap.saturating_sub(self.attempt_request_bytes.len());
+            if self.original_request_bytes.len() > prov_cap {
+                self.attempt_request_truncated = true;
+            }
+            self.original_request_bytes.len().min(prov_cap)
         } else {
             0
         };
         self.attempt_budget_remaining = self
             .max_entry_bytes
             .saturating_sub(self.attempt_request_bytes.len())
-            .saturating_sub(provenance_bytes);
+            .saturating_sub(prov_len);
     }
 
     pub(crate) fn push_response(&mut self, bytes: &[u8]) {
@@ -853,11 +859,46 @@ impl HttpTraceCollector {
         outcome: String,
         ended_ms: i64,
     ) {
-        let error_body = (!self.error_bytes.is_empty())
-            .then(|| String::from_utf8_lossy(&self.error_bytes).into_owned());
-        let original_request_body = self
-            .attempt_request_differs
-            .then(|| String::from_utf8_lossy(&self.original_request_bytes).into_owned());
+        let mut events = Vec::new();
+        let mut truncated = self.original_request_truncated
+            || self.attempt_request_truncated
+            || self.attempt_truncated;
+        let request_cap = (self.max_entry_bytes / 2).max(MIN_MAX_ENTRY_BYTES / 2);
+        let request_body = decode_http_field(
+            &self.attempt_request_bytes,
+            self.attempt_request_truncated,
+            "request_body_b64",
+            &mut events,
+        );
+        let original_request_body = self.attempt_request_differs.then(|| {
+            let prov_cap = request_cap.saturating_sub(self.attempt_request_bytes.len());
+            let clipped = self.original_request_bytes.len() > prov_cap;
+            if clipped {
+                truncated = true;
+            }
+            let slice =
+                &self.original_request_bytes[..self.original_request_bytes.len().min(prov_cap)];
+            decode_http_field(
+                slice,
+                self.original_request_truncated || clipped,
+                "original_request_body_b64",
+                &mut events,
+            )
+        });
+        let response_body = decode_http_field(
+            &self.response_bytes,
+            self.attempt_truncated,
+            "response_body_b64",
+            &mut events,
+        );
+        let error_body = (!self.error_bytes.is_empty()).then(|| {
+            decode_http_field(
+                &self.error_bytes,
+                self.attempt_truncated,
+                "error_body_b64",
+                &mut events,
+            )
+        });
         let trace = CapturedTrace {
             schema_version: TRACE_SCHEMA_VERSION,
             request_id,
@@ -870,18 +911,44 @@ impl HttpTraceCollector {
             outcome,
             began_ms: self.began_ms,
             ended_ms,
-            request_body: String::from_utf8_lossy(&self.attempt_request_bytes).into_owned(),
+            request_body,
             original_request_body,
-            response_body: String::from_utf8_lossy(&self.response_bytes).into_owned(),
+            response_body,
             error_body,
-            events: Vec::new(),
-            truncated: self.original_request_truncated
-                || self.attempt_request_truncated
-                || self.attempt_truncated,
+            events,
+            truncated,
             content_sha256: String::new(),
         };
         self.archive.submit(trace);
     }
+}
+
+fn decode_http_field(
+    bytes: &[u8],
+    clipped: bool,
+    b64_type: &'static str,
+    events: &mut Vec<Value>,
+) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    if clipped {
+        // Trim at most 3 trailing bytes of a split multi-byte UTF-8 sequence.
+        let trim_start = bytes.len().saturating_sub(3);
+        for end in (trim_start..bytes.len()).rev() {
+            if let Ok(text) = std::str::from_utf8(&bytes[..end]) {
+                return text.to_owned();
+            }
+        }
+    }
+    events.push(json!({
+        "type": b64_type,
+        "data": BASE64_STANDARD.encode(bytes),
+    }));
+    String::new()
 }
 
 /// Shared collector attached to `FrameSender` for one native CLI invocation.
@@ -939,112 +1006,60 @@ impl CliTraceCollector {
         );
     }
 
-    /// Observe an outbound `ServerFrame` emitted by any CLI driver or MCP relay.
     pub(crate) fn observe_server_frame(&mut self, frame: &ServerFrame) {
         match frame {
-            ServerFrame::Started {
-                run_id,
-                family,
-                account_id,
-                driver,
-            } => self.push_event(json!({
-                "type": "started",
-                "run_id": run_id,
-                "family": family,
-                "account_id": account_id,
-                "driver": driver,
+            ServerFrame::Started { run_id, family, account_id, driver } => self.push_event(json!({
+                "type": "started", "run_id": run_id, "family": family, "account_id": account_id, "driver": driver
             })),
-            ServerFrame::Waiting { waited_secs } => self.push_event(json!({
-                "type": "waiting",
-                "waited_secs": waited_secs,
-            })),
-            ServerFrame::TextDelta { text } => {
-                push_bounded_str(
-                    &mut self.streamed_text,
-                    text,
-                    &mut self.budget_remaining,
-                    &mut self.truncated,
-                );
+            ServerFrame::Waiting { waited_secs } => {
+                self.push_event(json!({"type": "waiting", "waited_secs": waited_secs}))
             }
-            ServerFrame::ToolEvent {
-                name,
-                status,
-                summary,
-            } => self.push_event(json!({
-                "type": "tool_event",
-                "name": name,
-                "status": status,
-                "summary": summary,
+            ServerFrame::TextDelta { text } => push_bounded_str(
+                &mut self.streamed_text,
+                text,
+                &mut self.budget_remaining,
+                &mut self.truncated,
+            ),
+            ServerFrame::ToolEvent { name, status, summary } => self.push_event(json!({
+                "type": "tool_event", "name": name, "status": status, "summary": summary
             })),
-            ServerFrame::McpRequest { id, body } => self.push_event(json!({
-                "type": "mcp_request",
-                "id": id,
-                "body": body,
-            })),
+            ServerFrame::McpRequest { id, body } => {
+                self.push_event(json!({"type": "mcp_request", "id": id, "body": body}))
+            }
             ServerFrame::Usage(usage) => {
                 if let Ok(v) = serde_json::to_value(usage) {
-                    self.push_event(json!({
-                        "type": "usage",
-                        "usage": v,
-                    }));
+                    self.push_event(json!({"type": "usage", "usage": v}));
                 }
             }
-            ServerFrame::Completed {
-                status,
-                response,
-                structured_output,
-                usage,
-            } => {
+            ServerFrame::Completed { status, response, structured_output, usage } => {
                 if self.streamed_text.is_empty() && !response.is_empty() {
-                    push_bounded_str(
-                        &mut self.streamed_text,
-                        response,
-                        &mut self.budget_remaining,
-                        &mut self.truncated,
-                    );
+                    push_bounded_str(&mut self.streamed_text, response, &mut self.budget_remaining, &mut self.truncated);
                 }
                 self.push_event(json!({
-                    "type": "completed",
-                    "status": status,
-                    "has_structured_output": structured_output.is_some(),
-                    "usage": usage,
+                    "type": "completed", "status": status, "has_structured_output": structured_output.is_some(), "usage": usage
                 }));
             }
-            ServerFrame::Stdout { data } => {
-                self.observe_raw_stdout(data);
+            ServerFrame::Stdout { data } => self.observe_raw_stdout(data),
+            ServerFrame::Stderr { data } => self.observe_raw_stderr(data),
+            ServerFrame::Exit { code, signal } => {
+                self.push_event(json!({"type": "exit", "code": code, "signal": signal}))
             }
-            ServerFrame::Stderr { data } => {
-                self.observe_raw_stderr(data);
+            ServerFrame::Error { code, message } => {
+                self.push_event(json!({"type": "error", "code": code, "message": message}))
             }
-            ServerFrame::Exit { code, signal } => self.push_event(json!({
-                "type": "exit",
-                "code": code,
-                "signal": signal,
-            })),
-            ServerFrame::Error { code, message } => self.push_event(json!({
-                "type": "error",
-                "code": code,
-                "message": message,
-            })),
         }
     }
 
-    /// Observe pre-encoded NDJSON frame bytes emitted via `FrameSender::send_encoded`.
     pub(crate) fn observe_encoded_frame(&mut self, bytes: &[u8]) {
-        let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-        if let Ok(frame) = serde_json::from_slice::<ServerFrame>(trimmed) {
+        if let Ok(frame) =
+            serde_json::from_slice::<ServerFrame>(bytes.strip_suffix(b"\n").unwrap_or(bytes))
+        {
             self.observe_server_frame(&frame);
         }
     }
 
-    /// Observe the exact MCP tool response delivered to the model after relay limit/timeout/cancel handling.
     pub(crate) fn observe_mcp_response(&mut self, id: &str, status: u16, body: &Value) {
-        self.push_event(json!({
-            "type": "mcp_response",
-            "id": id,
-            "status": status,
-            "body": body,
-        }));
+        self.push_event(json!({"type": "mcp_response", "id": id, "status": status, "body": body}));
     }
 }
 
@@ -1174,53 +1189,49 @@ impl CliTraceGuard {
         let raw_stdout = std::mem::take(&mut col.raw_stdout);
         let raw_stderr = std::mem::take(&mut col.raw_stderr);
 
-        // Build canonical response_body while preserving both final response and distinct streamed/raw output.
+        // Build canonical response_body without double-charging bytes already paid at observation.
         let mut response_body = String::new();
         if is_native {
             match String::from_utf8(raw_stdout) {
                 Ok(text) => response_body = text,
                 Err(err) => {
-                    let bytes = err.into_bytes();
-                    let encoded_b64 = BASE64_STANDARD.encode(&bytes);
-                    col.push_event(json!({
+                    col.events.push(json!({
                         "type": "native_stdout_b64",
-                        "data": encoded_b64,
+                        "data": BASE64_STANDARD.encode(err.as_bytes()),
                     }));
-                    response_body = String::from_utf8_lossy(&bytes).into_owned();
                 }
             }
         } else {
             if let Some(final_resp) = detail.final_response.filter(|s| !s.is_empty()) {
-                push_bounded_str(
-                    &mut response_body,
-                    final_resp,
-                    &mut col.budget_remaining,
-                    &mut col.truncated,
-                );
-                if !streamed_text.is_empty() && streamed_text != final_resp {
-                    col.push_event(json!({
-                        "type": "streamed_text",
-                        "text": streamed_text,
-                    }));
+                if streamed_text == final_resp {
+                    response_body = streamed_text;
+                } else {
+                    push_bounded_str(
+                        &mut response_body,
+                        final_resp,
+                        &mut col.budget_remaining,
+                        &mut col.truncated,
+                    );
+                    if !streamed_text.is_empty() {
+                        col.events.push(json!({
+                            "type": "streamed_text",
+                            "text": streamed_text,
+                        }));
+                    }
                 }
             } else {
                 response_body = streamed_text;
             }
             if !raw_stdout.is_empty() {
                 match String::from_utf8(raw_stdout) {
-                    Ok(raw_text) => {
-                        col.push_event(json!({
-                            "type": "raw_stdout",
-                            "text": raw_text,
-                        }));
-                    }
-                    Err(err) => {
-                        let bytes = err.into_bytes();
-                        col.push_event(json!({
-                            "type": "raw_stdout_b64",
-                            "data": BASE64_STANDARD.encode(&bytes),
-                        }));
-                    }
+                    Ok(raw_text) => col.events.push(json!({
+                        "type": "raw_stdout",
+                        "text": raw_text,
+                    })),
+                    Err(err) => col.events.push(json!({
+                        "type": "raw_stdout_b64",
+                        "data": BASE64_STANDARD.encode(err.as_bytes()),
+                    })),
                 }
             }
         }
@@ -1274,31 +1285,25 @@ impl CliTraceGuard {
             );
         }
         if !raw_stderr.is_empty() {
-            let stderr_text = match String::from_utf8(raw_stderr) {
-                Ok(text) => text,
-                Err(err) => {
-                    let bytes = err.into_bytes();
-                    col.push_event(json!({
-                        "type": "native_stderr_b64",
-                        "data": BASE64_STANDARD.encode(&bytes),
-                    }));
-                    String::from_utf8_lossy(&bytes).into_owned()
+            match String::from_utf8(raw_stderr) {
+                Ok(stderr_text) => {
+                    if !error_buf.is_empty() {
+                        push_bounded_str(
+                            &mut error_buf,
+                            "\n[stderr]\n",
+                            &mut col.budget_remaining,
+                            &mut col.truncated,
+                        );
+                    }
+                    error_buf.push_str(&stderr_text);
                 }
-            };
-            if !error_buf.is_empty() {
-                push_bounded_str(
-                    &mut error_buf,
-                    "\n[stderr]\n",
-                    &mut col.budget_remaining,
-                    &mut col.truncated,
-                );
+                Err(err) => {
+                    col.events.push(json!({
+                        "type": "native_stderr_b64",
+                        "data": BASE64_STANDARD.encode(err.as_bytes()),
+                    }));
+                }
             }
-            push_bounded_str(
-                &mut error_buf,
-                &stderr_text,
-                &mut col.budget_remaining,
-                &mut col.truncated,
-            );
         }
         if !self.secrets.is_empty() {
             response_body = scrub_str_secrets(&response_body, &self.secrets);
@@ -1502,6 +1507,25 @@ mod tests {
         assert!(fs::metadata(&seg1).unwrap().len() <= MIN_MAX_PACK_BYTES);
     }
 
+    fn start_native(
+        archive: &Arc<TraceArchive>,
+        id: &str,
+        invoke: &InvokeRequest,
+        ts: i64,
+    ) -> (CliTraceGuard, Arc<Mutex<CliTraceCollector>>) {
+        CliTraceGuard::start(
+            Arc::clone(archive),
+            id.into(),
+            "job".into(),
+            "cli:agy".into(),
+            "default/agy".into(),
+            "gemini".into(),
+            Some(DriverKind::AgyNative),
+            invoke,
+            ts,
+        )
+    }
+
     #[test]
     fn native_cli_preserves_split_utf8_non_utf8_and_bounds_terminal_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1519,27 +1543,12 @@ mod tests {
         )
         .unwrap();
 
-        let (g1, c1) = CliTraceGuard::start(
-            Arc::clone(&archive),
-            "utf8-split".into(),
-            "job".into(),
-            "cli:agy".into(),
-            "default/agy".into(),
-            "gemini".into(),
-            Some(DriverKind::AgyNative),
-            &invoke,
-            1_767_110_400_000,
-        );
-        c1.lock()
-            .unwrap()
-            .observe_server_frame(&ServerFrame::Stdout {
-                data: vec![b'a', 0xE2],
-            });
-        c1.lock()
-            .unwrap()
-            .observe_server_frame(&ServerFrame::Stdout {
-                data: vec![0x82, 0xAC, b'b'],
-            });
+        let (g1, c1) = start_native(&archive, "utf8-split", &invoke, 1_767_110_400_000);
+        for chunk in [vec![b'a', 0xE2], vec![0x82, 0xAC, b'b']] {
+            c1.lock()
+                .unwrap()
+                .observe_server_frame(&ServerFrame::Stdout { data: chunk });
+        }
         g1.finish(
             200,
             "success".into(),
@@ -1553,17 +1562,7 @@ mod tests {
             1_767_110_401_000,
         );
 
-        let (g2, c2) = CliTraceGuard::start(
-            Arc::clone(&archive),
-            "raw-bytes".into(),
-            "job".into(),
-            "cli:agy".into(),
-            "default/agy".into(),
-            "gemini".into(),
-            Some(DriverKind::AgyNative),
-            &invoke,
-            1_767_110_402_000,
-        );
+        let (g2, c2) = start_native(&archive, "raw-bytes", &invoke, 1_767_110_402_000);
         c2.lock()
             .unwrap()
             .observe_server_frame(&ServerFrame::Stdout {
@@ -1594,14 +1593,14 @@ mod tests {
         let raw = TraceArchive::read_by_request_id(&archive_dir, "raw-bytes")
             .unwrap()
             .unwrap();
-        assert!(raw.truncated);
+        assert!(raw.truncated && raw.response_body.is_empty());
         assert!(raw.error_body.as_deref().unwrap().len() <= MIN_MAX_ENTRY_BYTES);
         let b64 = raw
             .events
             .iter()
             .find(|e| e["type"] == "native_stdout_b64")
             .and_then(|e| e["data"].as_str())
-            .expect("reversible base64 event");
+            .unwrap();
         assert_eq!(
             BASE64_STANDARD.decode(b64).unwrap(),
             vec![0xFF, 0xFE, 0x00, b'x']

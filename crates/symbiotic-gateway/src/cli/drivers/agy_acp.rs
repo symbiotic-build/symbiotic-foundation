@@ -3,7 +3,7 @@
 use super::{
     DriverContext, DriverOutcome, LatestUsage, MAX_CLI_LINE_BYTES, accumulate_cli_usage,
     accumulate_usage, apply_isolated_env, drain_stderr_traced, prepare_agy_cwd, push_bounded_text,
-    read_bounded_line, record_latest_usage, wait_cancelled,
+    read_bounded_line_traced, record_latest_usage, wait_cancelled,
 };
 use crate::records::CliUsage;
 use serde_json::{Value, json};
@@ -533,14 +533,13 @@ async fn wait_for_response(
             _ = wait_cancelled(cancel) => {
                 return Err("cancelled".into());
             }
-            res = read_bounded_line(reader, MAX_CLI_LINE_BYTES) => res?,
+            res = read_bounded_line_traced(reader, MAX_CLI_LINE_BYTES, tx) => res?,
         };
         let Some(raw_line) = next else {
             return Err(format!(
                 "agy acp stdout closed before response id={expected_id}"
             ));
         };
-        tx.observe_raw_stdout_line(&raw_line, None);
         match decode_acp_line(&raw_line, expected_id) {
             AcpLineEvent::Ignore => {}
             AcpLineEvent::Response(res) => return res,
