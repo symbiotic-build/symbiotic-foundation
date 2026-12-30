@@ -62,38 +62,30 @@ fn default_max_local_bytes() -> u64 {
     DEFAULT_MAX_LOCAL_BYTES
 }
 
-/// Configuration for canonical gateway-side model call trace capture.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TraceArchiveConfig {
-    /// Absolute directory storing `index.sqlite` and hourly `packs/*.jsonl` files.
     pub dir: PathBuf,
-    /// When `true`, use `0750`/`0640` for same-group readers; otherwise `0700`/`0600`.
     #[serde(default)]
     pub group_readable: bool,
-    /// Aggregate payload byte cap per call (up to half reserved for request bytes).
     #[serde(default = "default_max_entry_bytes")]
     pub max_entry_bytes: usize,
-    /// Max bytes per hourly pack before monotonic `-001`, `-002` rotation.
     #[serde(default = "default_max_pack_bytes")]
     pub max_pack_bytes: u64,
-    /// Emergency local disk ceiling across `packs/*.jsonl` (`0` disables).
     #[serde(default = "default_max_local_bytes")]
     pub max_local_bytes: u64,
 }
 
 impl TraceArchiveConfig {
-    /// Validate path safety and byte bounds without touching the filesystem.
     pub fn validate(&self) -> Result<(), GatewayError> {
         if !self.dir.is_absolute()
             || self
                 .dir
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
+            || self.max_entry_bytes < MIN_MAX_ENTRY_BYTES
+            || self.max_pack_bytes < MIN_MAX_PACK_BYTES
         {
-            return Err(GatewayError::InvalidRequest);
-        }
-        if self.max_entry_bytes < MIN_MAX_ENTRY_BYTES || self.max_pack_bytes < MIN_MAX_PACK_BYTES {
             return Err(GatewayError::InvalidRequest);
         }
         Ok(())
