@@ -270,27 +270,21 @@ impl TraceArchive {
         self.config.max_entry_bytes
     }
 
-    /// Configured archive root directory.
-    pub fn dir(&self) -> &Path {
-        &self.config.dir
-    }
-
     /// Number of traces dropped due to queue saturation, pack/local size ceilings, or write errors.
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Acquire)
     }
 
+    fn sender_clone(&self) -> Option<mpsc::SyncSender<WriteCommand>> {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Enqueue a finalized trace without blocking the caller or failing the model call.
     pub fn submit(&self, trace: CapturedTrace) {
-        let sealed = trace.seal();
-        let sender = {
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        let Some(sender) = sender else {
+        let Some(sender) = self.sender_clone() else {
             return;
         };
-        match sender.try_send(WriteCommand::Record(Box::new(sealed))) {
+        match sender.try_send(WriteCommand::Record(Box::new(trace.seal()))) {
             Ok(()) => {}
             Err(TrySendError::Full(WriteCommand::Record(dropped_trace))) => {
                 let count = self.dropped.fetch_add(1, Ordering::AcqRel) + 1;
@@ -313,37 +307,18 @@ impl TraceArchive {
         }
     }
 
-    /// Processing barrier: waits until all previously submitted traces have been processed by the
-    /// background writer without holding the submission mutex while waiting. Any individual trace
-    /// rejected for local disk caps, pack size bounds, or I/O errors is reported through structured
-    /// `tracing::error!` diagnostics and reflected in [`Self::dropped_count`].
+    /// Processing barrier: waits until all previously submitted traces have been processed without
+    /// holding the submission mutex. Write rejections are logged and counted in [`Self::dropped_count`].
     pub async fn flush(&self) {
-        let sender = {
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        if let Some(sender) = sender {
-            let _ = tokio::task::spawn_blocking(move || {
-                let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-                if sender.send(WriteCommand::Flush(done_tx)).is_ok() {
-                    let _ = done_rx.recv();
-                }
-            })
-            .await;
+        if let Some(sender) = self.sender_clone() {
+            let _ = tokio::task::spawn_blocking(move || send_flush_barrier(&sender)).await;
         }
     }
 
     /// Synchronous processing barrier (primarily for unit tests).
     pub fn flush_blocking(&self) {
-        let sender = {
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        if let Some(sender) = sender {
-            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-            if sender.send(WriteCommand::Flush(done_tx)).is_ok() {
-                let _ = done_rx.recv();
-            }
+        if let Some(sender) = self.sender_clone() {
+            send_flush_barrier(&sender);
         }
     }
 
@@ -549,62 +524,63 @@ fn scan_packs_total_bytes(packs_dir: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
+fn send_flush_barrier(sender: &mpsc::SyncSender<WriteCommand>) {
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    if sender.send(WriteCommand::Flush(done_tx)).is_ok() {
+        let _ = done_rx.recv();
+    }
+}
+
 fn writer_loop(
     config: TraceArchiveConfig,
     conn: Connection,
     mut total_local_bytes: u64,
-    mut active_packs: HashMap<String, (u32, u64)>,
+    mut active_packs: ActiveHourPacks,
     dropped: Arc<AtomicU64>,
     rx: mpsc::Receiver<WriteCommand>,
 ) {
     let packs_dir = config.dir.join(PACKS_SUBDIR);
+    let index_path = config.dir.join(INDEX_FILENAME);
     let file_mode = if config.group_readable { 0o640 } else { 0o600 };
     let mut last_cap_rescan: Option<Instant> = None;
+    let record_drop = |code: &'static str, req: &str, detail: &str| {
+        dropped.fetch_add(1, Ordering::AcqRel);
+        tracing::error!(code, request_id = %req, detail = %detail, "trace archive write skipped");
+    };
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
             WriteCommand::Record(trace) => {
                 let Ok(mut line) = serde_json::to_vec(&trace) else {
-                    dropped.fetch_add(1, Ordering::AcqRel);
-                    tracing::error!(
-                        code = "trace_archive_encode_failed",
-                        request_id = %trace.request_id,
-                        "failed to encode captured trace"
-                    );
+                    record_drop("trace_archive_encode_failed", &trace.request_id, "encode");
                     continue;
                 };
                 line.push(b'\n');
                 let line_len = line.len() as u64;
                 if line_len > config.max_pack_bytes {
-                    dropped.fetch_add(1, Ordering::AcqRel);
-                    tracing::error!(
-                        code = "trace_archive_entry_exceeds_pack_limit",
-                        request_id = %trace.request_id,
-                        line_len,
-                        max_pack_bytes = config.max_pack_bytes,
-                        "encoded trace exceeds configured max_pack_bytes; skipping write"
+                    record_drop(
+                        "trace_archive_entry_exceeds_pack_limit",
+                        &trace.request_id,
+                        "entry exceeds max_pack_bytes",
                     );
                     continue;
                 }
                 if config.max_local_bytes > 0
                     && total_local_bytes.saturating_add(line_len) > config.max_local_bytes
                 {
-                    let allow_rescan = last_cap_rescan
-                        .is_none_or(|prev| prev.elapsed() >= LOCAL_CAP_RESCAN_INTERVAL);
-                    if allow_rescan {
+                    if last_cap_rescan
+                        .is_none_or(|prev| prev.elapsed() >= LOCAL_CAP_RESCAN_INTERVAL)
+                    {
                         last_cap_rescan = Some(Instant::now());
                         if let Ok(actual) = scan_packs_total_bytes(&packs_dir) {
                             total_local_bytes = actual;
                         }
                     }
                     if total_local_bytes.saturating_add(line_len) > config.max_local_bytes {
-                        dropped.fetch_add(1, Ordering::AcqRel);
-                        tracing::error!(
-                            code = "trace_archive_local_cap_exceeded",
-                            request_id = %trace.request_id,
-                            total_local_bytes,
-                            max_local_bytes = config.max_local_bytes,
-                            "local trace archive cap reached; skipping trace capture"
+                        record_drop(
+                            "trace_archive_local_cap_exceeded",
+                            &trace.request_id,
+                            "local disk ceiling reached",
                         );
                         continue;
                     }
@@ -614,7 +590,6 @@ fn writer_loop(
                     .single()
                     .unwrap_or_else(Utc::now);
                 let hour_prefix = dt.format("%Y-%m-%dT%H").to_string();
-                // Monotonic per-hour rotation: once a segment rotates, never append back to it.
                 let (seg, seg_len) = active_packs.entry(hour_prefix.clone()).or_insert((0, 0));
                 if *seg_len > 0 && seg_len.saturating_add(line_len) > config.max_pack_bytes {
                     *seg = seg.saturating_add(1);
@@ -622,20 +597,18 @@ fn writer_loop(
                 }
                 let pack_name = pack_name_for(&hour_prefix, *seg);
                 let pack_path = packs_dir.join(&pack_name);
-                let open_res = OpenOptions::new()
+                let mut file = match OpenOptions::new()
                     .create(true)
                     .append(true)
                     .mode(file_mode)
-                    .open(&pack_path);
-                let mut file = match open_res {
+                    .open(&pack_path)
+                {
                     Ok(f) => f,
                     Err(err) => {
-                        dropped.fetch_add(1, Ordering::AcqRel);
-                        tracing::error!(
-                            code = "trace_archive_pack_open_failed",
-                            request_id = %trace.request_id,
-                            error = %err,
-                            "failed to open trace pack file"
+                        record_drop(
+                            "trace_archive_pack_open_failed",
+                            &trace.request_id,
+                            &err.to_string(),
                         );
                         continue;
                     }
@@ -644,23 +617,19 @@ fn writer_loop(
                 let offset = match file.seek(SeekFrom::End(0)) {
                     Ok(pos) => pos,
                     Err(err) => {
-                        dropped.fetch_add(1, Ordering::AcqRel);
-                        tracing::error!(
-                            code = "trace_archive_pack_seek_failed",
-                            request_id = %trace.request_id,
-                            error = %err,
-                            "failed to seek trace pack file"
+                        record_drop(
+                            "trace_archive_pack_seek_failed",
+                            &trace.request_id,
+                            &err.to_string(),
                         );
                         continue;
                     }
                 };
                 if let Err(err) = file.write_all(&line) {
-                    dropped.fetch_add(1, Ordering::AcqRel);
-                    tracing::error!(
-                        code = "trace_archive_pack_write_failed",
-                        request_id = %trace.request_id,
-                        error = %err,
-                        "failed to write trace pack line"
+                    record_drop(
+                        "trace_archive_pack_write_failed",
+                        &trace.request_id,
+                        &err.to_string(),
                     );
                     continue;
                 }
@@ -669,26 +638,11 @@ fn writer_loop(
                 total_local_bytes = total_local_bytes.saturating_add(line_len);
                 let payload_len = line.len().saturating_sub(1) as i64;
                 if let Err(err) = conn.execute(
-                    "INSERT INTO traces (
-                        request_id, pack_name, byte_offset, byte_len, content_sha256
-                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        trace.request_id,
-                        pack_name,
-                        offset as i64,
-                        payload_len,
-                        trace.content_sha256,
-                    ],
+                    "INSERT INTO traces (request_id, pack_name, byte_offset, byte_len, content_sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![trace.request_id, pack_name, offset as i64, payload_len, trace.content_sha256],
                 ) {
-                    dropped.fetch_add(1, Ordering::AcqRel);
-                    tracing::error!(
-                        code = "trace_archive_index_write_failed",
-                        request_id = %trace.request_id,
-                        error = %err,
-                        "failed to write trace index row"
-                    );
+                    record_drop("trace_archive_index_write_failed", &trace.request_id, &err.to_string());
                 }
-                let index_path = config.dir.join(INDEX_FILENAME);
                 set_file_permissions(&index_path, config.group_readable);
                 for suffix in ["-wal", "-shm"] {
                     let sidecar = PathBuf::from(format!("{}{suffix}", index_path.display()));
