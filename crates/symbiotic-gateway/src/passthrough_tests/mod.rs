@@ -244,16 +244,12 @@ impl Harness {
             );
             route.credential = match route.credential {
                 Credential::Login(login) => {
-                    // Unwrap also detaches the idle task's weak reference before
-                    // installing the fixture transport and restarting renewal.
                     let mut login = Arc::try_unwrap(login).ok().unwrap();
                     login.test_transport(
                         &fixture.base,
                         fixture.idle_timeout.unwrap_or(Duration::from_secs(2)),
                     );
-                    let login = Arc::new(login);
-                    login.start_proactive_renewal().unwrap();
-                    Credential::Login(login)
+                    Credential::Login(Arc::new(login))
                 }
                 credential => credential,
             };

@@ -394,3 +394,54 @@ async fn anthropic_passthrough_forwards_valid_query_string_and_rejects_malformed
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn idle_anthropic_claude_proactively_renews_and_publishes_ok_health() {
+    let mut fixture = Fixture::start().await;
+    let now_secs = Utc::now().timestamp() as u64;
+    let expired_at = now_secs - 60;
+    let harness = Harness::start(&fixture, |c| {
+        anthropic_config(c);
+        let path = c.state_dir.parent().unwrap().join("claude-login.json");
+        write_private(
+            &path,
+            serde_json::to_string(&json!({
+                "version": 1,
+                "family": "anthropic_claude",
+                "issuer": "https://console.anthropic.com",
+                "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+                "access_token": "synthetic-expired-access",
+                "refresh_token": "synthetic-claude-refresh",
+                "expires_at": expired_at
+            }))
+            .unwrap()
+            .as_bytes(),
+        );
+        c.passthrough.routes[0].secret = SecretSource::LoginFile {
+            path,
+            family: LoginFamily::AnthropicClaude,
+        };
+    })
+    .await;
+    // No caller request is sent; background renewal must refresh the expired Claude token
+    // and publish `"login": "ok"` with a future `expires_at` in health.json.
+    let exchange = fixture.next().await;
+    assert!(
+        exchange
+            .head
+            .starts_with("POST /v1/oauth/token HTTP/1.1\r\n"),
+        "expected Claude OAuth refresh request, got: {}",
+        exchange.head
+    );
+    exchange.reply.send(renewal()).ok().unwrap();
+    let health = harness
+        .health_where(|h| {
+            h["routes"][0]["login"] == "ok"
+                && h["routes"][0]["expires_at"]
+                    .as_u64()
+                    .is_some_and(|exp| exp > now_secs + 300)
+        })
+        .await;
+    assert_eq!(health["routes"][0]["login"], "ok");
+    assert!(fixture.incoming.try_recv().is_err());
+}
