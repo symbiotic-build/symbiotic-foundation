@@ -1463,6 +1463,129 @@ mod tests {
         )
     }
 
+    fn verify_driver_outcomes(
+        archive: &Arc<TraceArchive>,
+        archive_dir: &Path,
+        driver: DriverKind,
+        family: &str,
+        mode: Mode,
+    ) {
+        let invoke: InvokeRequest = serde_json::from_value(json!({
+            "family": family,
+            "model": "test-model",
+            "mode": mode,
+            "prompt": format!("prompt for {}", driver.as_str()),
+        }))
+        .unwrap();
+
+        let ok_id = format!("cli-{}-ok", driver.as_str());
+        let (guard, col) =
+            start_cli_guard(archive, &ok_id, family, driver, &invoke, 1_767_110_400_000);
+        {
+            let mut c = col.lock().unwrap();
+            c.observe_server_frame(&ServerFrame::TextDelta {
+                text: "answer-chunk ".into(),
+            });
+            c.observe_server_frame(&ServerFrame::McpRequest {
+                id: "m1".into(),
+                body: json!({"tool": "read_file"}),
+            });
+            c.observe_mcp_response("m1", 200, &json!({"ok": true}));
+            c.observe_server_frame(&ServerFrame::Completed {
+                status: "success".into(),
+                response: "answer-chunk done".into(),
+                structured_output: None,
+                usage: UsageReport::default(),
+            });
+        }
+        guard.finish(
+            200,
+            "success".into(),
+            Some("answer-chunk done"),
+            None,
+            None,
+            1_767_110_401_000,
+        );
+
+        let err_id = format!("cli-{}-err", driver.as_str());
+        let (guard, col) =
+            start_cli_guard(archive, &err_id, family, driver, &invoke, 1_767_110_402_000);
+        col.lock()
+            .unwrap()
+            .observe_server_frame(&ServerFrame::Stderr {
+                data: b"boom stderr".to_vec(),
+            });
+        guard.finish(
+            502,
+            "driver_failed".into(),
+            None,
+            None,
+            Some("exit status 1".into()),
+            1_767_110_403_000,
+        );
+
+        let cancel_id = format!("cli-{}-cancel", driver.as_str());
+        {
+            let (_guard, col) = start_cli_guard(
+                archive,
+                &cancel_id,
+                family,
+                driver,
+                &invoke,
+                1_767_110_404_000,
+            );
+            col.lock()
+                .unwrap()
+                .observe_server_frame(&ServerFrame::TextDelta {
+                    text: "partial before cancel".into(),
+                });
+        }
+
+        archive.flush_blocking();
+
+        let loaded_ok = TraceArchive::read_by_request_id(archive_dir, &ok_id)
+            .unwrap()
+            .unwrap();
+        assert!(loaded_ok.request_body.contains(driver.as_str()));
+        assert!(loaded_ok.response_body.contains("answer-chunk"));
+        assert!(
+            loaded_ok
+                .events
+                .iter()
+                .any(|e| e["type"] == "mcp_request" && e["id"] == "m1")
+        );
+        assert!(
+            loaded_ok
+                .events
+                .iter()
+                .any(|e| e["type"] == "mcp_response" && e["id"] == "m1")
+        );
+
+        let loaded_err = TraceArchive::read_by_request_id(archive_dir, &err_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_err.status, 502);
+        assert!(
+            loaded_err
+                .error_body
+                .as_deref()
+                .is_some_and(|e| e.contains("exit status 1") && e.contains("boom stderr"))
+        );
+
+        let loaded_cancel = TraceArchive::read_by_request_id(archive_dir, &cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (loaded_cancel.status, loaded_cancel.outcome.as_str()),
+            (499, "cancelled")
+        );
+        assert!(
+            loaded_cancel
+                .response_body
+                .contains("partial before cancel")
+        );
+    }
+
     #[test]
     fn exhaustive_cli_driver_trace_capture_conformance() {
         let drivers = [
@@ -1485,126 +1608,7 @@ mod tests {
                 DriverKind::Claude => ("claude", Mode::McpBridge),
                 DriverKind::Codex => ("codex", Mode::McpBridge),
             };
-            let invoke: InvokeRequest = serde_json::from_value(json!({
-                "family": family,
-                "model": "test-model",
-                "mode": mode,
-                "prompt": format!("prompt for {}", driver.as_str()),
-            }))
-            .unwrap();
-
-            let ok_id = format!("cli-{}-ok", driver.as_str());
-            let (guard, col) =
-                start_cli_guard(&archive, &ok_id, family, driver, &invoke, 1_767_110_400_000);
-            {
-                let mut c = col.lock().unwrap();
-                c.observe_server_frame(&ServerFrame::TextDelta {
-                    text: "answer-chunk ".into(),
-                });
-                c.observe_server_frame(&ServerFrame::McpRequest {
-                    id: "m1".into(),
-                    body: json!({"tool": "read_file"}),
-                });
-                c.observe_mcp_response("m1", 200, &json!({"ok": true}));
-                c.observe_server_frame(&ServerFrame::Completed {
-                    status: "success".into(),
-                    response: "answer-chunk done".into(),
-                    structured_output: None,
-                    usage: UsageReport::default(),
-                });
-            }
-            guard.finish(
-                200,
-                "success".into(),
-                Some("answer-chunk done"),
-                None,
-                None,
-                1_767_110_401_000,
-            );
-
-            let err_id = format!("cli-{}-err", driver.as_str());
-            let (guard, col) = start_cli_guard(
-                &archive,
-                &err_id,
-                family,
-                driver,
-                &invoke,
-                1_767_110_402_000,
-            );
-            col.lock()
-                .unwrap()
-                .observe_server_frame(&ServerFrame::Stderr {
-                    data: b"boom stderr".to_vec(),
-                });
-            guard.finish(
-                502,
-                "driver_failed".into(),
-                None,
-                None,
-                Some("exit status 1".into()),
-                1_767_110_403_000,
-            );
-
-            let cancel_id = format!("cli-{}-cancel", driver.as_str());
-            {
-                let (_guard, col) = start_cli_guard(
-                    &archive,
-                    &cancel_id,
-                    family,
-                    driver,
-                    &invoke,
-                    1_767_110_404_000,
-                );
-                col.lock()
-                    .unwrap()
-                    .observe_server_frame(&ServerFrame::TextDelta {
-                        text: "partial before cancel".into(),
-                    });
-            }
-
-            archive.flush_blocking();
-
-            let loaded_ok = TraceArchive::read_by_request_id(&archive_dir, &ok_id)
-                .unwrap()
-                .unwrap();
-            assert!(loaded_ok.request_body.contains(driver.as_str()));
-            assert!(loaded_ok.response_body.contains("answer-chunk"));
-            assert!(
-                loaded_ok
-                    .events
-                    .iter()
-                    .any(|e| e["type"] == "mcp_request" && e["id"] == "m1")
-            );
-            assert!(
-                loaded_ok
-                    .events
-                    .iter()
-                    .any(|e| e["type"] == "mcp_response" && e["id"] == "m1")
-            );
-
-            let loaded_err = TraceArchive::read_by_request_id(&archive_dir, &err_id)
-                .unwrap()
-                .unwrap();
-            assert_eq!(loaded_err.status, 502);
-            assert!(
-                loaded_err
-                    .error_body
-                    .as_deref()
-                    .is_some_and(|e| e.contains("exit status 1") && e.contains("boom stderr"))
-            );
-
-            let loaded_cancel = TraceArchive::read_by_request_id(&archive_dir, &cancel_id)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                (loaded_cancel.status, loaded_cancel.outcome.as_str()),
-                (499, "cancelled")
-            );
-            assert!(
-                loaded_cancel
-                    .response_body
-                    .contains("partial before cancel")
-            );
+            verify_driver_outcomes(&archive, &archive_dir, driver, family, mode);
         }
     }
 }
