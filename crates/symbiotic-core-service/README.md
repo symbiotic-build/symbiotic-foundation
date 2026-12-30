@@ -24,7 +24,7 @@ JSON fields use lower snake case. Calls and event kinds are dotted, subject firs
 
 ## Wire format
 
-The core listens on the Unix socket `<state>/core.sock`. It accepts connections only from the user that owns the process.
+The core listens on the Unix socket `<state>/core.sock` (or `--socket PATH`). By default it accepts connections only from the user that owns the process; cross-user `--allow-uid` and `--allow-read-uid` peers are admitted as described under Threat model.
 Each request is one JSON object on one line; each response is one JSON object on one line, in request order.
 
 ```json
@@ -235,11 +235,11 @@ Response: `{requests: [...], total, truncated}`. Rows follow descending `time`, 
 
 ### `request.buckets`
 
-Args: `{since_ms?: integer, bucket_secs?: integer}`.
+Args: `{since_ms: integer, bucket_secs?: integer}`.
 
-`since_ms` is an inclusive lower bound in Unix epoch milliseconds. `bucket_secs` defaults to `3600` and accepts `60` through `86400`.
+`since_ms` is required and is an inclusive lower bound in Unix epoch milliseconds (`0` through `253402300799999`). `bucket_secs` defaults to `3600` and accepts `60` through `86400`. Missing or out-of-range `since_ms` or `bucket_secs` fails with `args_invalid`.
 
-Response: `{buckets: [...]}` ordered by ascending `bucket_unix`, `account`, `route`, `model`, `job_id`. Each bucket holds `bucket_unix` (Unix epoch seconds floored to `bucket_secs`), `account`, `route`, `model`, `job_id`, `attempts`, `errors` (`status < 200`, `status >= 400`, or `refused != null`), `measured` (`usage != null`), and `u64` sums of `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` and `reasoning_tokens`. Runs in a read-only SQLite snapshot without writing events.
+Response: `{buckets: [...]}` ordered by ascending `bucket_unix`, `account`, `route`, `model`, `job_id`. Each bucket holds `bucket_unix` (Unix epoch seconds floored to `bucket_secs`), `account`, `route`, `model`, `job_id`, `attempts`, `errors` (`status < 200`, `status >= 400`, or `refused != null`), `measured` (`usage != null`), and `u64` sums of `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` and `reasoning_tokens`. If distinct buckets exceed `10 000`, the call fails with `bucket_limit_exceeded`. If any summed token count exceeds `u64::MAX`, the call fails with `cost_overflow`. Runs on a dedicated read-only WAL SQLite connection (`query_only = ON`) without contending for the writer mutex or writing events.
 
 ### `events.since`
 
@@ -277,8 +277,8 @@ symbiotic-core --state /state serve --socket /run/symbiotic-core/core.sock --all
 symbiotic-core --state /state job.create '{"id":"job","kind":"review","product":"warden"}'
 symbiotic-core --socket /run/symbiotic-core/core.sock events.since '{"after":0}'
 symbiotic-core --state /state request.record -
-symbiotic-core --state /state request.list '{"since_ms":1793600000000,"limit":100}'
-symbiotic-core --state /state request.buckets '{"since_ms":1793600000000,"bucket_secs":3600}'
+symbiotic-core --socket /run/symbiotic-core/core.sock request.list '{"since_ms":1793600000000,"limit":100}'
+symbiotic-core --socket /run/symbiotic-core/core.sock request.buckets '{"since_ms":1793600000000,"bucket_secs":3600}'
 symbiotic-core --state /state budget.get '{"account":"codex-gmail"}'
 symbiotic-core --state /state decision.answer '<JSON args>'
 symbiotic-core --state /state job.transition '{"id":"job","to":"running"}'
@@ -288,13 +288,13 @@ symbiotic-core --state /state events.since '{"after":0}'
 symbiotic-core --state /state reconcile --day 2026-11-02 --warden-state /warden-state
 ```
 
-`--state DIR` and optional `--socket PATH` precede the subcommand (otherwise `SYMBIOTIC_CORE_STATE` and `SYMBIOTIC_CORE_SOCKET` supply defaults; an explicit `--socket` before or after `serve` overrides `SYMBIOTIC_CORE_SOCKET`, and client subcommands default to `<state>/core.sock` when neither is set). When `serve` is given any `--allow-uid` other than the owning user, `--socket` must point outside the `0700` state directory. Because Linux requires write permission on a Unix domain socket to connect and Core sets mode `0660` without changing the socket's group, place the shared socket inside a group-traversable runtime directory owned by the Core service user and the shared Gateway group: use mode `2750` (setgid) when that shared group differs from Core's effective group so the socket inherits it, or `0750` when Core's effective group is already that shared group. `core.sqlite` and backups remain `0600`/`0700` owner-only. Missing state or invalid usage exits 2. Call subcommands take one JSON argument or `-` to read stdin. Success prints the `ok` value on one stdout line and exits 0. A service error prints its error object on stderr and exits 1. An unreachable socket exits 2. Reconcile prints pretty JSON; it exits 0 for `passed`, 1 for failed checks and 2 for an error.
+`--state DIR` and optional `--socket PATH` precede the subcommand (otherwise `SYMBIOTIC_CORE_STATE` and `SYMBIOTIC_CORE_SOCKET` supply defaults; an explicit `--socket` before or after `serve` overrides `SYMBIOTIC_CORE_SOCKET`, and client subcommands default to `<state>/core.sock` when neither is set). When `serve` is given any `--allow-uid` or `--allow-read-uid` other than the owning user, `--socket` must point outside the `0700` state directory. Because Linux requires write permission on a Unix domain socket to connect and Core sets mode `0660` without changing the socket's group, place the shared socket inside a group-traversable runtime directory owned by the Core service user and the shared Gateway/reader group: use mode `2750` (setgid) when that shared group differs from Core's effective group so the socket inherits it, or `0750` when Core's effective group is already that shared group. `core.sqlite` and backups remain `0600`/`0700` owner-only. Missing state or invalid usage exits 2. Call subcommands take one JSON argument or `-` to read stdin. Success prints the `ok` value on one stdout line and exits 0. A service error prints its error object on stderr and exits 1. An unreachable socket exits 2. Reconcile prints pretty JSON; it exits 0 for `passed`, 1 for failed checks and 2 for an error.
 
-The server removes a stale socket only after a connection is refused. It authenticates the peer uid before reading a line. All calls use one writer connection behind a mutex on `spawn_blocking`. A separate connection runs backups. Backup failures go to stderr and retry at the next hour; they do not stop serving. Retention removes only regular files with the exact dated backup name pattern.
+The server removes a stale socket only after a connection is refused. It authenticates the peer uid before reading a line. Mutating and operator calls use one writer connection behind a mutex on `spawn_blocking`, while `request.list` and `request.buckets` run on a dedicated read-only WAL connection (`query_only = ON`) so reader scans never block gateway writes. A separate connection runs backups. Backup failures go to stderr and retry at the next hour; they do not stop serving. Retention removes only regular files with the exact dated backup name pattern.
 
 ## Threat model
 
-By default, the socket admits only peers with the server's effective uid (owner-only socket, mode `0700` on Linux under Core's `0077` creation mask, inside a `0700` state directory). When cross-user isolation is enabled via `--socket PATH --allow-uid UID` or `--allow-read-uid UID`, the socket is bound `0660` outside the `0700` state directory while `core.sqlite` and backups remain owner-only (`0600`/`0700`). The server authenticates each peer via `SO_PEERCRED` before reading any line: `--allow-uid` gateway peers are restricted to `request.record` and `budget.get`, `--allow-read-uid` telemetry peers are restricted to read-only `request.list` and `request.buckets`, while operator and reconciliation commands (`decision.answer`, `reconcile`, `job.*`, `events.since`) remain strictly reserved for the owning user (`forbidden` otherwise).
+By default, the socket admits only peers with the server's effective uid (owner-only socket, mode `0700` on Linux under Core's `0077` creation mask, inside a `0700` state directory). When cross-user isolation is enabled via `--socket PATH --allow-uid UID` or `--allow-read-uid UID`, the socket is bound `0660` outside the `0700` state directory while `core.sqlite` and backups remain owner-only (`0600`/`0700`). The server authenticates each peer via `SO_PEERCRED` before reading any line: the owning UID retains full access to every call, while a non-owner UID receives the union of the call sets granted by its allowlists (`--allow-uid` grants `request.record` and `budget.get`; `--allow-read-uid` grants `request.list` and `request.buckets`; a UID listed in both receives all four). Operator and reconciliation commands (`decision.answer`, `reconcile`, `job.*`, `events.since`) remain strictly reserved for the owning user (`forbidden` otherwise).
 
 Coverage-guided fuzzing for the Core JSON request parser is provided by `fuzz/fuzz_targets/core_dispatch.rs` (`dispatch_for_role` for gateway, reader, and owner callers), alongside the seeded malformed-input tests checking that `dispatch` never panics.
 

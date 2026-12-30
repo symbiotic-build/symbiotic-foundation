@@ -58,16 +58,39 @@ async fn backup_logged(state: PathBuf) {
         Err(e) => eprintln!("core backup task failed: {e}"),
     }
 }
-async fn connection(stream: UnixStream, store: Arc<Mutex<Store>>, role: PeerRole) -> Result<()> {
+fn open_reader(state: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        state.join("core.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(60))?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
+async fn connection(
+    stream: UnixStream,
+    store: Arc<Mutex<Store>>,
+    reader: Arc<Mutex<Connection>>,
+    role: PeerRole,
+) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
         let store = store.clone();
+        let reader = reader.clone();
         let response = tokio::task::spawn_blocking(move || {
-            let mut guard = store
-                .lock()
-                .map_err(|_| Error::new("store_error", "writer mutex is poisoned"))?;
-            Ok::<_, Error>(dispatch_for_role(&mut guard, &line, role))
+            if is_read_only_request_query(&line) {
+                let mut guard = reader
+                    .lock()
+                    .map_err(|_| Error::new("store_error", "reader mutex is poisoned"))?;
+                Ok::<_, Error>(dispatch_read_only_for_role(&mut guard, &line, role))
+            } else {
+                let mut guard = store
+                    .lock()
+                    .map_err(|_| Error::new("store_error", "writer mutex is poisoned"))?;
+                Ok::<_, Error>(dispatch_for_role(&mut guard, &line, role))
+            }
         })
         .await
         .map_err(|e| Error::new("store_error", e.to_string()))??;
@@ -157,6 +180,7 @@ async fn serve_with_owner_uid(
         }
     }
     let store = Store::open(state)?;
+    let reader = open_reader(state)?;
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if !metadata.file_type().is_socket() {
             return Err(Error::new("socket_in_use", "core.sock is not a socket"));
@@ -187,6 +211,7 @@ async fn serve_with_owner_uid(
         }
     });
     let store = Arc::new(Mutex::new(store));
+    let reader = Arc::new(Mutex::new(reader));
     let result: Result<()> = async {
         loop {
             let (stream, _) = listener.accept().await?;
@@ -206,8 +231,9 @@ async fn serve_with_owner_uid(
                 continue;
             };
             let store = store.clone();
+            let reader = reader.clone();
             tokio::spawn(async move {
-                if let Err(e) = connection(stream, store, role).await {
+                if let Err(e) = connection(stream, store, reader, role).await {
                     eprintln!("core connection failed: {e}");
                 }
             });
@@ -313,7 +339,7 @@ mod tests {
             ),
             ("events.since", json!({})),
             ("request.list", json!({})),
-            ("request.buckets", json!({})),
+            ("request.buckets", json!({"since_ms": 0})),
         ] {
             let r = tokio::time::timeout(Duration::from_secs(10), request_at(&sock, call, args))
                 .await
@@ -326,20 +352,22 @@ mod tests {
         // 2. Allowlisted read-only telemetry peer: request.list/request.buckets succeed; writes and privileged calls return forbidden.
         let (_s_ro, _r_ro, sock_ro, srv_ro) = spawn_server(vec![], vec![caller], owner);
         let _ = connect_ready(&sock_ro).await;
-        for (call, expected) in [
+        for (call, args, expected) in [
             (
                 "request.list",
+                json!({}),
                 json!({"ok": {"requests": [], "total": 0, "truncated": false}}),
             ),
-            ("request.buckets", json!({"ok": {"buckets": []}})),
+            (
+                "request.buckets",
+                json!({"since_ms": 0}),
+                json!({"ok": {"buckets": []}}),
+            ),
         ] {
-            let r = tokio::time::timeout(
-                Duration::from_secs(10),
-                request_at(&sock_ro, call, json!({})),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(10), request_at(&sock_ro, call, args))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(r, expected, "{call}");
         }
         for (call, args) in [

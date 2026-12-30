@@ -283,7 +283,11 @@ fn request_buckets_aggregates_attempts_errors_measured_and_tokens_by_window() {
     c["usage"]["normalized"] = json!({"input_tokens": 40, "output_tokens": 10});
     ok(&mut store, "request.record", c);
 
-    let hourly = ok(&mut store, "request.buckets", json!({"bucket_secs": 3600}));
+    let hourly = ok(
+        &mut store,
+        "request.buckets",
+        json!({"since_ms": 0, "bucket_secs": 3600}),
+    );
     assert_eq!(
         hourly,
         json!({"buckets": [
@@ -329,10 +333,11 @@ fn request_buckets_aggregates_attempts_errors_measured_and_tokens_by_window() {
     assert_eq!(filtered["buckets"][0]["model"], "other-model");
 
     for bad in [
-        json!({"bucket_secs": 59}),
-        json!({"bucket_secs": 86401}),
+        json!({}),
+        json!({"since_ms": 0, "bucket_secs": 59}),
+        json!({"since_ms": 0, "bucket_secs": 86401}),
         json!({"since_ms": -1}),
-        json!({"extra": true}),
+        json!({"since_ms": 0, "extra": true}),
     ] {
         assert_eq!(
             call(&mut store, "request.buckets", bad)["error"]["reason"],

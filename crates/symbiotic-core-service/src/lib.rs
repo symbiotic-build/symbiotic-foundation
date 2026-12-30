@@ -143,6 +143,34 @@ pub fn dispatch_for_peer(store: &mut Store, line: &str, is_owner: bool) -> Strin
 
 /// Dispatch one request line into one response line for an explicit [`PeerRole`].
 pub fn dispatch_for_role(store: &mut Store, line: &str, role: PeerRole) -> String {
+    dispatch_for_role_on_conn(&mut store.conn, line, role, false)
+}
+
+/// Dispatch one read-only telemetry request line on a dedicated read-only connection,
+/// keeping reader scans completely off the writer mutex in WAL mode.
+pub(crate) fn dispatch_read_only_for_role(
+    conn: &mut Connection,
+    line: &str,
+    role: PeerRole,
+) -> String {
+    dispatch_for_role_on_conn(conn, line, role, true)
+}
+
+/// Returns true when the raw JSON request line names a read-only telemetry query call
+/// that can safely execute on the dedicated WAL reader connection.
+pub(crate) fn is_read_only_request_query(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("call")?.as_str().map(str::to_owned))
+        .is_some_and(|call| matches!(call.as_str(), "request.list" | "request.buckets"))
+}
+
+fn dispatch_for_role_on_conn(
+    conn: &mut Connection,
+    line: &str,
+    role: PeerRole,
+    read_only_conn: bool,
+) -> String {
     let response = (|| -> Result<Value> {
         let request: Value = serde_json::from_str(line)?;
         fields(&request, &["call", "args"])?;
@@ -166,22 +194,24 @@ pub fn dispatch_for_role(store: &mut Store, line: &str, role: PeerRole) -> Strin
                 format!("call {call} is not permitted for this peer"),
             ));
         }
-        if call == "reconcile" {
-            return reconcile::run(&store.conn, args);
-        }
         if matches!(call, "request.list" | "request.buckets") {
-            let tx = store
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             return match call {
                 "request.list" => calls::request_list(&tx, args),
                 "request.buckets" => calls::request_buckets(&tx, args),
                 _ => unreachable!(),
             };
         }
-        let tx = store
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if read_only_conn {
+            return Err(Error::new(
+                "store_error",
+                "mutating call routed to read-only connection",
+            ));
+        }
+        if call == "reconcile" {
+            return reconcile::run(conn, args);
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = match call {
             "job.create" => calls::job_create(&tx, args),
             "job.transition" => calls::job_transition(&tx, args),

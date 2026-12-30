@@ -483,6 +483,7 @@ const REQUEST_LIST_MAX_LIMIT: i64 = 500;
 const BUCKET_DEFAULT_SECS: i64 = 3600;
 const BUCKET_MIN_SECS: i64 = 60;
 const BUCKET_MAX_SECS: i64 = 86400;
+const REQUEST_BUCKETS_MAX_GROUPS: usize = 10_000;
 
 #[derive(serde::Deserialize)]
 struct StoredUsage {
@@ -623,8 +624,12 @@ struct RequestBucket {
 }
 
 pub(crate) fn request_buckets(conn: &Connection, args: &Value) -> Result<Value> {
+    request_buckets_with_limit(conn, args, REQUEST_BUCKETS_MAX_GROUPS)
+}
+
+fn request_buckets_with_limit(conn: &Connection, args: &Value, max_groups: usize) -> Result<Value> {
     fields(args, &["since_ms", "bucket_secs"])?;
-    let since = since_ms_bound(args)?;
+    let bound = since_ms_bound(args)?.ok_or_else(|| invalid("since_ms"))?;
     let bucket_secs = match args.get("bucket_secs") {
         None => BUCKET_DEFAULT_SECS,
         Some(v) => v
@@ -634,7 +639,12 @@ pub(crate) fn request_buckets(conn: &Connection, args: &Value) -> Result<Value> 
     };
     let mut map: std::collections::BTreeMap<(i64, String, String, String, String), RequestBucket> =
         std::collections::BTreeMap::new();
-    let mut fold_row = |row: &rusqlite::Row<'_>| -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT time, account, route, model, job_id, status, refused, usage \
+         FROM requests WHERE time >= ?1",
+    )?;
+    let mut cursor = stmt.query([bound.as_str()])?;
+    while let Some(row) = cursor.next()? {
         let time: String = row.get(0)?;
         let account: String = row.get(1)?;
         let route: String = row.get(2)?;
@@ -647,9 +657,22 @@ pub(crate) fn request_buckets(conn: &Connection, args: &Value) -> Result<Value> 
             .map_err(|e| Error::new("store_error", format!("invalid stored time: {e}")))?;
         let bucket_unix = dt.timestamp().div_euclid(bucket_secs) * bucket_secs;
         let norm = parse_stored_usage(usage_raw.as_deref())?;
-        let entry = map
-            .entry((bucket_unix, account, route, model, job_id))
-            .or_default();
+        let key = (bucket_unix, account, route, model, job_id);
+        let group_count = map.len();
+        let entry = match map.entry(key) {
+            std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                if group_count >= max_groups {
+                    return Err(Error::new(
+                        "bucket_limit_exceeded",
+                        format!(
+                            "request.buckets exceeded maximum of {max_groups} groups; narrow since_ms or increase bucket_secs"
+                        ),
+                    ));
+                }
+                vac.insert(RequestBucket::default())
+            }
+        };
         entry.attempts += 1;
         if !(200..400).contains(&status) || refused.is_some() {
             entry.errors += 1;
@@ -677,25 +700,6 @@ pub(crate) fn request_buckets(conn: &Connection, args: &Value) -> Result<Value> 
                 usage.reasoning_tokens,
                 "reasoning_tokens",
             )?;
-        }
-        Ok(())
-    };
-    if let Some(bound) = since.as_deref() {
-        let mut stmt = conn.prepare(
-            "SELECT time, account, route, model, job_id, status, refused, usage \
-             FROM requests WHERE time >= ?1",
-        )?;
-        let mut cursor = stmt.query([bound])?;
-        while let Some(row) = cursor.next()? {
-            fold_row(row)?;
-        }
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT time, account, route, model, job_id, status, refused, usage FROM requests",
-        )?;
-        let mut cursor = stmt.query([])?;
-        while let Some(row) = cursor.next()? {
-            fold_row(row)?;
         }
     }
     let buckets = map
@@ -796,5 +800,25 @@ mod tests {
                 page_steps[0]
             );
         }
+    }
+
+    #[test]
+    fn request_buckets_enforces_group_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        for id in ["r1", "r2", "r3"] {
+            let line = json!({"call":"request.record","args":{
+                "request_id": id, "job_id": id, "account": "acct", "route": "route",
+                "model": "model", "status": 200, "time": "2026-11-02T10:00:00.000Z",
+                "usage": null, "meter": {}
+            }})
+            .to_string();
+            let resp: Value = serde_json::from_str(&dispatch(&mut store, &line)).unwrap();
+            assert!(resp.get("ok").is_some());
+        }
+        let err = request_buckets_with_limit(&store.conn, &json!({"since_ms": 0}), 2).unwrap_err();
+        assert_eq!(err.reason, "bucket_limit_exceeded");
+        let ok = request_buckets_with_limit(&store.conn, &json!({"since_ms": 0}), 3).unwrap();
+        assert_eq!(ok["buckets"].as_array().unwrap().len(), 3);
     }
 }

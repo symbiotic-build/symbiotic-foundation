@@ -361,68 +361,45 @@ fn core_serve_custom_socket_and_allow_uid_enforces_mode_and_policy() {
         0,
         "core.sqlite must remain owner-only even when core.sock is group-readable"
     );
-    let reply = wait_output_bounded(
-        Command::new(BIN)
-            .env("SYMBIOTIC_CORE_SOCKET", &env_dummy_sock)
-            .arg("--socket")
-            .arg(&sock_path)
-            .arg("budget.get")
-            .arg(json!({"account":"acct"}).to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-        Duration::from_secs(10),
-    );
-    assert!(
-        reply.status.success(),
-        "{}",
-        String::from_utf8_lossy(&reply.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&reply.stdout).unwrap(),
-        json!({"budgets": []})
-    );
-    let list_reply = wait_output_bounded(
-        Command::new(BIN)
-            .arg("--socket")
-            .arg(&sock_path)
-            .arg("request.list")
-            .arg(json!({"limit": 10}).to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-        Duration::from_secs(10),
-    );
-    assert!(
-        list_reply.status.success(),
-        "{}",
-        String::from_utf8_lossy(&list_reply.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&list_reply.stdout).unwrap(),
-        json!({"requests": [], "total": 0, "truncated": false})
-    );
-    let buckets_reply = wait_output_bounded(
-        Command::new(BIN)
-            .arg("--socket")
-            .arg(&sock_path)
-            .arg("request.buckets")
-            .arg(json!({"bucket_secs": 3600}).to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-        Duration::from_secs(10),
-    );
-    assert!(
-        buckets_reply.status.success(),
-        "{}",
-        String::from_utf8_lossy(&buckets_reply.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&buckets_reply.stdout).unwrap(),
-        json!({"buckets": []})
-    );
+    for (call, args, expected) in [
+        (
+            "budget.get",
+            json!({"account": "acct"}),
+            json!({"budgets": []}),
+        ),
+        (
+            "request.list",
+            json!({"limit": 10}),
+            json!({"requests": [], "total": 0, "truncated": false}),
+        ),
+        (
+            "request.buckets",
+            json!({"since_ms": 0, "bucket_secs": 3600}),
+            json!({"buckets": []}),
+        ),
+    ] {
+        let reply = wait_output_bounded(
+            Command::new(BIN)
+                .env("SYMBIOTIC_CORE_SOCKET", &env_dummy_sock)
+                .arg("--socket")
+                .arg(&sock_path)
+                .arg(call)
+                .arg(args.to_string())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            Duration::from_secs(10),
+        );
+        assert!(
+            reply.status.success(),
+            "{call}: {}",
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.stdout).unwrap(),
+            expected,
+            "{call}"
+        );
+    }
 }
