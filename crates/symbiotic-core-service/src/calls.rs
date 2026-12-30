@@ -624,10 +624,6 @@ struct RequestBucket {
 }
 
 pub(crate) fn request_buckets(conn: &Connection, args: &Value) -> Result<Value> {
-    request_buckets_with_limit(conn, args, REQUEST_BUCKETS_MAX_GROUPS)
-}
-
-fn request_buckets_with_limit(conn: &Connection, args: &Value, max_groups: usize) -> Result<Value> {
     fields(args, &["since_ms", "bucket_secs"])?;
     let bound = since_ms_bound(args)?.ok_or_else(|| invalid("since_ms"))?;
     let bucket_secs = match args.get("bucket_secs") {
@@ -662,11 +658,11 @@ fn request_buckets_with_limit(conn: &Connection, args: &Value, max_groups: usize
         let entry = match map.entry(key) {
             std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
             std::collections::btree_map::Entry::Vacant(vac) => {
-                if group_count >= max_groups {
+                if group_count >= REQUEST_BUCKETS_MAX_GROUPS {
                     return Err(Error::new(
                         "bucket_limit_exceeded",
                         format!(
-                            "request.buckets exceeded maximum of {max_groups} groups; narrow since_ms or increase bucket_secs"
+                            "request.buckets exceeded maximum of {REQUEST_BUCKETS_MAX_GROUPS} groups; narrow since_ms or increase bucket_secs"
                         ),
                     ));
                 }
@@ -806,19 +802,31 @@ mod tests {
     fn request_buckets_enforces_group_limit() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path()).unwrap();
-        for id in ["r1", "r2", "r3"] {
-            let line = json!({"call":"request.record","args":{
-                "request_id": id, "job_id": id, "account": "acct", "route": "route",
-                "model": "model", "status": 200, "time": "2026-11-02T10:00:00.000Z",
-                "usage": null, "meter": {}
-            }})
-            .to_string();
-            let resp: Value = serde_json::from_str(&dispatch(&mut store, &line)).unwrap();
-            assert!(resp.get("ok").is_some());
+        {
+            let tx = store.conn.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO requests VALUES (?1,?2,'a','r','m',200,NULL,NULL,'{}','2026-11-02T10:00:00.000Z')",
+                )
+                .unwrap();
+            for i in 0..10_000 {
+                let id = format!("r{i}");
+                stmt.execute(params![id, id]).unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
         }
-        let err = request_buckets_with_limit(&store.conn, &json!({"since_ms": 0}), 2).unwrap_err();
-        assert_eq!(err.reason, "bucket_limit_exceeded");
-        let ok = request_buckets_with_limit(&store.conn, &json!({"since_ms": 0}), 3).unwrap();
-        assert_eq!(ok["buckets"].as_array().unwrap().len(), 3);
+        let query = json!({"call":"request.buckets","args":{"since_ms":0}}).to_string();
+        let ok: Value = serde_json::from_str(&dispatch(&mut store, &query)).unwrap();
+        assert_eq!(ok["ok"]["buckets"].as_array().unwrap().len(), 10_000);
+        store
+            .conn
+            .execute(
+                "INSERT INTO requests VALUES ('extra','extra','a','r','m',200,NULL,NULL,'{}','2026-11-02T10:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+        let err: Value = serde_json::from_str(&dispatch(&mut store, &query)).unwrap();
+        assert_eq!(err["error"]["reason"], "bucket_limit_exceeded");
     }
 }

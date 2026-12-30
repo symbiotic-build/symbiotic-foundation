@@ -77,23 +77,28 @@ async fn connection(
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
-        let store = store.clone();
-        let reader = reader.clone();
-        let response = tokio::task::spawn_blocking(move || {
-            if is_read_only_request_query(&line) {
-                let mut guard = reader
-                    .lock()
-                    .map_err(|_| Error::new("store_error", "reader mutex is poisoned"))?;
-                Ok::<_, Error>(dispatch_read_only_for_role(&mut guard, &line, role))
-            } else {
-                let mut guard = store
-                    .lock()
-                    .map_err(|_| Error::new("store_error", "writer mutex is poisoned"))?;
-                Ok::<_, Error>(dispatch_for_role(&mut guard, &line, role))
+        let response = match parse_and_authorize(&line, role) {
+            Err(err) => encode_response(Err(err)),
+            Ok(req) => {
+                let store = store.clone();
+                let reader = reader.clone();
+                tokio::task::spawn_blocking(move || {
+                    if req.is_read_only_query() {
+                        let mut guard = reader
+                            .lock()
+                            .map_err(|_| Error::new("store_error", "reader mutex is poisoned"))?;
+                        Ok::<_, Error>(encode_response(execute_parsed(&mut guard, req, true)))
+                    } else {
+                        let mut guard = store
+                            .lock()
+                            .map_err(|_| Error::new("store_error", "writer mutex is poisoned"))?;
+                        Ok::<_, Error>(encode_response(execute_parsed(&mut guard.conn, req, false)))
+                    }
+                })
+                .await
+                .map_err(|e| Error::new("store_error", e.to_string()))??
             }
-        })
-        .await
-        .map_err(|e| Error::new("store_error", e.to_string()))??;
+        };
         write.write_all(response.as_bytes()).await?;
         write.write_all(b"\n").await?;
     }

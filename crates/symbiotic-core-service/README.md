@@ -237,9 +237,9 @@ Response: `{requests: [...], total, truncated}`. Rows follow descending `time`, 
 
 Args: `{since_ms: integer, bucket_secs?: integer}`.
 
-`since_ms` is required and is an inclusive lower bound in Unix epoch milliseconds (`0` through `253402300799999`). `bucket_secs` defaults to `3600` and accepts `60` through `86400`. Missing or out-of-range `since_ms` or `bucket_secs` fails with `args_invalid`.
+`since_ms` is required and is an inclusive lower bound in Unix epoch milliseconds (`0` through `253402300799999`). `bucket_secs` is optional, defaults to `3600`, and accepts `60` through `86400`. A missing or out-of-range `since_ms` fails with `args_invalid`; an out-of-range supplied `bucket_secs` fails with `args_invalid`.
 
-Response: `{buckets: [...]}` ordered by ascending `bucket_unix`, `account`, `route`, `model`, `job_id`. Each bucket holds `bucket_unix` (Unix epoch seconds floored to `bucket_secs`), `account`, `route`, `model`, `job_id`, `attempts`, `errors` (`status < 200`, `status >= 400`, or `refused != null`), `measured` (`usage != null`), and `u64` sums of `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` and `reasoning_tokens`. If distinct buckets exceed `10 000`, the call fails with `bucket_limit_exceeded`. If any summed token count exceeds `u64::MAX`, the call fails with `cost_overflow`. Runs on a dedicated read-only WAL SQLite connection (`query_only = ON`) without contending for the writer mutex or writing events.
+Response: `{buckets: [...]}` ordered by ascending `bucket_unix`, `account`, `route`, `model`, `job_id`. Each bucket holds `bucket_unix` (Unix epoch seconds floored to `bucket_secs`), `account`, `route`, `model`, `job_id`, `attempts`, `errors` (`status < 200`, `status >= 400`, or `refused != null`), `measured` (`usage != null`), and `u64` sums of `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` and `reasoning_tokens`. If distinct group objects exceed `10 000`, the call fails with `bucket_limit_exceeded` (this bounds the returned group count rather than imposing a separate byte budget). If any summed token count exceeds `u64::MAX`, the call fails with `cost_overflow`. Runs on a dedicated read-only WAL SQLite connection (`query_only = ON`) without contending for the writer mutex or writing events.
 
 ### `events.since`
 

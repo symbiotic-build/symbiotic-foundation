@@ -141,101 +141,101 @@ pub fn dispatch_for_peer(store: &mut Store, line: &str, is_owner: bool) -> Strin
     )
 }
 
-/// Dispatch one request line into one response line for an explicit [`PeerRole`].
-pub fn dispatch_for_role(store: &mut Store, line: &str, role: PeerRole) -> String {
-    dispatch_for_role_on_conn(&mut store.conn, line, role, false)
+/// Parsed and peer-authorized wire request line.
+pub(crate) struct ParsedRequest {
+    call: String,
+    args: Value,
 }
 
-/// Dispatch one read-only telemetry request line on a dedicated read-only connection,
-/// keeping reader scans completely off the writer mutex in WAL mode.
-pub(crate) fn dispatch_read_only_for_role(
+impl ParsedRequest {
+    pub(crate) fn is_read_only_query(&self) -> bool {
+        matches!(self.call.as_str(), "request.list" | "request.buckets")
+    }
+}
+
+pub(crate) fn parse_and_authorize(line: &str, role: PeerRole) -> Result<ParsedRequest> {
+    let request: Value = serde_json::from_str(line)?;
+    fields(&request, &["call", "args"])?;
+    let call = string(&request, "call")?.to_owned();
+    let args = request
+        .get("args")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| invalid("args"))?;
+    let allowed = match role {
+        PeerRole::Owner => true,
+        PeerRole::Gateway => matches!(call.as_str(), "request.record" | "budget.get"),
+        PeerRole::Reader => matches!(call.as_str(), "request.list" | "request.buckets"),
+        PeerRole::GatewayReader => matches!(
+            call.as_str(),
+            "request.record" | "budget.get" | "request.list" | "request.buckets"
+        ),
+    };
+    if !allowed {
+        return Err(Error::new(
+            "forbidden",
+            format!("call {call} is not permitted for this peer"),
+        ));
+    }
+    Ok(ParsedRequest { call, args })
+}
+
+pub(crate) fn execute_parsed(
     conn: &mut Connection,
-    line: &str,
-    role: PeerRole,
-) -> String {
-    dispatch_for_role_on_conn(conn, line, role, true)
-}
-
-/// Returns true when the raw JSON request line names a read-only telemetry query call
-/// that can safely execute on the dedicated WAL reader connection.
-pub(crate) fn is_read_only_request_query(line: &str) -> bool {
-    serde_json::from_str::<Value>(line)
-        .ok()
-        .and_then(|v| v.get("call")?.as_str().map(str::to_owned))
-        .is_some_and(|call| matches!(call.as_str(), "request.list" | "request.buckets"))
-}
-
-fn dispatch_for_role_on_conn(
-    conn: &mut Connection,
-    line: &str,
-    role: PeerRole,
+    req: ParsedRequest,
     read_only_conn: bool,
-) -> String {
-    let response = (|| -> Result<Value> {
-        let request: Value = serde_json::from_str(line)?;
-        fields(&request, &["call", "args"])?;
-        let call = string(&request, "call")?;
-        let args = request
-            .get("args")
-            .filter(|v| v.is_object())
-            .ok_or_else(|| invalid("args"))?;
-        let allowed = match role {
-            PeerRole::Owner => true,
-            PeerRole::Gateway => matches!(call, "request.record" | "budget.get"),
-            PeerRole::Reader => matches!(call, "request.list" | "request.buckets"),
-            PeerRole::GatewayReader => matches!(
-                call,
-                "request.record" | "budget.get" | "request.list" | "request.buckets"
-            ),
+) -> Result<Value> {
+    if req.is_read_only_query() {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        return match req.call.as_str() {
+            "request.list" => calls::request_list(&tx, &req.args),
+            "request.buckets" => calls::request_buckets(&tx, &req.args),
+            _ => unreachable!(),
         };
-        if !allowed {
-            return Err(Error::new(
-                "forbidden",
-                format!("call {call} is not permitted for this peer"),
-            ));
+    }
+    if read_only_conn {
+        return Err(Error::new(
+            "store_error",
+            "mutating call routed to read-only connection",
+        ));
+    }
+    if req.call == "reconcile" {
+        return reconcile::run(conn, &req.args);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let value = match req.call.as_str() {
+        "job.create" => calls::job_create(&tx, &req.args),
+        "job.transition" => calls::job_transition(&tx, &req.args),
+        "job.heartbeat" => calls::job_heartbeat(&tx, &req.args),
+        "job.list" => calls::job_list(&tx, &req.args),
+        "request.record" => calls::request_record(&tx, &req.args),
+        "decision.answer" => budgets::answer(&tx, &req.args),
+        "budget.get" => {
+            fields(&req.args, &["account"])?;
+            Ok(json!({"budgets": budgets::get(&tx, string(&req.args, "account")?)?}))
         }
-        if matches!(call, "request.list" | "request.buckets") {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            return match call {
-                "request.list" => calls::request_list(&tx, args),
-                "request.buckets" => calls::request_buckets(&tx, args),
-                _ => unreachable!(),
-            };
-        }
-        if read_only_conn {
-            return Err(Error::new(
-                "store_error",
-                "mutating call routed to read-only connection",
-            ));
-        }
-        if call == "reconcile" {
-            return reconcile::run(conn, args);
-        }
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let value = match call {
-            "job.create" => calls::job_create(&tx, args),
-            "job.transition" => calls::job_transition(&tx, args),
-            "job.heartbeat" => calls::job_heartbeat(&tx, args),
-            "job.list" => calls::job_list(&tx, args),
-            "request.record" => calls::request_record(&tx, args),
-            "decision.answer" => budgets::answer(&tx, args),
-            "budget.get" => {
-                fields(args, &["account"])?;
-                Ok(json!({"budgets": budgets::get(&tx, string(args, "account")?)?}))
-            }
-            "events.since" => calls::events_since(&tx, args),
-            _ => Err(Error::new(
-                "call_unknown",
-                format!("call {call} is unknown"),
-            )),
-        }?;
-        tx.commit()?;
-        Ok(value)
-    })();
-    match response {
+        "events.since" => calls::events_since(&tx, &req.args),
+        call => Err(Error::new(
+            "call_unknown",
+            format!("call {call} is unknown"),
+        )),
+    }?;
+    tx.commit()?;
+    Ok(value)
+}
+
+pub(crate) fn encode_response(result: Result<Value>) -> String {
+    match result {
         Ok(value) => json!({"ok": value}).to_string(),
         Err(e) => json!({"error": e}).to_string(),
     }
+}
+
+/// Dispatch one request line into one response line for an explicit [`PeerRole`].
+pub fn dispatch_for_role(store: &mut Store, line: &str, role: PeerRole) -> String {
+    encode_response(
+        parse_and_authorize(line, role).and_then(|req| execute_parsed(&mut store.conn, req, false)),
+    )
 }
 
 pub(crate) fn now() -> Timestamp {
