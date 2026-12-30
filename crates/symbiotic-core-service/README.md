@@ -227,11 +227,11 @@ A reading needs a limit and either used or remaining to create a budget. A jump 
 
 ### `request.list`
 
-Args: `{since_ms?: integer, limit?: integer}`.
+Args: `{since_ms?: integer, limit?: integer, exclude_job_id_prefixes?: [string]}`.
 
-`since_ms` is an inclusive lower bound in Unix epoch milliseconds (`0` through `253402300799999`). `limit` defaults to `100` and accepts `0` through `500`. Invalid bounds or limits fail with `args_invalid`.
+`since_ms` is an inclusive lower bound in Unix epoch milliseconds (`0` through `253402300799999`). `limit` defaults to `100` and accepts `0` through `500`. `exclude_job_id_prefixes` is an optional list of 0 through 16 non-empty case-sensitive `job_id` prefixes excluded before counting `total` and applying `limit`. Invalid bounds, limits, or prefix lists fail with `args_invalid`.
 
-Response: `{requests: [...], total, truncated}`. Rows follow descending `time`, then descending `request_id`. Each row holds `request_id`, `job_id`, `account`, `route`, `model`, `status`, `refused`, `time` (RFC 3339 UTC milliseconds), `time_ms`, and normalized token fields `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` and `reasoning_tokens` (each `u64` or null when absent). `total` counts all matching rows; `truncated` is `total > requests.len()`. Runs in a read-only SQLite snapshot without writing events.
+Response: `{requests: [...], total, truncated}`. Rows follow descending `time`, then descending `request_id`. Each row holds `request_id`, `job_id`, `account`, `route`, `model`, `status`, `refused`, `time` (RFC 3339 UTC milliseconds), `time_ms`, `began_ms` (Unix epoch milliseconds from `meter.admission.time`, or null when absent), and normalized token fields `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` and `reasoning_tokens` (each `u64` or null when absent). `total` counts all matching rows; `truncated` is `total > requests.len()`. Counts `total` and reads the page in one read-only SQLite snapshot without writing events (on the socket server, this runs on a dedicated read-only WAL connection with `query_only = ON` without contending for the writer mutex).
 
 ### `request.buckets`
 
@@ -317,7 +317,7 @@ Each bullet names the failure prevented and the test function in its linked file
 - Migration from version 2 preserves jobs and events with null heartbeats, preventing upgrade data loss: [tests/store.rs](tests/store.rs), `version_two_records_survive_the_heartbeat_migration`. Creation, heartbeats and reopening work after upgrade.
 - Both calls work through the real socket and CLI, preventing a dispatch-only implementation: [tests/cli.rs](tests/cli.rs), `cli_records_a_heartbeat_and_lists_running_jobs`.
 - Idempotent `request.record` prevents duplicate charges and rejects changed request bodies: [tests/requests.rs](tests/requests.rs), `request_retry_uses_original_sequence_and_rejects_changed_body`.
-- Read-only `request.list` and `request.buckets` expose normalized token counts, counts and bucketed sums while rejecting invalid bounds/limits and isolating `--allow-read-uid` peers from writes and privileged calls: [tests/requests.rs](tests/requests.rs), `request_list_returns_newest_first_with_tokens_counts_and_validation` and `request_buckets_aggregates_attempts_errors_measured_and_tokens_by_window`; [src/server.rs](src/server.rs), `socket_peer_admission_enforces_allowlist_and_least_privilege`.
+- Read-only `request.list` and `request.buckets` expose normalized token counts, `began_ms` admission timestamps, counts, prefix-filtered totals, and bucketed sums while rejecting invalid bounds/limits/prefixes and isolating `--allow-read-uid` peers from writes and privileged calls: [tests/requests.rs](tests/requests.rs), `request_list_returns_newest_first_with_tokens_counts_and_validation`, `request_list_excludes_job_id_prefixes_and_reports_began_ms`, and `request_buckets_aggregates_attempts_errors_measured_and_tokens_by_window`; [src/server.rs](src/server.rs), `socket_peer_admission_enforces_allowlist_and_least_privilege`.
 - A job naming an unanswered decision starts `waiting` and cannot run, preventing unauthorized work: [tests/jobs.rs](tests/jobs.rs), `unanswered_decision_blocks_running_until_answered`.
 - The 90 % and 100 % thresholds raise their decisions, preventing missed budget choices: [tests/budgets.rs](tests/budgets.rs), `thresholds_open_one_decision_each_and_reset_withdraws_open_decisions`.
 - A direct jump to 100 % raises warning before exhaustion, preventing an exhaustion without warning: [tests/budgets.rs](tests/budgets.rs), `jump_to_limit_opens_warning_before_exhaustion_and_reset_withdraws_both_open_decisions`.

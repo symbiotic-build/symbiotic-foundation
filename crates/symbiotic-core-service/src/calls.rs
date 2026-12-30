@@ -480,6 +480,7 @@ pub(crate) fn events_since(conn: &Connection, args: &Value) -> Result<Value> {
 const MAX_TIMESTAMP_MS: i64 = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
 const REQUEST_LIST_DEFAULT_LIMIT: i64 = 100;
 const REQUEST_LIST_MAX_LIMIT: i64 = 500;
+const REQUEST_LIST_MAX_EXCLUDE_PREFIXES: usize = 16;
 const BUCKET_DEFAULT_SECS: i64 = 3600;
 const BUCKET_MIN_SECS: i64 = 60;
 const BUCKET_MAX_SECS: i64 = 86400;
@@ -509,6 +510,63 @@ fn parse_stored_usage(raw: Option<&str>) -> Result<Option<NormalizedUsage>> {
     Ok(Some(parsed.normalized))
 }
 
+fn parse_stored_began_ms(raw: Option<&str>) -> Result<Option<i64>> {
+    let Some(time) = raw else {
+        return Ok(None);
+    };
+    let dt = DateTime::parse_from_rfc3339(time)
+        .map_err(|e| Error::new("store_error", format!("invalid stored admission time: {e}")))?;
+    Ok(Some(dt.timestamp_millis()))
+}
+
+fn exclude_job_id_prefixes(args: &Value) -> Result<Vec<&str>> {
+    let Some(value) = args.get("exclude_job_id_prefixes") else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .filter(|arr| arr.len() <= REQUEST_LIST_MAX_EXCLUDE_PREFIXES)
+        .ok_or_else(|| invalid("exclude_job_id_prefixes"))?;
+    let mut prefixes = Vec::with_capacity(items.len());
+    for item in items {
+        let prefix = item
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("exclude_job_id_prefixes"))?;
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    }
+    Ok(prefixes)
+}
+
+fn request_list_where(
+    since: Option<&str>,
+    exclude_prefixes: &[&str],
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value as SqlValue;
+    let mut clause = String::new();
+    let mut params = Vec::new();
+    let mut push_cond = |cond: &str| {
+        clause.push_str(if clause.is_empty() {
+            " WHERE "
+        } else {
+            " AND "
+        });
+        clause.push_str(cond);
+    };
+    if let Some(bound) = since {
+        push_cond("time >= ?");
+        params.push(SqlValue::Text(bound.to_owned()));
+    }
+    for prefix in exclude_prefixes {
+        push_cond("substr(job_id, 1, ?) != ?");
+        params.push(SqlValue::Integer(prefix.chars().count() as i64));
+        params.push(SqlValue::Text((*prefix).to_owned()));
+    }
+    (clause, params)
+}
+
 fn since_ms_bound(args: &Value) -> Result<Option<String>> {
     let Some(value) = args.get("since_ms") else {
         return Ok(None);
@@ -531,8 +589,9 @@ fn checked_sum(total: &mut u64, addend: Option<u64>, field: &str) -> Result<()> 
 }
 
 pub(crate) fn request_list(conn: &Connection, args: &Value) -> Result<Value> {
-    fields(args, &["since_ms", "limit"])?;
+    fields(args, &["since_ms", "limit", "exclude_job_id_prefixes"])?;
     let since = since_ms_bound(args)?;
+    let exclude_prefixes = exclude_job_id_prefixes(args)?;
     let limit = match args.get("limit") {
         None => REQUEST_LIST_DEFAULT_LIMIT,
         Some(v) => v
@@ -540,19 +599,26 @@ pub(crate) fn request_list(conn: &Connection, args: &Value) -> Result<Value> {
             .filter(|x| (0..=REQUEST_LIST_MAX_LIMIT).contains(x))
             .ok_or_else(|| invalid("limit"))?,
     };
-    let total_raw: i64 = match since.as_deref() {
-        Some(bound) => conn.query_row(
-            "SELECT COUNT(*) FROM requests WHERE time >= ?1",
-            [bound],
-            |row| row.get(0),
-        )?,
-        None => conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))?,
-    };
+    let (where_sql, mut query_params) = request_list_where(since.as_deref(), &exclude_prefixes);
+    let count_sql = format!("SELECT COUNT(*) FROM requests{where_sql}");
+    let total_raw: i64 = conn.query_row(
+        &count_sql,
+        rusqlite::params_from_iter(query_params.iter()),
+        |row| row.get(0),
+    )?;
     let total = u64::try_from(total_raw)
         .map_err(|_| Error::new("store_error", "negative request count"))?;
     let mut requests = Vec::new();
     if limit > 0 {
-        let mut push_row = |row: &rusqlite::Row<'_>| -> Result<()> {
+        let select_sql = format!(
+            "SELECT request_id, job_id, account, route, model, status, refused, usage, \
+             json_extract(meter, '$.admission.time'), time \
+             FROM requests{where_sql} ORDER BY time DESC, request_id DESC LIMIT ?"
+        );
+        query_params.push(rusqlite::types::Value::Integer(limit));
+        let mut stmt = conn.prepare(&select_sql)?;
+        let mut cursor = stmt.query(rusqlite::params_from_iter(query_params))?;
+        while let Some(row) = cursor.next()? {
             let request_id: String = row.get(0)?;
             let job_id: String = row.get(1)?;
             let account: String = row.get(2)?;
@@ -561,10 +627,12 @@ pub(crate) fn request_list(conn: &Connection, args: &Value) -> Result<Value> {
             let status: i64 = row.get(5)?;
             let refused: Option<String> = row.get(6)?;
             let usage_raw: Option<String> = row.get(7)?;
-            let time: String = row.get(8)?;
+            let admission_time: Option<String> = row.get(8)?;
+            let time: String = row.get(9)?;
             let dt = DateTime::parse_from_rfc3339(&time)
                 .map_err(|e| Error::new("store_error", format!("invalid stored time: {e}")))?;
             let norm = parse_stored_usage(usage_raw.as_deref())?;
+            let began_ms = parse_stored_began_ms(admission_time.as_deref())?;
             requests.push(json!({
                 "request_id": request_id,
                 "job_id": job_id,
@@ -575,32 +643,13 @@ pub(crate) fn request_list(conn: &Connection, args: &Value) -> Result<Value> {
                 "refused": refused,
                 "time": time,
                 "time_ms": dt.timestamp_millis(),
+                "began_ms": began_ms,
                 "input_tokens": norm.as_ref().and_then(|u| u.input_tokens),
                 "cached_input_tokens": norm.as_ref().and_then(|u| u.cached_input_tokens),
                 "cache_write_tokens": norm.as_ref().and_then(|u| u.cache_write_tokens),
                 "output_tokens": norm.as_ref().and_then(|u| u.output_tokens),
                 "reasoning_tokens": norm.as_ref().and_then(|u| u.reasoning_tokens),
             }));
-            Ok(())
-        };
-        if let Some(bound) = since.as_deref() {
-            let mut stmt = conn.prepare(
-                "SELECT request_id, job_id, account, route, model, status, refused, usage, time \
-                 FROM requests WHERE time >= ?1 ORDER BY time DESC, request_id DESC LIMIT ?2",
-            )?;
-            let mut cursor = stmt.query(params![bound, limit])?;
-            while let Some(row) = cursor.next()? {
-                push_row(row)?;
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT request_id, job_id, account, route, model, status, refused, usage, time \
-                 FROM requests ORDER BY time DESC, request_id DESC LIMIT ?1",
-            )?;
-            let mut cursor = stmt.query([limit])?;
-            while let Some(row) = cursor.next()? {
-                push_row(row)?;
-            }
         }
     }
     let truncated = total > requests.len() as u64;

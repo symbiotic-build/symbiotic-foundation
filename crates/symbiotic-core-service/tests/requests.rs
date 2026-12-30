@@ -254,6 +254,10 @@ fn request_list_returns_newest_first_with_tokens_counts_and_validation() {
         json!({"limit": 501}),
         json!({"since_ms": -1}),
         json!({"since_ms": "not-an-int"}),
+        json!({"exclude_job_id_prefixes": "ev-"}),
+        json!({"exclude_job_id_prefixes": [""]}),
+        json!({"exclude_job_id_prefixes": [1]}),
+        json!({"exclude_job_id_prefixes": (0..17).map(|i| format!("p{i}-")).collect::<Vec<_>>()}),
         json!({"extra": 1}),
     ] {
         assert_eq!(
@@ -261,6 +265,83 @@ fn request_list_returns_newest_first_with_tokens_counts_and_validation() {
             "args_invalid"
         );
     }
+}
+
+#[test]
+fn request_list_excludes_job_id_prefixes_and_reports_began_ms() {
+    let (_dir, mut store) = store();
+    let cases = [
+        (
+            "r1",
+            "worker-1",
+            "2026-11-02T10:00:00.500Z",
+            Some("2026-11-02T09:59:58.123456Z"),
+        ),
+        ("r2", "EV-upper", "2026-11-02T10:01:00.000Z", None),
+        ("r3", "tmpAX_ok", "2026-11-02T10:02:00.000Z", None),
+        ("r4", "not-ev-1", "2026-11-02T10:03:00.000Z", None),
+        ("r5", "tmp%_hidden", "2026-11-02T10:04:00.000Z", None),
+        ("r6", "ev-1", "2026-11-02T10:05:00.000Z", None),
+        ("r7", "ev-2", "2026-11-02T10:06:00.000Z", None),
+    ];
+    for (id, job_id, time, admitted) in cases {
+        let mut req = record(id, None);
+        req["job_id"] = json!(job_id);
+        req["time"] = json!(time);
+        if let Some(adm_time) = admitted {
+            req["meter"]["admission"] = json!({"time": adm_time, "readings": []});
+        }
+        ok(&mut store, "request.record", req);
+    }
+
+    // Newer excluded rows must neither displace visible rows under limit nor inflate total.
+    let page = ok(
+        &mut store,
+        "request.list",
+        json!({"limit": 2, "exclude_job_id_prefixes": ["ev-", "tmp%_", "ev-"]}),
+    );
+    assert_eq!(page["total"], 4);
+    assert_eq!(page["truncated"], true);
+    let ids: Vec<&str> = page["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["request_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["r4", "r3"]);
+
+    let all_visible = ok(
+        &mut store,
+        "request.list",
+        json!({"limit": 10, "exclude_job_id_prefixes": ["ev-", "tmp%_"]}),
+    );
+    assert_eq!(all_visible["total"], 4);
+    assert_eq!(all_visible["truncated"], false);
+    let rows = all_visible["requests"].as_array().unwrap();
+    let visible_ids: Vec<&str> = rows
+        .iter()
+        .map(|r| r["request_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(visible_ids, vec!["r4", "r3", "r2", "r1"]);
+    assert_eq!(rows[0]["began_ms"], json!(null));
+    assert_eq!(rows[3]["began_ms"], json!(1793613598123_i64));
+
+    // Combining since_ms with exclude_job_id_prefixes filters both bounds before counting.
+    let combined = ok(
+        &mut store,
+        "request.list",
+        json!({"since_ms": 1793613720000_i64, "limit": 10, "exclude_job_id_prefixes": ["ev-", "tmp%_"]}),
+    );
+    assert_eq!(combined["total"], 2);
+    assert_eq!(combined["truncated"], false);
+    assert_eq!(
+        ok(
+            &mut store,
+            "request.list",
+            json!({"limit": 1, "exclude_job_id_prefixes": []})
+        )["total"],
+        7
+    );
 }
 
 #[test]
