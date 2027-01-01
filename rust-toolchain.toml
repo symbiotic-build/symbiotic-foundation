@@ -1,6 +1,5 @@
-# One dated toolchain for local builds and CI (operator 2026-10-05): nightly 1.101.
-# Bump it together with the code it needs; never follow a moving "nightly".
+# One pinned toolchain for local builds and CI: stable 1.101.0.
 [toolchain]
-channel = "nightly-2026-10-25"
+channel = "1.101.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
